@@ -332,12 +332,11 @@ macOS working tree make the next `--no-build` try to exec an ELF file — inside
 `mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
 against the host daemon, so the image build and the stack are Linux.
 
-Rehearsed 2026-10-01, most recently at the query-string-token commit
-(`842b705`). Source gates: Ubuntu 24.04.5, SDK **10.0.401** resolving
-`dotnet/global.json` (pinned `10.0.100`, `rollForward: latestFeature` — which
-is also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin),
-unit **59/59**, integration **34/34**, smoke **19/19**, first try, nothing to
-fix. The first
+Rehearsed 2026-10-01, most recently at `5722d64`. Source gates: Ubuntu
+24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned `10.0.100`,
+`rollForward: latestFeature` — which is also the answer to whether
+`setup-dotnet` with `10.0.x` satisfies the pin), unit **59/59**, integration
+**34/34**, smoke **19/19**, first try, nothing to fix. The first
 rehearsal of this pipeline timed a cold container and a cold NuGet cache at
 **1:02.81**; the runs after it were not re-timed, so that is the only wall clock
 measured here, and the source job's 25-minute timeout is not close either way.
