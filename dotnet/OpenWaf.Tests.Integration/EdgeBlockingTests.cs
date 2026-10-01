@@ -278,6 +278,41 @@ public sealed class EdgeBlockingTests
         using var neighbour = await GetAsync(f, "/probe", "2001:db8:1234:5679::11");
         Assert.Equal(HttpStatusCode.NotFound, neighbour.StatusCode);
     }
+
+    [Fact]
+    public async Task A_failed_snapshot_refresh_keeps_the_previous_picture_of_the_operators_list()
+    {
+        await using var f = new EdgeFixture();
+        const string Blocked = "198.51.100.200";
+
+        using (var block = await f.Client.PostAsJsonAsync($"/admin-api/blocks?token={EdgeFixture.AdminToken}",
+                   new { ip = Blocked, reason = "operator list under test" }))
+            Assert.Equal(HttpStatusCode.NoContent, block.StatusCode);
+
+        using (var before = await GetAsync(f, "/anything", Blocked))
+            Assert.Equal(HttpStatusCode.MovedPermanently, before.StatusCode);
+
+        var state = f.Service<EdgeStateStore>();
+        var generatedAt = state.Current.GeneratedAt;
+
+        // Break what a refresh reads, the way a restart or a lost volume does:
+        // the table the snapshot selects from is simply not there any more.
+        using (var scope = f.Service<IServiceScopeFactory>().CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            await db.Database.ExecuteSqlRawAsync("DROP TABLE block_entries");
+        }
+
+        await state.InvalidateAsync();
+
+        Assert.Single(state.Current.OperatorBlocks);
+        Assert.Equal(generatedAt, state.Current.GeneratedAt);
+
+        // Fail closed: the point is that a database that is briefly unreachable
+        // does not hand the gate to whoever is probing it.
+        using var stillBlocked = await GetAsync(f, "/anything", Blocked);
+        Assert.Equal(HttpStatusCode.MovedPermanently, stillBlocked.StatusCode);
+    }
 }
 
 public sealed class EdgeObservationBoundaryTests
@@ -337,4 +372,6 @@ public sealed class EdgeObservationBoundaryTests
         Assert.Equal(Operator, bans[0].SourceKey);
         Assert.False(string.IsNullOrWhiteSpace(bans[0].Reason));
     }
+
 }
+

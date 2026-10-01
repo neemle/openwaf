@@ -175,7 +175,7 @@ dotnet/
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
   OpenWaf.Tests.Unit/      36 tests over the decision logic
-  OpenWaf.Tests.Integration/  14 tests driving the real pipeline against a fake upstream
+  OpenWaf.Tests.Integration/  15 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     24 assertions against the built image (compose + nginx)
 docs/ARCHITECTURE.md       the design authority and its rulings
