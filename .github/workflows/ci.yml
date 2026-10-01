@@ -17,7 +17,7 @@
 # scripts/ci-linux-rehearsal.sh runs the gates in containers. Source gates
 # (restore, build, unit, integration, smoke) in mcr.microsoft.com/dotnet/sdk:10.0
 # - Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json: unit 59/59,
-# integration 32/32, smoke 19/19, first try. Compose gate in docker:cli against
+# integration 34/34, smoke 19/19, first try. Compose gate in docker:cli against
 # the host daemon: 43/43 on Linux. Console gate in
 # mcr.microsoft.com/playwright:v1.63.0-noble - the stack seeded by docker:cli,
 # the same console-check.cjs driving it in a real Linux Chromium: 33/33. The
