@@ -373,7 +373,8 @@ on the next request from that address. All three scenes in one cold run:
 Honest status of the workflow itself: it has never executed on a GitHub-hosted
 runner, because the repository has no remote. It *has* been executed start to
 finish by a local Actions-compatible runner — `nektos/act` 0.2.89 on
-`catthehacker/ubuntu:act-latest` — and every job reported success: `lint` (both
+`catthehacker/ubuntu:act-latest`, most recently at `a9c4923` — and every job
+reported success: `lint` (both
 pinned tools download, verify their checksums and find nothing), `source` (unit
 59/59, integration 34/34, smoke 19/19), `image` (`openwaf:ci` 261 MB, compose
 smoke 43 passed / 0 failed), `console` (33 assertions / 0 failed with
