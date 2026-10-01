@@ -374,12 +374,12 @@ Honest status of the workflow itself: it has never executed on a GitHub-hosted
 runner, because the repository has no remote. It *has* been executed start to
 finish by a local Actions-compatible runner — `nektos/act` 0.2.89 on
 `catthehacker/ubuntu:act-latest`, most recently at `a9c4923` — and every job
-reported success: `lint` (both
-pinned tools download, verify their checksums and find nothing), `source` (unit
-59/59, integration 34/34, smoke 19/19), `image` (`openwaf:ci` 261 MB, compose
-smoke 43 passed / 0 failed), `console` (33 assertions / 0 failed with
-`playwright@1.63.0` and `chromium-1243`, screenshot artifact published) and the
-`freshness` job (pin 2026-10 = newest 2026-10). That is a stronger claim than
+reported success: `lint` (both pinned tools download, verify their checksums
+and find nothing), `source` (unit 59/59, integration 34/34, smoke 19/19),
+`image` (`openwaf:ci` 261 MB, compose smoke 43 passed / 0 failed), `console`
+(33 assertions / 0 failed with `playwright@1.63.0` and `chromium-1243`,
+screenshot artifact published) and the `freshness` job (pin 2026-10 = newest
+2026-10). That is a stronger claim than
 "the steps were run by hand", and a weaker one than "CI is green": it proves the
 YAML executes and the pinned tools resolve, not that GitHub's image agrees. The
 gap is not hypothetical — running the file that way is what turned `lint` red,
