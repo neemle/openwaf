@@ -186,13 +186,36 @@ public sealed class BlockStore
         }
     }
 
-    public async Task<List<BlockEntry>> ListAsync(BlockSource? source, bool liveOnly, DateTimeOffset now, CancellationToken ct = default)
+    /// <summary>
+    /// The listing is capped, and the cap has to travel with the answer. A page
+    /// that shows 500 rows out of 2 000 and says nothing is an operator surface
+    /// that teaches an operator to under-count their own block list — the delete
+    /// beside it is not capped, so the mismatch is silent in both directions.
+    /// </summary>
+    public const int ListDefaultLimit = 500;
+    public const int ListMaxLimit = 2000;
+
+    public async Task<List<BlockEntry>> ListAsync(BlockSource? source, bool liveOnly, DateTimeOffset now,
+        int limit = ListDefaultLimit, int offset = 0, CancellationToken ct = default)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var q = Filtered(db, source, liveOnly, now);
+        return await q.OrderByDescending(b => b.CreatedAt).Skip(offset).Take(limit).ToListAsync(ct);
+    }
+
+    public async Task<int> CountAsync(BlockSource? source, bool liveOnly, DateTimeOffset now, CancellationToken ct = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        return await Filtered(db, source, liveOnly, now).CountAsync(ct);
+    }
+
+    private static IQueryable<BlockEntry> Filtered(OpenWafDbContext db, BlockSource? source, bool liveOnly, DateTimeOffset now)
+    {
         var q = db.Blocks.AsNoTracking().AsQueryable();
         if (source is not null) q = q.Where(b => b.Source == source.Value);
         if (liveOnly) q = q.Where(b => b.ExpiresAt == null || b.ExpiresAt > now);
-        return await q.OrderByDescending(b => b.CreatedAt).Take(500).ToListAsync(ct);
+        return q;
     }
 }

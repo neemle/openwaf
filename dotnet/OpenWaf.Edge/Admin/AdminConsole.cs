@@ -79,6 +79,7 @@ internal static class AdminConsole
 <div id="summary" class="muted">—</div>
 
 <h2>Bans and blocks</h2>
+<div id="blocknote" class="muted"></div>
 <table id="blocks"><thead><tr><th>source</th><th>provenance</th><th>reason</th><th>live until</th><th class="num">last</th></tr></thead><tbody></tbody></table>
 
 <h2>Sources the edge is watching</h2>
@@ -95,15 +96,17 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'
 let token = sessionStorage.getItem('openwaf.token') || '';
 el('token').value = token;
 
-async function api(path, opts = {}) {
+async function apiRaw(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   if (token) headers['X-Admin-Token'] = token;
   const r = await fetch(path, Object.assign({}, opts, { headers }));
   if (r.status === 401) { note('token rejected', true); throw new Error('401'); }
   if (r.status === 404) { note('admin api disabled — set OpenWaf__Admin__Token', true); throw new Error('404'); }
-  if (r.status === 204) return null;
-  return r.json();
+  const body = r.status === 204 ? null : await r.json();
+  return { body, total: r.headers.get('X-Total-Count'), truncated: r.headers.get('X-Truncated') === 'true' };
 }
+
+async function api(path, opts = {}) { return (await apiRaw(path, opts)).body; }
 
 function note(text, bad) {
   const s = el('status');
@@ -118,11 +121,17 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocks, obs, countries, rules] = await Promise.all([
-      api('/admin-api/state'), api('/admin-api/blocks?live=false'),
+    const [state, blocksRes, obs, countries, rules] = await Promise.all([
+      api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       api('/admin-api/observations?limit=25'), api('/admin-api/countries/summary'),
       api('/admin-api/countries')
     ]);
+    const blocks = blocksRes.body;
+    // The listing is capped server-side. Saying so is the difference between a
+    // console and a misleading one: the delete beside this table is not capped.
+    el('blocknote').textContent = blocksRes.truncated
+      ? 'showing the newest ' + blocks.length + ' of ' + blocksRes.total + ' — clearing by provenance removes all ' + blocksRes.total + ', not just this page'
+      : blocksRes.total + (blocksRes.total === '1' ? ' entry' : ' entries');
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     el('summary').innerHTML =
       '<span class="pill">mode ' + esc(state.mode) + '</span> ' +

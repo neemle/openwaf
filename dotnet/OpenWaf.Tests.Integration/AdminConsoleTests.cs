@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using OpenWaf.Infrastructure.Persistence;
 
 namespace OpenWaf.Tests.Integration;
@@ -104,5 +105,39 @@ public sealed class AdminConsoleTests
         request.Headers.TryAddWithoutValidation("X-Forwarded-For", ip);
         request.Headers.TryAddWithoutValidation("CF-IPCountry", country);
         return await f.Client.SendAsync(request);
+    }
+
+    [Fact]
+    public async Task The_block_listing_says_when_it_is_not_the_whole_answer()
+    {
+        await using var f = new EdgeFixture();
+
+        using (var scope = f.Service<IServiceScopeFactory>().CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            db.Blocks.AddRange(Enumerable.Range(0, 600).Select(i => new OpenWaf.Domain.Security.BlockEntry
+            {
+                SourceKey = $"203.0.{i / 256}.{i % 256}",
+                Source = OpenWaf.Domain.Security.BlockSource.Engine,
+                CreatedAt = now,
+                ExpiresAt = now.AddHours(1),
+                Reason = "seed for the cap",
+                ConsecutiveRefusals = 10
+            }));
+            await db.SaveChangesAsync();
+        }
+
+        await f.Service<EdgeStateStore>().InvalidateAsync();
+
+        using var page = await f.Client.GetAsync($"/admin-api/blocks?live=true&token={EdgeFixture.AdminToken}");
+        var items = (await JsonAsync(page)).EnumerateArray().ToList();
+        Assert.Equal(500, items.Count);
+        Assert.Equal("600", page.Headers.GetValues("X-Total-Count").Single());
+        Assert.Equal("true", page.Headers.GetValues("X-Truncated").Single());
+
+        using var whole = await f.Client.GetAsync($"/admin-api/blocks?live=true&limit=1000&token={EdgeFixture.AdminToken}");
+        Assert.Equal(600, (await JsonAsync(whole)).EnumerateArray().Count());
+        Assert.Equal("false", whole.Headers.GetValues("X-Truncated").Single());
     }
 }

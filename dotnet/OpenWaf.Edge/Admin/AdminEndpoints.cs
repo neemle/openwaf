@@ -34,10 +34,17 @@ internal static class AdminEndpoints
             return FixedTimeEquals(provided, adminToken) ? await next(filterCtx) : Results.Unauthorized();
         });
 
-        group.MapGet("/blocks", async (string? source, bool? live, BlockStore store, CancellationToken ct) =>
+        group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
             var now = DateTimeOffset.UtcNow;
-            var rows = await store.ListAsync(ParseSource(source), live ?? true, now, ct);
+            var take = Math.Clamp(limit ?? BlockStore.ListDefaultLimit, 1, BlockStore.ListMaxLimit);
+            var skip = Math.Max(0, offset ?? 0);
+            var rows = await store.ListAsync(ParseSource(source), live ?? true, now, take, skip, ct);
+            var total = await store.CountAsync(ParseSource(source), live ?? true, now, ct);
+            // The listing is capped; the header is what stops a page of 500
+            // reading like a complete answer.
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
             return Results.Ok(rows.Select(r => r.ToDto(now)));
         });
 
