@@ -2,10 +2,13 @@
 # chose to run them. Four mergeEvidence fields on that epic say "no CI pipeline
 # exists yet — every gate quoted above was run locally"; this closes that.
 #
-# Honest status of this file itself: every command below was run locally on the
-# commit that added it and passed. The workflow has not executed on a runner,
-# because the repository has no remote yet. Do not read this file as proof that
-# CI is green — it is proof of what CI will run.
+# Honest status of this file itself: the workflow has never executed on a
+# runner, because the repository has no remote yet. Do not read this file as
+# proof that CI is green — it is proof of what CI will run. What narrowed the
+# gap between those two sentences is that the steps below no longer retype the
+# commands: they call scripts/ci-gates.sh, the same file an operator runs as
+# `scripts/ci-gates.sh all` before pushing. One definition of a gate, two
+# callers, so a local green run and a CI green run cannot drift apart.
 #
 # Timeouts are explicit. The first build of this project stalled ~12 minutes on
 # a single apt-get step; a hung job is worse than a failed one.
@@ -66,22 +69,22 @@ jobs:
           dotnet-version: |
             10.0.x
 
+      # One gate per step so the job log still names the one that failed; the
+      # definitions live in scripts/ci-gates.sh, not here.
       - name: Restore
-        run: dotnet restore dotnet/OpenWaf.slnx
+        run: ./scripts/ci-gates.sh restore
 
-      # TreatWarningsAsErrors is set in Directory.Build.props, so this is also
-      # the warning gate.
-      - name: Build
-        run: dotnet build dotnet/OpenWaf.slnx -c Release --no-restore
+      - name: Build (also the warning gate — TreatWarningsAsErrors)
+        run: ./scripts/ci-gates.sh build
 
       - name: Unit tests — the decision core
-        run: dotnet test dotnet/OpenWaf.Tests.Unit/OpenWaf.Tests.Unit.csproj -c Release --no-build
+        run: ./scripts/ci-gates.sh unit
 
       - name: Integration tests — the real pipeline against a fake upstream
-        run: dotnet test dotnet/OpenWaf.Tests.Integration/OpenWaf.Tests.Integration.csproj -c Release --no-build
+        run: ./scripts/ci-gates.sh integration
 
       - name: Smoke — a running edge and a real upstream, curl assertions
-        run: ./scripts/smoke.sh
+        run: ./scripts/ci-gates.sh smoke
 
   image:
     name: build the image and smoke it
@@ -90,15 +93,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The plain build, the one the README shows: this is the step that catches
-      # a Dockerfile regression the compose path would hide.
-      - name: docker build
-        run: docker build -t openwaf:ci .
+      # The plain build, the one the README shows, plus its size: this is the
+      # step that catches a Dockerfile regression the compose path would hide.
+      - name: docker build and image size
+        run: ./scripts/ci-gates.sh image
 
-      - name: Image size
-        run: docker image ls openwaf:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}'
-
-      # Brings up edge + nginx, waits for the image's own HEALTHCHECK, asserts 24
-      # things over a socket, and tears the stack down on exit.
+      # Brings up edge + nginx, waits for the image's own HEALTHCHECK, asserts
+      # over a socket, and tears the stack down on exit.
       - name: Compose smoke — the deployed image
-        run: ./scripts/compose-smoke.sh
+        run: ./scripts/ci-gates.sh compose-smoke
+
+  # The console is a page, and a page fails in ways curl cannot see: a typo in
+  # the inline script, a fetch that 401s, a table that renders nothing while the
+  # summary looks fine. This drives it in a real Chromium.
+  #
+  # Honest status: this job has never run on a runner, like the rest of the
+  # file. What was verified is the script it calls — scripts/console-smoke.sh
+  # passed locally on the commit that added it (playwright-core 1.61.1), and its
+  # negative control (a wrong token) exits 1 rather than reporting success.
+  console:
+    name: the operator page in a real browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # Pinned to a version that exists in the registry at the time of writing
+      # (checked with `npm view playwright version`), and the browser is
+      # installed for that exact version.
+      - name: Install playwright (pinned) and chromium
+        run: |
+          npm init -y >/dev/null
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+          echo "PLAYWRIGHT_CORE=$(node -e 'console.log(require.resolve("playwright-core"))')" >> "$GITHUB_ENV"
+
+      - name: Console smoke — the page, not only its endpoints
+        run: ./scripts/console-smoke.sh

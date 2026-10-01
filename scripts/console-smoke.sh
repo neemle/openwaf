@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# The console gate: start the stack, seed the two things the page has to show
+# (a source sitting at 2 of a threshold of 3, and an operator block with a
+# reason), drive the page in a real Chromium, tear the stack down.
+#
+# Needs docker and playwright-core. Set PLAYWRIGHT_CORE=/path/to/playwright-core
+# if it is not installed locally. The script does not skip when playwright is
+# missing — it exits non-zero, because a gate that reports success having
+# asserted nothing is worse than no gate.
+#
+#   OPENWAF_ADMIN_TOKEN=… SCREENSHOT=/tmp/console.png ./scripts/console-smoke.sh
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export OPENWAF_ADMIN_TOKEN="${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before running}"
+EDGE=http://127.0.0.1:8080
+SEED_SOURCE=203.0.113.55
+SEED_BLOCK=203.0.113.77
+export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK
+
+admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
+
+cleanup() {
+  admin -X PUT -H 'Content-Type: application/json' \
+    -d '{"mode":"Enforce","geo":"Off","streakThreshold":10,"trustProxyHeaders":false}' "$EDGE/admin-api/policy" >/dev/null 2>&1
+  admin -X DELETE "$EDGE/admin-api/blocks?source=operator" >/dev/null 2>&1
+  [ "${KEEP_UP:-0}" = 1 ] || docker compose down >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+echo '- starting the stack'
+docker compose up -d --build >/dev/null 2>&1 || { echo 'compose up failed'; exit 1; }
+for _ in $(seq 1 120); do
+  [ "$(docker compose ps -q edge | xargs docker inspect --format '{{.State.Health.Status}}')" = healthy ] && break
+  sleep 0.5
+done
+
+# Threshold 3 and trusted proxy headers, so two refusals from one address show
+# as "2 / 3" without tripping the ban. The policy lives in the shared database
+# and reaches the guard on the next snapshot refresh — hence the wait, which is
+# the same TTL the multi-instance measurement is about.
+admin -X PUT -H 'Content-Type: application/json' \
+  -d '{"mode":"Enforce","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
+sleep 31
+
+echo '- seeding what the page must show'
+for _ in 1 2; do curl -s -o /dev/null -H "X-Forwarded-For: $SEED_SOURCE" "$EDGE/probe"; done
+curl -s -o /dev/null -H 'X-Forwarded-For: 8.8.8.8' "$EDGE/no-such-page"
+admin -X POST -H 'Content-Type: application/json' \
+  -d "{\"ip\":\"$SEED_BLOCK\",\"reason\":\"console gate: operator block\"}" "$EDGE/admin-api/blocks" >/dev/null
+
+# Durable observations are written by a background loop (flush every 15 s, at
+# most once per source per 30 s), so the observations table needs the same wait
+# the policy write needed. Without it the page is correct and the gate is wrong.
+sleep 35
+
+echo '- driving the page'
+node scripts/console-check.cjs

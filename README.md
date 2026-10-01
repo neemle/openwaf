@@ -166,7 +166,9 @@ GET    /admin-api/state             snapshot age, tracked sources, counts
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
-live bans with their reasons, the sources being watched, and the countries seen.
+live bans with their reasons, the streak standing in this process right now
+(current count against the threshold, not the historical maximum), the sources
+being watched, and the countries seen.
 It decides nothing: every control on it is one call to the API above. It is on
 the always-pass list, so an operator who is themselves blocked can still reach
 the page that clears it, and it is never observed, so fumbling it cannot build a
@@ -174,6 +176,30 @@ streak. The token is typed into the page and sent as a header; it is never in a
 URL, because a token in a query string ends up in proxy logs and browser
 history. No external assets — a page that needs a CDN fails at the moment it is
 wanted.
+
+## Gates
+
+`scripts/ci-gates.sh` is the single definition of every gate; the CI workflow
+calls the same script one gate per step, so a local green run and a CI green run
+cannot mean different things.
+
+```
+scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, image, compose-smoke
+scripts/ci-gates.sh unit           # or any one gate on its own
+OPENWAF_ADMIN_TOKEN=… scripts/console-smoke.sh
+```
+
+The last one is the console gate: it starts the stack, seeds a source sitting at
+2 of a threshold of 3 and an operator block with a reason, drives `/admin` in a
+real Chromium, and asserts the page authenticated, rendered both tables, kept
+the token out of the markup and threw no javascript. It needs `playwright-core`
+(`PLAYWRIGHT_CORE=/path/to/it`) and exits non-zero when it is missing — a gate
+that reports success having asserted nothing is worse than no gate. Its negative
+control (a wrong token) exits 1.
+
+Honest status of the workflow itself: it has never executed on a runner, because
+the repository has no remote. Everything above was run on a laptop, on the
+commit that claims it.
 
 ## What this deliberately costs
 
@@ -189,9 +215,13 @@ Stated, because a defence that hides its failure modes is not a defence.
 * **Geo is a probabilistic claim about an address**, not a fact about a person.
   The 451 body says so. The database is pinned by a build argument and ages with
   the image, so `/healthz` reports its build date and `geoStale`.
-* **Streak state is per process.** Behind a load balancer, each instance counts
-  its own traffic. Multi-instance deployments need a shared store — recorded as
-  an evolution trigger, not solved by pretending.
+* **Streak state is per process, and that is measured, not assumed.** Round-robin
+  over two edges multiplies the effective threshold by the instance count: four
+  refusals from one address, two per edge, at a threshold of 3, produced no ban
+  at all. A block issued by one edge is enforced by the other after up to
+  `OpenWaf:State:RefreshTtlSeconds` (23.7 s measured at ~36 req/s). The block
+  list is already shared through the database; the streak map is not. Numbers,
+  method and caveats: `research/2026-10-01-multi-instance/RESULTS.md`.
 * **Aggregates, not a request log.** `source_observations` keeps counters and
   the last-seen evidence per source, and ages out after `ObservationRetention`.
   Raw IPs are not logged.
