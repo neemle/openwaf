@@ -1,0 +1,210 @@
+using Microsoft.EntityFrameworkCore;
+using OpenWaf.Domain.Engine;
+using OpenWaf.Domain.Policy;
+using OpenWaf.Domain.Security;
+using OpenWaf.Infrastructure.Geo;
+using OpenWaf.Infrastructure.Persistence;
+
+namespace OpenWaf.Edge.Admin;
+
+/// <summary>
+/// The operator's surface. Deliberately plain: the lists, the toggle, the
+/// evidence behind a ban, and nothing else. Two invariants are enforced here
+/// rather than trusted to the caller — clearing by provenance can only ever
+/// clear that provenance, and every mutation invalidates the guard snapshot so
+/// the change lands on the next request instead of after the TTL.
+/// </summary>
+internal static class AdminEndpoints
+{
+    public static IEndpointRouteBuilder MapAdminApi(this IEndpointRouteBuilder app, string? adminToken)
+    {
+        var group = app.MapGroup("/admin-api");
+
+        // No token configured means the admin surface is closed, not open
+        // without auth. An edge that can ban people must not itself be the
+        // easiest way to ban everyone.
+        group.AddEndpointFilter(async (filterCtx, next) =>
+        {
+            if (string.IsNullOrWhiteSpace(adminToken))
+                return Results.NotFound(new { error = "admin api disabled: set OpenWaf__Admin__Token" });
+
+            var req = filterCtx.HttpContext.Request;
+            var provided = req.Headers["X-Admin-Token"].ToString();
+            if (string.IsNullOrWhiteSpace(provided)) provided = req.Query["token"].ToString();
+            return FixedTimeEquals(provided, adminToken) ? await next(filterCtx) : Results.Unauthorized();
+        });
+
+        group.MapGet("/blocks", async (string? source, bool? live, BlockStore store, CancellationToken ct) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var rows = await store.ListAsync(ParseSource(source), live ?? true, now, ct);
+            return Results.Ok(rows.Select(r => r.ToDto(now)));
+        });
+
+        group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new { error = "ip is required" });
+            var (ok, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo, DateTimeOffset.UtcNow, ct);
+            return ok ? Results.NoContent() : Results.BadRequest(new { error });
+        });
+
+        // Provenance is part of the delete, not an afterthought: "clear the
+        // automatic bans" must never be able to erase an operator's list.
+        group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, CancellationToken ct) =>
+        {
+            var parsed = ParseSource(source);
+            if (parsed is null && string.IsNullOrWhiteSpace(key))
+                return Results.BadRequest(new { error = "refusing to delete every block: pass source=operator|engine or key=..." });
+            var n = await store.DeleteAsync(parsed, key, ct);
+            return Results.Ok(new { deleted = n });
+        });
+
+        group.MapGet("/allow", async (OpenWafDbContext db, CancellationToken ct) =>
+            Results.Ok(await db.AllowEntries.AsNoTracking().OrderBy(a => a.Match).ToListAsync(ct)));
+
+        group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.Match) || !IsValidMatch(req.Match))
+                return Results.BadRequest(new { error = "match must be an address or CIDR" });
+
+            var existing = await db.AllowEntries.FirstOrDefaultAsync(a => a.Match == req.Match, ct);
+            if (existing is not null) return Results.Conflict(new { error = "already allowlisted" });
+
+            db.AllowEntries.Add(new AllowEntry
+            {
+                Match = req.Match.Trim(),
+                Note = req.Note,
+                ExpiresAt = req.ExpiresInMinutes is > 0 ? DateTimeOffset.UtcNow.AddMinutes(req.ExpiresInMinutes.Value) : null
+            });
+            await db.SaveChangesAsync(ct);
+            await state.InvalidateAsync(ct);
+            return Results.NoContent();
+        });
+
+        group.MapDelete("/allow/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        {
+            var n = await db.AllowEntries.Where(a => a.Id == id).ExecuteDeleteAsync(ct);
+            await state.InvalidateAsync(ct);
+            return n > 0 ? Results.NoContent() : Results.NotFound();
+        });
+
+        group.MapGet("/policy", (EdgePolicyProvider policy) => Results.Ok(ToDto(policy.Current)));
+
+        group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state, CancellationToken ct) =>
+        {
+            var overrides = new Dictionary<string, string?>();
+            if (req.Mode is not null)
+            {
+                if (!Enum.TryParse<EnforcementMode>(req.Mode, true, out var mode))
+                    return Results.BadRequest(new { error = $"mode must be one of {string.Join('|', Enum.GetNames<EnforcementMode>())}" });
+                overrides["mode"] = mode.ToString();
+            }
+            if (req.Geo is not null)
+            {
+                if (!Enum.TryParse<GeoMode>(req.Geo, true, out var geo))
+                    return Results.BadRequest(new { error = "geo must be Off|DenyList|AllowList" });
+                overrides["geo"] = geo.ToString();
+            }
+            if (req.StreakThreshold is > 0) overrides["streakThreshold"] = req.StreakThreshold.Value.ToString();
+            if (req.StreakWindowMinutes is > 0) overrides["streakWindowMinutes"] = req.StreakWindowMinutes.Value.ToString();
+            if (req.BanDurationMinutes is > 0) overrides["banDurationMinutes"] = req.BanDurationMinutes.Value.ToString();
+            if (req.RefusalRange is not null) overrides["refusalRange"] = req.RefusalRange;
+            if (req.ServerErrorRange is not null) overrides["serverErrorRange"] = req.ServerErrorRange;
+            if (req.TrustProxyHeaders is not null) overrides["trustProxyHeaders"] = req.TrustProxyHeaders.Value.ToString().ToLowerInvariant();
+            if (req.MaxTrackedSources is > 0) overrides["maxTrackedSources"] = req.MaxTrackedSources.Value.ToString();
+            if (req.Ipv4KeyPrefixLength is >= 0) overrides["ipv4KeyPrefixLength"] = req.Ipv4KeyPrefixLength.Value.ToString();
+            if (req.Ipv6KeyPrefixLength is >= 0) overrides["ipv6KeyPrefixLength"] = req.Ipv6KeyPrefixLength.Value.ToString();
+            if (req.EngineBlockStatus is > 0) overrides["engineBlockStatus"] = req.EngineBlockStatus.Value.ToString();
+            if (req.OperatorBlockStatus is > 0) overrides["operatorBlockStatus"] = req.OperatorBlockStatus.Value.ToString();
+            if (req.DefaultRedirectTargets is { Length: > 0 }) overrides["redirectTargets"] = string.Join(',', req.DefaultRedirectTargets);
+
+            // The toggle is a policy change, never a data change: switching
+            // automatic banning off must leave every row — manual or engine —
+            // exactly where it was.
+            await policy.SaveAsync(overrides, ct);
+            // The policy lives inside the snapshot the guard reads, so saving
+            // it without refreshing the snapshot would leave the toggle
+            // appearing to work in the API and not on the wire.
+            await state.InvalidateAsync(ct);
+            return Results.Ok(ToDto(policy.Current));
+        });
+
+        group.MapGet("/observations", async (OpenWafDbContext db, int? limit, CancellationToken ct) =>
+            Results.Ok(await db.Observations.AsNoTracking()
+                .OrderByDescending(o => o.LastSeenAt)
+                .Take(Math.Clamp(limit ?? 100, 1, 1000))
+                .Select(o => new ObservationDto(o.SourceKey, o.LastSeenAt, o.MaxConsecutiveRefusals,
+                    o.TotalRefusals, o.TotalServerErrorStreak, o.LastStatusCode, o.LastPath,
+                    o.LastCountryCode, o.LastCity))
+                .ToListAsync(ct)));
+
+        group.MapGet("/alerts", async (OpenWafDbContext db, int? limit, CancellationToken ct) =>
+            Results.Ok(await db.Alerts.AsNoTracking()
+                .OrderByDescending(a => a.CreatedAt)
+                .Take(Math.Clamp(limit ?? 100, 1, 1000))
+                .ToListAsync(ct)));
+
+        group.MapGet("/countries", async (OpenWafDbContext db, CancellationToken ct) =>
+            Results.Ok(await db.CountryRules.AsNoTracking().OrderBy(c => c.Code).ToListAsync(ct)));
+
+        group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        {
+            code = code.Trim().ToUpperInvariant();
+            if (code.Length != 2) return Results.BadRequest(new { error = "code must be a two-letter ISO country code" });
+            var row = await db.CountryRules.FindAsync([code], ct);
+            if (row is null) db.CountryRules.Add(new CountryRule { Code = code, IsAllowed = allowed, UpdatedAt = DateTimeOffset.UtcNow });
+            else { row.IsAllowed = allowed; row.UpdatedAt = DateTimeOffset.UtcNow; }
+            await db.SaveChangesAsync(ct);
+            await state.InvalidateAsync(ct);
+            return Results.NoContent();
+        });
+
+        group.MapGet("/geo", (IGeoIpLookup geo) => Results.Ok(new
+        {
+            loaded = geo.IsLoaded,
+            database = geo.Info?.DatabaseType,
+            builtAt = geo.Info?.BuildDate,
+            ageDays = geo.Info?.Age is { } age ? Math.Round(age.TotalDays, 1) : (double?)null,
+            supportsCity = geo.Info?.SupportsCity ?? false
+        }));
+
+        group.MapGet("/state", (EdgeStateStore state, StreakTracker tracker) => Results.Ok(new
+        {
+            snapshotAgeSeconds = Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
+            trackedSources = tracker.TrackedCount,
+            operatorBlocks = state.Current.OperatorBlocks.Count,
+            engineBans = state.Current.EngineBans.Count,
+            allowEntries = state.Current.AllowEntries.Count,
+            mode = state.Current.Policy.Mode.ToString()
+        }));
+
+        return app;
+    }
+
+    private static PolicyDto ToDto(EdgePolicy p) => new(
+        p.Mode.ToString(), p.StreakThreshold, p.StreakWindow.TotalMinutes, p.BanDuration.TotalMinutes,
+        p.RefusalRange.ToString(), p.ServerErrorRange.ToString(), p.Geo.ToString(), p.TrustProxyHeaders,
+        p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
+        p.OperatorBlockStatus, p.DefaultRedirectTargets);
+
+    private static BlockSource? ParseSource(string? source) => source?.Trim().ToLowerInvariant() switch
+    {
+        "operator" => BlockSource.Operator,
+        "engine" => BlockSource.Engine,
+        "all" or "" or null => null,
+        _ => BlockSource.Operator
+    };
+
+    private static bool FixedTimeEquals(string a, string b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.UTF8.GetBytes(a), System.Text.Encoding.UTF8.GetBytes(b));
+    }
+
+    private static bool IsValidMatch(string match)
+    {
+        if (match.Contains('/')) return NetworkMatch.Matches("203.0.113.1", match) || match.Split('/')[1].Length <= 3;
+        return SourceKey.TryParse(match, out _, out _);
+    }
+}

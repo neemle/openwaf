@@ -1,0 +1,186 @@
+{
+  "tiny/off": [
+    {
+      "in": 22,
+      "cached": 0,
+      "out": 194,
+      "reason": null,
+      "ttft": 0.188,
+      "total": 5.855,
+      "srv_tps": 34.1,
+      "cli_tps": 23.3,
+      "acc": 68
+    },
+    {
+      "in": 22,
+      "cached": 0,
+      "out": 196,
+      "reason": null,
+      "ttft": 0.151,
+      "total": 3.207,
+      "srv_tps": 64.0,
+      "cli_tps": 43.9,
+      "acc": 66
+    },
+    {
+      "in": 22,
+      "cached": 0,
+      "out": 189,
+      "reason": null,
+      "ttft": 0.158,
+      "total": 3.891,
+      "srv_tps": 53.3,
+      "cli_tps": 34.0,
+      "acc": 67
+    },
+    {
+      "in": 22,
+      "cached": 0,
+      "out": 196,
+      "reason": null,
+      "ttft": 0.157,
+      "total": 1.247,
+      "srv_tps": 178.5,
+      "cli_tps": 124.6,
+      "acc": 69
+    }
+  ],
+  "tiny/on": [
+    {
+      "in": 62,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 0.448,
+      "total": 6.176,
+      "srv_tps": 69.7,
+      "cli_tps": 69.5,
+      "acc": 77
+    },
+    {
+      "in": 62,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 0.355,
+      "total": 7.752,
+      "srv_tps": 54.0,
+      "cli_tps": 52.9,
+      "acc": 76
+    },
+    {
+      "in": 62,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 0.355,
+      "total": 4.964,
+      "srv_tps": 86.7,
+      "cli_tps": 86.4,
+      "acc": 81
+    },
+    {
+      "in": 62,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 0.342,
+      "total": 2.58,
+      "srv_tps": 178.0,
+      "cli_tps": 174.3,
+      "acc": 78
+    }
+  ],
+  "35k/off": [
+    {
+      "in": 38485,
+      "cached": 0,
+      "out": 386,
+      "reason": null,
+      "ttft": 6.803,
+      "total": 11.493,
+      "srv_tps": 80.0,
+      "cli_tps": 68.7,
+      "acc": 82
+    },
+    {
+      "in": 38485,
+      "cached": 0,
+      "out": 394,
+      "reason": null,
+      "ttft": 6.68,
+      "total": 11.296,
+      "srv_tps": 85.2,
+      "cli_tps": 71.5,
+      "acc": 74
+    },
+    {
+      "in": 38485,
+      "cached": 0,
+      "out": 387,
+      "reason": null,
+      "ttft": 6.873,
+      "total": 12.722,
+      "srv_tps": 66.1,
+      "cli_tps": 55.5,
+      "acc": 72
+    },
+    {
+      "in": 38485,
+      "cached": 0,
+      "out": 391,
+      "reason": null,
+      "ttft": 6.833,
+      "total": 9.383,
+      "srv_tps": 143.9,
+      "cli_tps": 128.2,
+      "acc": 74
+    }
+  ],
+  "35k/on": [
+    {
+      "in": 38525,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 19.453,
+      "total": 24.689,
+      "srv_tps": 76.3,
+      "cli_tps": 76.0,
+      "acc": 79
+    },
+    {
+      "in": 38525,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 19.266,
+      "total": 26.897,
+      "srv_tps": 52.0,
+      "cli_tps": 52.2,
+      "acc": 67
+    },
+    {
+      "in": 38525,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 23.464,
+      "total": 28.27,
+      "srv_tps": 82.2,
+      "cli_tps": 82.8,
+      "acc": 71
+    },
+    {
+      "in": 38525,
+      "cached": 0,
+      "out": 400,
+      "reason": null,
+      "ttft": 6.754,
+      "total": 9.723,
+      "srv_tps": 130.8,
+      "cli_tps": 134.1,
+      "acc": 72
+    }
+  ]
+}

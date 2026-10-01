@@ -1,0 +1,68 @@
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using OpenWaf.Infrastructure.Persistence;
+
+namespace OpenWaf.Tests.Integration;
+
+/// <summary>
+/// One edge instance per test, with its own SQLite file and its own upstream.
+/// Isolation is not tidiness here: the streak map and the block table are the
+/// things under test, and a shared one would make the assertions about "this
+/// source is banned, that one is not" meaningless.
+/// </summary>
+internal sealed class EdgeFixture : IAsyncDisposable
+{
+    private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"openwaf-test-{Guid.NewGuid():N}.db");
+
+    public FakeUpstream Upstream { get; } = FakeUpstream.Start();
+
+    public WebApplicationFactory<Program> Factory { get; }
+
+    public const string AdminToken = "test-admin-token";
+
+    public EdgeFixture(
+        string mode = "Enforce",
+        int threshold = 3,
+        string streakWindow = "00:05:00",
+        string banDuration = "01:00:00",
+        string geo = "Off")
+    {
+        Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("ConnectionStrings:OpenWaf", $"Data Source={_dbPath}");
+            builder.UseSetting("Database:Provider", "sqlite");
+            builder.UseSetting("OpenWaf:Admin:Token", AdminToken);
+            builder.UseSetting("OpenWaf:Policy:Mode", mode);
+            builder.UseSetting("OpenWaf:Policy:StreakThreshold", threshold.ToString());
+            builder.UseSetting("OpenWaf:Policy:StreakWindow", streakWindow);
+            builder.UseSetting("OpenWaf:Policy:BanDuration", banDuration);
+            builder.UseSetting("OpenWaf:Policy:Geo", geo);
+            // The only way to give a TestServer request a source address is a
+            // header, so these tests exercise the trusted-proxy path too.
+            builder.UseSetting("OpenWaf:Policy:TrustProxyHeaders", "true");
+            builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
+        });
+    }
+
+    public HttpClient Client => Factory.CreateClient();
+
+    public T Service<T>() where T : notnull => Factory.Services.GetRequiredService<T>();
+
+    public async Task FlushObservationsAsync() => await Service<ObservationWriter>().FlushAsync(CancellationToken.None);
+
+    public async Task SendAsync(HttpClient client, string path, string sourceIp)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", sourceIp);
+        using var response = await client.SendAsync(request);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await Factory.DisposeAsync();
+        Upstream.RequestCount = 0;
+        await Upstream.DisposeAsync();
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        if (File.Exists(_dbPath)) File.Delete(_dbPath);
+    }
+}

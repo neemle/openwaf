@@ -1,0 +1,118 @@
+{
+  "warm": [
+    {
+      "out": 277,
+      "in": 19,
+      "cached": 0,
+      "ttft_s": 0.181,
+      "total_s": 9.043,
+      "decode_tps": 31.2,
+      "client_tps": 20.8,
+      "draft_acc": 78,
+      "busy": false
+    },
+    {
+      "out": 267,
+      "in": 19,
+      "cached": 12,
+      "ttft_s": 0.069,
+      "total_s": 1.688,
+      "decode_tps": 163.6,
+      "client_tps": 109.3,
+      "draft_acc": 83,
+      "busy": false
+    },
+    {
+      "out": 271,
+      "in": 19,
+      "cached": 12,
+      "ttft_s": 0.064,
+      "total_s": 1.431,
+      "decode_tps": 196.9,
+      "client_tps": 131.7,
+      "draft_acc": 81,
+      "busy": false
+    },
+    {
+      "out": 271,
+      "in": 19,
+      "cached": 12,
+      "ttft_s": 0.062,
+      "total_s": 1.441,
+      "decode_tps": 194.9,
+      "client_tps": 130.5,
+      "draft_acc": 78,
+      "busy": false
+    }
+  ],
+  "thinking": [
+    {
+      "out": 400,
+      "in": 63,
+      "cached": 0,
+      "ttft_s": 0.482,
+      "total_s": 11.608,
+      "decode_tps": 35.9,
+      "client_tps": 35.3,
+      "draft_acc": 72,
+      "busy": false
+    },
+    {
+      "out": 400,
+      "in": 63,
+      "cached": 58,
+      "ttft_s": 0.056,
+      "total_s": 11.083,
+      "decode_tps": 36.2,
+      "client_tps": 36.1,
+      "draft_acc": 62,
+      "busy": false
+    }
+  ],
+  "ctx35k": [
+    {
+      "out": 130,
+      "in": 38493,
+      "cached": 0,
+      "ttft_s": 6.673,
+      "total_s": 9.088,
+      "decode_tps": 55.6,
+      "client_tps": 36.0,
+      "draft_acc": 59,
+      "busy": false
+    },
+    {
+      "out": 129,
+      "in": 38493,
+      "cached": 38486,
+      "ttft_s": 0.176,
+      "total_s": 10.443,
+      "decode_tps": 12.9,
+      "client_tps": 8.4,
+      "draft_acc": 66,
+      "busy": false
+    },
+    {
+      "out": 129,
+      "in": 38493,
+      "cached": 38486,
+      "ttft_s": 0.173,
+      "total_s": 5.757,
+      "decode_tps": 23.1,
+      "client_tps": 15.4,
+      "draft_acc": 66,
+      "busy": false
+    }
+  ],
+  "idle": {
+    "out": 129,
+    "in": 22,
+    "cached": 0,
+    "ttft_s": 0.237,
+    "total_s": 4.266,
+    "decode_tps": 31.9,
+    "client_tps": 21.6,
+    "draft_acc": 77,
+    "busy": false
+  }
+}

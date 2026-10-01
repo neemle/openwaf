@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\OpenWaf.Domain\OpenWaf.Domain.csproj" />
+    <!-- BackgroundService, DI and options come from the shared framework;
+         an explicit PackageReference for them would be pruned by NuGet. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.0" />
+    <!-- NU1903: EF's transitive SQLitePCLRaw 2.1.11 carries a known high
+         severity advisory (GHSA-2m69-gcr7-jv3q). Pinned forward rather than
+         suppressed, because TreatWarningsAsErrors is on and the audit is the
+         thing that caught it. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0" />
+    <PackageReference Include="MaxMind.GeoIP2" Version="5.2.0" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenWaf.Tests.Unit" />
+    <InternalsVisibleTo Include="OpenWaf.Tests.Integration" />
+  </ItemGroup>
+
+</Project>

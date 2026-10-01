@@ -1,0 +1,11 @@
+.git
+.github
+.dev-data
+research
+docs
+scripts
+dotnet/**/bin
+dotnet/**/obj
+*.db
+*.db-shm
+*.db-wal

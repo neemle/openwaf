@@ -1,0 +1,93 @@
+# Architecture — openwaf
+
+Canonical record: Lease Vibe work item **OPEN-2**, `architecture_decision`
+`4c9de3f6-ca26-4020-a16b-8f21e316c936` (v1, authored under a live claim). This
+file is the repository-side copy; the tracker holds the versioned authority and
+its audit history. Scope carried over from **OPEN-1** (Canceled 2026-08-12),
+whose BA analysis this builds on rather than repeats.
+
+## Decision
+
+One decision point, three pillars, provenance-carrying blocks.
+
+`EdgeGuardMiddleware` is the only component allowed to short-circuit. It reads
+an immutable in-memory snapshot and evaluates, in a fixed order:
+
+```
+always-pass prefixes → allowlist → operator block → engine ban → geo policy
+```
+
+`ResponseObservationMiddleware` runs inside the guard, awaits the upstream,
+classifies the status, and is the only thing that can create an engine ban.
+
+### Rulings on the open questions OPEN-1 left
+
+| Q | Ruling | Why |
+|---|--------|-----|
+| Q1 — does M bound the streak or the ban? | **Both, as two parameters.** `StreakWindow` bounds the streak; `BanDuration` is separate. | "N раз підряд на M хвилин" reads both ways; dropping one loses a knob the operator needs. |
+| Q2 — `> 400` or `>= 400`? | **Inclusive of 400** (`400-499`). | A malformed-body probe answers 400 and must count. |
+| Q3 — do 5xx count? | **Never a ban; always an alert.** | A broken deploy makes every honest client draw consecutive 5xx; the first bad release would ban the site's own visitors. |
+| Q4 — what is the source key? | **Normalised IP**: IPv4 as-is, IPv6 grouped to `/64`, IPv4-mapped v6 collapsed. Allowlist matches the raw address instead. | A bot rotating inside one v6 allocation is one source; an operator writing a CIDR should mean exactly that. |
+| Q5 — one block table or two? | **One table, `Source` provenance column.** | Manual and automatic coexist permanently; clearing one kind must never touch the other, and the admin UI should not have to know about two tables. |
+| Q6 — does the 301 survive for automatic bans? | **No: engine bans answer 403 + `Retry-After`; operator blocks keep 301.** A per-entry `RedirectTo` overrides both. | A 301 is a good answer to a scanner and a baffling one to a customer whose office IP was caught. |
+| Q7 — allowlist and override | **Allowlist outranks every pillar and survives the toggle; the always-pass prefixes are the self-recovery hatch.** | A ban with no exemption path eventually blocks someone who matters at the worst moment. |
+| Q8 — retention | **Aggregates only, aged out by a worker** (`ObservationRetention`, `BanRetention`). | The reference repo left raw-IP TTL unresolved; storing no request log makes the question smaller. |
+
+### Why not the alternatives
+
+* **Three independent middlewares** (what the reference repo does today):
+  precedence becomes registration order, and an allowlisted operator in a
+  denied country gets whichever guard runs first.
+* **Two block tables**: makes "clear engine bans" a table operation and invites
+  a future merge that loses data.
+* **NativeAOT**: rejected in the reference and recorded there; not relitigated.
+* **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
+  varies its UA multiplies into many sources and never reaches the threshold.
+* **Banning on 5xx because the original wording said `> 400`**: turns an outage
+  into a second, self-inflicted outage.
+
+## Properties the tests hold
+
+* A ban never feeds its own streak — the guard refuses before the observer runs.
+* The admin surface is never observed either: an operator's syntax error in an
+  admin call must not lock them out.
+* Memory is bounded (`MaxTrackedSources`, LRU + idle TTL); the request path
+  never touches the database; a stale snapshot is served while one background
+  refresh runs; a failed refresh keeps the previous snapshot (fail closed for
+  blocks, fail open for geo).
+* Durable writes are coalesced to one per source per `ObservationWriteInterval`.
+* Ban writes are serialised in-process: the observer runs after the response is
+  written, so the next request can arrive while the ban is still landing.
+
+## What building it taught us about the design
+
+Recorded because they are the places a reader will otherwise step in again.
+
+1. **`ctx.RequestAborted` is the wrong token for post-response work.** The ban
+   write was silently cancelled: the client had already hung up, so the request
+   that *proved* the source abusive was the one that failed to record it.
+2. **SQLite cannot compare a `DateTimeOffset`** — the provider stores it as text
+   and refuses the query at translation time, which kills every "is this ban
+   still live" and "has this row aged out" predicate. Timestamps are stored as
+   integers on SQLite and stay `timestamptz` on PostgreSQL.
+3. **CIDR masking order matters.** Masking the partial octet after zeroing the
+   rest silently widens the prefix (`198.51.100.24/19` became `198.51.0.0`).
+   Caught by a unit test, not by review.
+4. **An empty string in `appsettings.json` defeats the environment fallback**
+   (`??` does not fire on `""`), which is how a geo database and an admin token
+   go missing in a deployment that looks configured.
+5. **The configuration binder appends to a collection default** rather than
+   replacing it, so a non-empty default produced a duplicated redirect target.
+6. **Two requests finishing together both saw "no ban yet"** and raced into the
+   unique index; the loser's evidence was lost. Now serialised behind a gate.
+
+## Evolution triggers
+
+1. A shared-egress IPv4 (carrier NAT, office, campus) banned by honest traffic
+   → the per-address v4 key is wrong and keying must move to session or
+   connection.
+2. Geo enforced on a stale MMDB → staleness must become an operational alarm,
+   not a `/healthz` field.
+3. Multi-instance edge → the in-memory streak map must move to a shared store.
+4. A need for a raw request log → the GDPR question the reference repo never
+   closed comes back with sharper edges.

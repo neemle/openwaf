@@ -1,0 +1,84 @@
+namespace OpenWaf.Domain.Policy;
+
+/// <summary>
+/// The whole edge policy as one immutable snapshot, read from configuration
+/// and from the <c>policy_settings</c> row (the DB wins where a key is set,
+/// so the operator can change the toggle without a redeploy).
+///
+/// Q1 is settled here: the streak window (M) and the ban duration are two
+/// separate parameters. "N раз підряд на M хвилин" bounds the streak; how
+/// long a ban then lasts is a different question and gets its own knob.
+/// </summary>
+public sealed record EdgePolicy
+{
+    public EnforcementMode Mode { get; init; } = EnforcementMode.Observe;
+
+    /// <summary>N — consecutive refusals that trigger a ban.</summary>
+    public int StreakThreshold { get; init; } = 10;
+
+    /// <summary>M — the gap between two refusals that still counts as the same
+    /// streak. A gap longer than this restarts the streak at 1.</summary>
+    public TimeSpan StreakWindow { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>How long an engine ban stays live.</summary>
+    public TimeSpan BanDuration { get; init; } = TimeSpan.FromMinutes(60);
+
+    /// <summary>Q2: the refusal class is inclusive of 400 — a malformed-body
+    /// probe answers 400 and must count.</summary>
+    public StatusRange RefusalRange { get; init; } = new(400, 499);
+
+    /// <summary>Q3: 5xx is an alert, never a ban.</summary>
+    public StatusRange ServerErrorRange { get; init; } = new(500, 599);
+
+    /// <summary>Q4: source key granularity. IPv6 is grouped to /64 so a bot
+    /// rotating addresses inside one provider allocation is one source, and a
+    /// whole office behind one v4 address stays one source (accepted cost,
+    /// documented, mitigated by the allowlist).</summary>
+    public int Ipv4KeyPrefixLength { get; init; } = 32;
+    public int Ipv6KeyPrefixLength { get; init; } = 64;
+
+    /// <summary>Hard bound on the in-memory streak map. Beyond it the oldest
+    /// sources are evicted, so a scanner farm cannot grow the process.
+    /// (LEAS-785 is the cautionary tale: an unbounded ConcurrentDictionary.)</summary>
+    public int MaxTrackedSources { get; init; } = 10_000;
+
+    /// <summary>Write-amplification cap: at most one durable observation per
+    /// source per this interval.</summary>
+    public TimeSpan ObservationWriteInterval { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>A source state nobody has touched for this long is evicted.</summary>
+    public TimeSpan StateIdleTtl { get; init; } = TimeSpan.FromHours(2);
+
+    /// <summary>How long a ban's evidence row survives after it stops being live.</summary>
+    public TimeSpan BanRetention { get; init; } = TimeSpan.FromDays(7);
+
+    /// <summary>How long an observation row survives without traffic.</summary>
+    public TimeSpan ObservationRetention { get; init; } = TimeSpan.FromDays(7);
+
+    public GeoMode Geo { get; init; } = GeoMode.Off;
+
+    /// <summary>Whether X-Forwarded-For / CF-Connecting-IP may define the
+    /// source address. Off by default: if the header is attacker-controlled
+    /// every request gets a fresh source key and no streak ever matures.</summary>
+    public bool TrustProxyHeaders { get; init; }
+
+    /// <summary>Response the edge gives an engine ban. 403, not 301: a 301 is
+    /// a good answer to a scanner and a baffling one to a customer whose
+    /// office IP was caught (Q6).</summary>
+    public int EngineBlockStatus { get; init; } = 403;
+
+    /// <summary>Response the edge gives an operator block when the entry has no
+    /// per-entry redirect. Defaults to the reference behaviour: 301 to a
+    /// honey-pot list, because scanners follow redirects and honest users
+    /// typed nothing.</summary>
+    public int OperatorBlockStatus { get; init; } = 301;
+    public IReadOnlyList<string> DefaultRedirectTargets { get; init; } =
+        new[] { "https://www.iana.org/help/example-domains" };
+
+    /// <summary>Paths that never consult the guard, so an operator who blocks
+    /// their own address can still reach the admin API and undo it.</summary>
+    public IReadOnlyList<string> AlwaysPassPrefixes { get; init; } =
+        new[] { "/admin-api", "/admin", "/healthz", "/readyz", "/openapi", "/swagger" };
+
+    public static EdgePolicy Default { get; } = new();
+}

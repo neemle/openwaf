@@ -1,0 +1,39 @@
+# The edge in front of an application it knows nothing about. That is the
+# point: openwaf decides on what the upstream answered, so the upstream can be
+# anything. `upstream` here is nginx purely so the compose file demonstrates a
+# ban with nothing but curl.
+#
+# Before starting: set OPENWAF_ADMIN_TOKEN. Without it the admin API is closed
+# (404), which is the safe default, not a misconfiguration.
+services:
+  edge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      OPENWAF_ADMIN_TOKEN: ${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before starting}
+      OpenWaf__Policy__Mode: Enforce
+      OpenWaf__Policy__StreakThreshold: "10"
+      OpenWaf__Policy__StreakWindow: "00:05:00"
+      OpenWaf__Policy__BanDuration: "01:00:00"
+      # Only turn this on when the edge sits behind a proxy you control and
+      # whose address you have allowlisted. If X-Forwarded-For is
+      # attacker-controlled, every request gets a fresh source key and no
+      # streak ever matures.
+      OpenWaf__Policy__TrustProxyHeaders: "false"
+      ReverseProxy__Clusters__upstream__Destinations__upstream1__Address: "http://upstream:80/"
+    volumes:
+      - openwaf-data:/app/data
+      - openwaf-geoip:/app/geoip
+    depends_on:
+      - upstream
+
+  upstream:
+    image: nginx:alpine
+    restart: unless-stopped
+
+volumes:
+  openwaf-data:
+  openwaf-geoip:

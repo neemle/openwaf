@@ -1,0 +1,78 @@
+using OpenWaf.Domain.Security;
+
+namespace OpenWaf.Edge.Admin;
+
+internal sealed record BlockDto(
+    long Id,
+    string SourceKey,
+    string Source,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? ExpiresAt,
+    bool Live,
+    string? Reason,
+    string? RedirectTo,
+    int? ConsecutiveRefusals,
+    int? LastStatusCode,
+    string? LastPath,
+    string? LastUserAgent,
+    string? LastCountryCode,
+    string? LastCity);
+
+internal sealed record NewBlockRequest(string Ip, string? Reason, string? RedirectTo);
+
+internal sealed record AllowDto(long Id, string Match, string? Note, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt);
+
+internal sealed record NewAllowRequest(string Match, string? Note, int? ExpiresInMinutes);
+
+internal sealed record PolicyDto(
+    string Mode,
+    int StreakThreshold,
+    double StreakWindowMinutes,
+    double BanDurationMinutes,
+    string RefusalRange,
+    string ServerErrorRange,
+    string Geo,
+    bool TrustProxyHeaders,
+    int MaxTrackedSources,
+    int Ipv4KeyPrefixLength,
+    int Ipv6KeyPrefixLength,
+    int EngineBlockStatus,
+    int OperatorBlockStatus,
+    IReadOnlyList<string> DefaultRedirectTargets);
+
+/// <summary>Every field is optional and null means "leave it alone" — a
+/// partial update is the only sane shape for a live policy knob.</summary>
+internal sealed record PolicyUpdateRequest(
+    string? Mode,
+    int? StreakThreshold,
+    double? StreakWindowMinutes,
+    double? BanDurationMinutes,
+    string? RefusalRange,
+    string? ServerErrorRange,
+    string? Geo,
+    bool? TrustProxyHeaders,
+    int? MaxTrackedSources,
+    int? Ipv4KeyPrefixLength,
+    int? Ipv6KeyPrefixLength,
+    int? EngineBlockStatus,
+    int? OperatorBlockStatus,
+    string[]? DefaultRedirectTargets);
+
+internal sealed record ObservationDto(
+    string SourceKey,
+    DateTimeOffset LastSeenAt,
+    int MaxConsecutiveRefusals,
+    int TotalRefusals,
+    int TotalServerErrorStreak,
+    int? LastStatusCode,
+    string? LastPath,
+    string? LastCountryCode,
+    string? LastCity);
+
+internal static class DtoMapper
+{
+    public static BlockDto ToDto(this BlockEntry b, DateTimeOffset now) => new(
+        b.Id, b.SourceKey, b.Source == BlockSource.Operator ? "operator" : "engine",
+        b.CreatedAt, b.ExpiresAt, b.IsLive(now), b.Reason, b.RedirectTo, b.ConsecutiveRefusals,
+        b.LastStatusCode, b.LastPath, b.LastUserAgent, b.LastCountryCode, b.LastCity);
+}
