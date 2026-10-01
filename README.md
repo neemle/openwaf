@@ -142,6 +142,38 @@ runtime through `PUT /admin-api/policy`, which persists to `policy_settings`.
 | `EngineBlockStatus` / `OperatorBlockStatus` | `403` / `301` | what a block answers |
 | `DefaultRedirectTargets` | iana example | honey-pot targets for operator blocks |
 
+A `PUT` whose value is outside its range is a **400 that names the key and the
+range**, not a 200 that quietly keeps the old value. Both halves of that matter,
+and both were measured on the shipped image (`openwaf:ci`) before the fix:
+`{"streakThreshold":0}`, `{"maxTrackedSources":0}`, `{"banDurationMinutes":-1}`,
+`{"streakWindowMinutes":0}` and `{"refusalRange":"not-a-range"}` each answered
+200 with the untouched policy in the body and zero log lines, so the operator
+read a success that had not happened; `{"engineBlockStatus":1000}` was stored
+and obeyed, after which every banned request died as
+`curl: (1) Unsupported HTTP/1 subversion in response` — no HTTP response at all;
+and `{"ipv4KeyPrefixLength":0}` collapsed every IPv4 address into one source key
+(`*`), so a single 404 banned the whole address family — three never-seen
+addresses were refused on their first request.
+
+| field | accepted | why the floor is where it is |
+|-------|----------|------------------------------|
+| `streakThreshold` | 1–1000 | 0 is not "never ban" — that is `mode: Off` |
+| `streakWindowMinutes` | 0.01–1440 | past a day it is a record, not a streak |
+| `banDurationMinutes` | 0.01–10080 | a ban that outlives its evidence row cannot be explained |
+| `maxTrackedSources` | 1–1000000 | the bound exists to stop the process being grown at request rate |
+| `ipv4KeyPrefixLength` | 8–32 | below /8 one key is most of the internet; at 0 it is all of it |
+| `ipv6KeyPrefixLength` | 32–128 | an /32 is one provider's block; below that a key spans allocations |
+| `engineBlockStatus` | 400–599 | a block must answer with a status that means blocked |
+| `operatorBlockStatus` | 301 or 400–599 | 301 is the redirect; any other 3xx is a redirect with no Location |
+| `refusalRange` / `serverErrorRange` | `low-high` inside 100–599 | a range matching nothing is a pillar switched off by a typo |
+| `defaultRedirectTargets` | absolute http(s) URLs | they are written into a `Location` header |
+
+Two more layers for a value that arrives without the API — a restored backup, a
+hand edit: a `policy_settings` row outside its range is ignored at load with a
+warning naming the key and the value, and `DecisionEngine` refuses to put a
+status the wire cannot carry (outside 100–999) on a response at all, answering
+403 instead. The ranges live in one file, `OpenWaf.Domain/Policy/PolicyBounds.cs`.
+
 One key is not policy and cannot be changed at runtime, because it decides how
 long this process may keep enforcing a list that is already out of date:
 
@@ -332,11 +364,11 @@ macOS working tree make the next `--no-build` try to exec an ELF file — inside
 `mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
 against the host daemon, so the image build and the stack are Linux.
 
-Rehearsed 2026-10-01, most recently at `c7dae28`. Source gates: Ubuntu
+Rehearsed 2026-10-01, most recently at `52f4167`. Source gates: Ubuntu
 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned `10.0.100`,
 `rollForward: latestFeature` — which is also the answer to whether
-`setup-dotnet` with `10.0.x` satisfies the pin), unit **59/59**, integration
-**37/37**, smoke **19/19**, first try, nothing to fix. The first
+`setup-dotnet` with `10.0.x` satisfies the pin), unit **105/105**, integration
+**55/55**, smoke **19/19**, first try, nothing to fix. The first
 rehearsal of this pipeline timed a cold container and a cold NuGet cache at
 **1:02.81**; the runs after it were not re-timed, so that is the only wall clock
 measured here, and the source job's 25-minute timeout is not close either way.
@@ -373,9 +405,9 @@ on the next request from that address. All three scenes in one cold run:
 Honest status of the workflow itself: it has never executed on a GitHub-hosted
 runner, because the repository has no remote. It *has* been executed start to
 finish by a local Actions-compatible runner — `nektos/act` 0.2.89 on
-`catthehacker/ubuntu:act-latest`, most recently at `c7dae28` — and every job
+`catthehacker/ubuntu:act-latest`, most recently at `52f4167` — and every job
 reported success: `lint` (both pinned tools download, verify their checksums
-and find nothing), `source` (unit 59/59, integration 37/37, smoke 19/19),
+and find nothing), `source` (unit 105/105, integration 55/55, smoke 19/19),
 `image` (`openwaf:ci` 261 MB, compose smoke 43 passed / 0 failed), `console`
 (33 assertions / 0 failed with `playwright@1.63.0` and `chromium-1243`,
 screenshot artifact published) and the `freshness` job (pin 2026-10 = newest
