@@ -22,10 +22,28 @@ internal sealed class EdgeStateWarmer(
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
 
-        var provider = Environment.GetEnvironmentVariable("OPENWAF_DB_PROVIDER");
-        if (!string.Equals(provider, "external", StringComparison.OrdinalIgnoreCase))
+        // Migrations are the schema of record for the provider that actually
+        // runs in production — PostgreSQL. A migration set is provider-shaped
+        // SQL, so it is not applied to the SQLite default; there the schema is
+        // created from the model instead. OPENWAF_SCHEMA=none leaves both alone
+        // when an operator manages the schema themselves.
+        var isSqlite = string.Equals(
+            Environment.GetEnvironmentVariable("Database__Provider") ?? "sqlite",
+            "sqlite", StringComparison.OrdinalIgnoreCase);
+        var strategy = Environment.GetEnvironmentVariable("OPENWAF_SCHEMA")
+            ?? (isSqlite ? "ensurecreated" : "migrate");
+
+        switch (strategy.ToLowerInvariant())
         {
-            await db.Database.EnsureCreatedAsync(cancellationToken);
+            case "ensurecreated":
+                await db.Database.EnsureCreatedAsync(cancellationToken);
+                break;
+            case "migrate":
+                await db.Database.MigrateAsync(cancellationToken);
+                break;
+            default:
+                log.LogInformation("edge: schema management left to the operator (OPENWAF_SCHEMA={Strategy})", strategy);
+                break;
         }
 
         await state.WarmUpAsync(cancellationToken);

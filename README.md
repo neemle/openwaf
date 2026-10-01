@@ -108,6 +108,21 @@ runtime through `PUT /admin-api/policy`, which persists to `policy_settings`.
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
 
+## Schema
+
+Migrations are the schema of record for PostgreSQL, which is the provider a
+real deployment runs:
+
+```bash
+cd dotnet
+dotnet ef migrations add <Name> --project OpenWaf.Infrastructure --startup-project OpenWaf.Infrastructure
+```
+
+A migration set is provider-shaped SQL, so it is not applied to the SQLite
+default — there the schema is created from the model at startup. `OPENWAF_SCHEMA`
+overrides the choice: `migrate`, `ensurecreated`, or `none` when an operator
+manages the schema themselves.
+
 ## Admin API
 
 Requires `X-Admin-Token` (or `?token=`). **No token configured means the admin
