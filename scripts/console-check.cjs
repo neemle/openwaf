@@ -174,6 +174,22 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     (await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))).indexOf(WRITE_CIDR) === -1,
     JSON.stringify(await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))));
 
+  // The failure mode worth asserting on a write form is the quiet one: the
+  // operator believes they blocked an address and did not. A typo in the field
+  // must come back as the API's own error, not as a status line that says
+  // nothing and a table that gains no row.
+  await page.fill('#blockIp', 'not-an-ip');
+  await page.click('#addBlock');
+  await page.waitForFunction(
+    () => /not an IP address/.test(document.getElementById('status').textContent),
+    null, { timeout: 10000 }).catch(() => {});
+  const errStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+  const rowsAfterBad = await cells('#blocks tbody tr');
+  check('a bad address in the block form surfaces the API error instead of looking like success',
+    /not an IP address/.test(errStatus), errStatus);
+  check('and no phantom row appears for the address that was rejected',
+    !rowsAfterBad.some((r) => r[0] === 'not-an-ip'), JSON.stringify(rowsAfterBad.map((r) => r[0])));
+
   // The country rule toggle is the one control here that changes policy for
   // everyone, so the gate turns it and turns it back. There is no DELETE for a
   // country rule — PUT allowed=true is as close to "back to how it was" as the

@@ -17,7 +17,9 @@
 # scripts/ci-linux-rehearsal.sh runs the source-tree gates (restore, build, unit,
 # integration, smoke) inside mcr.microsoft.com/dotnet/sdk:10.0 — Ubuntu 24.04.5,
 # SDK 10.0.401 resolving the pinned global.json, 54/54 + 28/28 + 19/19 on
-# 2026-10-01, first try. The image and compose gates already run a Linux image;
+# 2026-10-01, first try, 1:02.81 wall with a cold container and a cold NuGet
+# cache — evidence that the 25-minute timeout below is not near. The image and compose
+# gates already run a Linux image;
 # the console gate needs a Chromium and stays macOS-verified until this file
 # actually executes.
 
@@ -117,7 +119,7 @@ jobs:
   #
   # Honest status: this job has never run on a runner, like the rest of the
   # file. What was verified is the gate it calls — scripts/ci-gates.sh console
-  # passed locally (24 assertions, playwright-core 1.61.1), and its negative
+  # passed locally (26 assertions, playwright-core 1.61.1), and its negative
   # control (a wrong token) exits 1 rather than reporting success. The step
   # calls the gate by name rather than retyping the script, so the CI definition
   # and the operator command cannot drift.

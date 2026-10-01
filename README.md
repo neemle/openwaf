@@ -224,7 +224,7 @@ deployment.
 
 The console gate starts the stack, seeds a source sitting at 2 of a threshold of
 3 and an operator block with a reason, drives `/admin` in a real Chromium, and
-asserts 24 things. The read side: it authenticated, listed the streak as
+asserts 26 things. The read side: it authenticated, listed the streak as
 current-over-threshold rather than as a historical maximum, listed the operator
 block with its reason, listed observations and countries with bars that have
 real pixel widths, kept the token out of the markup, and threw no javascript.
@@ -235,8 +235,12 @@ then refused (301 with the policy's redirect Location — the probe uses
 comes back 200, which is how this assertion first read as a failure while the
 edge was refusing the client the whole time), the per-row delete removes that one
 ban and the address reaches the upstream again, an allow entry appears with an
-expiry and can be removed, and a country rule can be set and put back. Then the
-pass repeats at 375 px in dark mode, where the document must not scroll sideways
+expiry and can be removed, and a country rule can be set and put back. The quiet
+failure mode is asserted too: typing `not-an-ip` into the block form has to come
+back as the API's own error (`not an IP address: not-an-ip`) with no new row,
+because an operator who believes they blocked an address and did not is worse
+than an operator with no console at all. Then the pass repeats at 375 px in dark
+mode, where the document must not scroll sideways
 and the status line must clear WCAG AA (measured 11.85:1). It needs `playwright-core`
 (`PLAYWRIGHT_CORE=/path/to/it`) and exits 2 when that is missing — a gate that
 reports success having asserted nothing is worse than no gate. Its negative
@@ -253,7 +257,9 @@ and smoke inside `mcr.microsoft.com/dotnet/sdk:10.0`. Rehearsed 2026-10-01:
 Ubuntu 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned
 `10.0.100`, `rollForward: latestFeature` — which is also the answer to whether
 `setup-dotnet` with `10.0.x` satisfies the pin), unit **54/54**, integration
-**28/28**, smoke **19/19**, first try, nothing to fix.
+**28/28**, smoke **19/19**, first try, nothing to fix. Wall clock for the whole
+rehearsal with a cold container and a cold NuGet cache: **1:02.81** — the source
+job's 25-minute timeout is not close, even allowing for a runner's slower CPU.
 
 It does not cover `compose-smoke` (needs a docker daemon inside the container) or
 the console gate (needs a real Chromium). Both of those already drive a Linux
