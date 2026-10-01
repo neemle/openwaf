@@ -16,6 +16,12 @@
 # no shell, no wget and no curl, so the binary is the only probe available.
 
 ARG DOTNET_VERSION=10.0
+# Global scope on purpose: an ARG declared inside a stage is not visible to a
+# later stage, and the geoip stage re-declares these without defaults to pick
+# these values up. Declaring them after the build stage is what made the URL
+# expand to dbip-city-lite-.mmdb.gz and 404 in the geoip stage.
+ARG DBIP_VERSION=2026-09
+ARG DBIP_EDITION=country
 
 FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS restore
 WORKDIR /src
@@ -42,27 +48,36 @@ RUN dotnet publish OpenWaf.Edge/OpenWaf.Edge.csproj \
 # no shell, so there is no mkdir at runtime.
 RUN mkdir -p /publish/data /publish/geoip
 
-# GeoIP: dbip-city-lite, free and redistributable, same MMDB binary format as
+# GeoIP: dbip lite editions, free and redistributable, same MMDB binary format as
 # MaxMind. Kept under the legacy GeoLite2-Country.mmdb name so one env var
 # covers both, and the reader sniffs Metadata.DatabaseType rather than trusting
-# the filename — a city database stored under a country name is exactly the
-# trap the reference repo documented.
+# the filename — a database stored under a country name is exactly the
+# trap the reference repo documented. MaxMindGeoIpLookup reads DatabaseType,
+# never the name, so either edition below works without a code change.
 #
 # DBIP_VERSION is pinned, which means the database ages with the image. /healthz
 # reports the loaded database's build date so a stale one is visible at runtime,
 # not only at build time; bump this argument in CI on a schedule.
-ARG DBIP_VERSION=2026-09
+#
+# DBIP_EDITION=country is the default: the geo pillar decides on the ISO country
+# code, and country-lite is 4 MB compressed / 6 MB on disk. city-lite is 60 MB
+# compressed / 127 MB on disk and buys only the city+region columns on
+# observations (the map UI). Build --build-arg DBIP_EDITION=city for that.
+#
 # Downloaded in its own stage with a static curl image: doing it in the SDK
 # stage means apt-get update on every cache miss, and that is the slowest and
 # least reproducible part of the build (observed: it stalls, the download
 # itself takes two seconds). gunzip is part of curlimages/curl's busybox.
+# The image runs as uid 100 (curl_user), so the download lands in /tmp, the
+# only world-writable directory in it; COPY re-owns the file as app:app.
 FROM curlimages/curl:8.10.1 AS geoip
 ARG DBIP_VERSION
-RUN mkdir -p /geoip && \
+ARG DBIP_EDITION
+RUN mkdir -p /tmp/geoip && \
     curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
-      "https://download.db-ip.com/free/dbip-city-lite-${DBIP_VERSION}.mmdb.gz" \
-      | gunzip > /geoip/GeoLite2-Country.mmdb && \
-    ls -la /geoip/GeoLite2-Country.mmdb
+      "https://download.db-ip.com/free/dbip-${DBIP_EDITION}-lite-${DBIP_VERSION}.mmdb.gz" \
+      | gunzip > /tmp/geoip/GeoLite2-Country.mmdb && \
+    ls -la /tmp/geoip/GeoLite2-Country.mmdb
 
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}-noble-chiseled AS runtime
 
@@ -70,7 +85,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}-noble-chiseled AS runtime
 WORKDIR /app/api
 COPY --from=build --chown=app:app /publish/api   /app/api
 COPY --from=build --chown=app:app /publish/data  /app/data
-COPY --from=geoip  --chown=app:app /geoip          /app/geoip
+COPY --from=geoip  --chown=app:app /tmp/geoip     /app/geoip
 
 USER app:app
 

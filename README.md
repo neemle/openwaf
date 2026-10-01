@@ -74,6 +74,11 @@ dotnet test dotnet/OpenWaf.slnx
 
 # the whole thing behind a proxy
 OPENWAF_ADMIN_TOKEN=change-me docker compose up --build
+
+# the assertions above, against the built image rather than the source tree:
+# image HEALTHCHECK, streak ban over a socket, per-source isolation, operator
+# block, allowlist precedence, country deny
+OPENWAF_ADMIN_TOKEN=change-me ./scripts/compose-smoke.sh
 ```
 
 Point one probe at it and watch the ban:
@@ -172,6 +177,7 @@ dotnet/
   OpenWaf.Tests.Unit/      36 tests over the decision logic
   OpenWaf.Tests.Integration/  14 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
+scripts/compose-smoke.sh     24 assertions against the built image (compose + nginx)
 docs/ARCHITECTURE.md       the design authority and its rulings
 ```
 
