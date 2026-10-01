@@ -16,7 +16,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 : "${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before running}"
 export OPENWAF_ADMIN_TOKEN
 EDGE=${EDGE:-http://127.0.0.1:8080}
@@ -83,22 +83,22 @@ check 'mode is Enforce on the wire' 'Enforce' "$(curl -s "$EDGE/healthz" | sed -
 
 echo '- streak ban (N=3)'
 for i in 1 2 3; do
-  check "probe $i from the scanner reaches the upstream" '404' "$(code -H "$(xff $SCANNER)" "$EDGE/wp-login.php")"
+  check "probe $i from the scanner reaches the upstream" '404' "$(code -H "$(xff "$SCANNER")" "$EDGE/wp-login.php")"
 done
 now_ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
 t0=$(now_ms); lag=0; c=''
 for _ in $(seq 1 40); do
-  c=$(code -H "$(xff $SCANNER)" "$EDGE/xmlrpc.php")
+  c=$(code -H "$(xff "$SCANNER")" "$EDGE/xmlrpc.php")
   [ "$c" = 403 ] && break
   lag=$(( $(now_ms) - t0 ))
   sleep 0.25
 done
 check 'the scanner is now banned'        '403' "$c"
-check 'a bystander is unaffected'        '404' "$(code -H "$(xff $BYSTANDER)" "$EDGE/wp-login.php")"
-check 'ban carries Retry-After'          'yes' "$(hdr -H "$(xff $SCANNER)" "$EDGE/xmlrpc.php" | grep -qi '^retry-after:' && echo yes || echo no)"
-check 'ban names its reason'             'yes' "$(curl -s -H "$(xff $SCANNER)" "$EDGE/xmlrpc.php" | grep -q 'consecutive refusals' && echo yes || echo no)"
+check 'a bystander is unaffected'        '404' "$(code -H "$(xff "$BYSTANDER")" "$EDGE/wp-login.php")"
+check 'ban carries Retry-After'          'yes' "$(hdr -H "$(xff "$SCANNER")" "$EDGE/xmlrpc.php" | grep -qi '^retry-after:' && echo yes || echo no)"
+check 'ban names its reason'             'yes' "$(curl -s -H "$(xff "$SCANNER")" "$EDGE/xmlrpc.php" | grep -q 'consecutive refusals' && echo yes || echo no)"
 check 'engine ban is listed for the scanner' '1' "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$SCANNER'")"
-check 'a banned source still reaches the console' '200' "$(code -H "$(xff $SCANNER)" "$EDGE/admin")"
+check 'a banned source still reaches the console' '200' "$(code -H "$(xff "$SCANNER")" "$EDGE/admin")"
 check 'the console markup carries no token' 'yes' "$(curl -s "$EDGE/admin" | grep -q "$OPENWAF_ADMIN_TOKEN" && echo no || echo yes)"
 check 'the console is html, not a proxy miss' 'text/html' "$(curl -s -o /dev/null -w '%{content_type}' "$EDGE/admin" | cut -d';' -f1)"
 printf '  info enforcement lag after the ban was written: %s ms\n' "${lag:-0}"
@@ -107,23 +107,23 @@ echo '- clearing only engine bans leaves the operator list alone'
 admin -X POST -H 'Content-Type: application/json' \
   -d "{\"ip\":\"$OFFICE\",\"reason\":\"confirmed scraper\",\"redirectTo\":\"https://honeypot.example.org/\"}" \
   "$EDGE/admin-api/blocks" >/dev/null
-check 'operator block redirects' '301' "$(code -H "$(xff $OFFICE)" "$EDGE/any/path")"
+check 'operator block redirects' '301' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"
 check 'redirect target is honoured' 'https://honeypot.example.org/' \
-  "$(hdr -H "$(xff $OFFICE)" "$EDGE/any/path" | sed -n 's/^[Ll]ocation: //p')"
+  "$(hdr -H "$(xff "$OFFICE")" "$EDGE/any/path" | sed -n 's/^[Ll]ocation: //p')"
 admin -X DELETE "$EDGE/admin-api/blocks?source=engine" >/dev/null
-check 'the scanner passes again once its ban is cleared' '404' "$(code -H "$(xff $SCANNER)" "$EDGE/xmlrpc.php")"
-check 'operator block survives the clear' '301' "$(code -H "$(xff $OFFICE)" "$EDGE/any/path")"
+check 'the scanner passes again once its ban is cleared' '404' "$(code -H "$(xff "$SCANNER")" "$EDGE/xmlrpc.php")"
+check 'operator block survives the clear' '301' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"
 
 echo '- allowlist outranks the operator block'
 admin -X POST -H 'Content-Type: application/json' -d "{\"match\":\"$OFFICE\",\"note\":\"smoke\"}" "$EDGE/admin-api/allow" >/dev/null
-check 'allowlisted source gets through' '404' "$(code -H "$(xff $OFFICE)" "$EDGE/any/path")"
+check 'allowlisted source gets through' '404' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"
 ALLOW_ID=$(admin "$EDGE/admin-api/allow" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)
 admin -X DELETE "$EDGE/admin-api/allow/$ALLOW_ID" >/dev/null
-check 'block returns when the allow entry goes' '301' "$(code -H "$(xff $OFFICE)" "$EDGE/any/path")"
+check 'block returns when the allow entry goes' '301' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"
 admin -X DELETE "$EDGE/admin-api/blocks?source=operator" >/dev/null
 
 echo '- country deny list'
-check 'the geo source reaches the upstream while geo is off' '404' "$(code -H "$(xff $GEO_IP)" "$EDGE/no-such-page")"
+check 'the geo source reaches the upstream while geo is off' '404' "$(code -H "$(xff "$GEO_IP")" "$EDGE/no-such-page")"
 # The observation stream is deliberately coalesced (one durable upsert per
 # source per ObservationWriteInterval), so the evidence appears on a timer, not
 # on the request. Wait for it instead of assuming a second is enough.
@@ -136,11 +136,11 @@ printf '  info %s resolves to %s in the bundled database\n' "$GEO_IP" "${COUNTRY
 if [ -n "${COUNTRY:-}" ]; then
   admin -X PUT "$EDGE/admin-api/countries/$COUNTRY?allowed=false" >/dev/null
   admin -X PUT -H 'Content-Type: application/json' -d '{"geo":"DenyList"}' "$EDGE/admin-api/policy" >/dev/null
-  check "a denied country is refused" '451' "$(code -H "$(xff $GEO_IP)" "$EDGE/no-such-page")"
-  check 'another source still passes' '404' "$(code -H "$(xff $BYSTANDER)" "$EDGE/wp-login.php")"
+  check "a denied country is refused" '451' "$(code -H "$(xff "$GEO_IP")" "$EDGE/no-such-page")"
+  check 'another source still passes' '404' "$(code -H "$(xff "$BYSTANDER")" "$EDGE/wp-login.php")"
   admin -X PUT "$EDGE/admin-api/countries/$COUNTRY?allowed=true" >/dev/null
   admin -X PUT -H 'Content-Type: application/json' -d '{"geo":"Off"}' "$EDGE/admin-api/policy" >/dev/null
-  check 'geo off restores the country' '404' "$(code -H "$(xff $GEO_IP)" "$EDGE/no-such-page")"
+  check 'geo off restores the country' '404' "$(code -H "$(xff "$GEO_IP")" "$EDGE/no-such-page")"
 else
   FAIL=$((FAIL+1)); printf '  FAIL %-54s no country resolved for %s\n' 'geo pillar' "$GEO_IP"
 fi

@@ -28,6 +28,31 @@ env:
   OPENWAF_ADMIN_TOKEN: ci-only-throwaway
 
 jobs:
+  lint:
+    name: lint the workflow and the shell
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # The linter itself is pinned to a version and a checksum, not piped from
+      # a setup script: a gate that can be moved by someone republishing a tag is
+      # not a gate. actionlint also checks the run: blocks below with shellcheck.
+      - name: actionlint (pinned, checksum verified)
+        run: |
+          VERSION=1.7.12
+          SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -no-color .github/workflows/ci.yml
+
+      # Both smoke scripts are gates, so a broken one has to fail loudly here
+      # rather than look like a passing run with zero assertions.
+      - name: shellcheck the smoke scripts
+        run: shellcheck -s bash scripts/*.sh
+
   source:
     name: build, test, smoke
     runs-on: ubuntu-latest
