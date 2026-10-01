@@ -319,15 +319,18 @@ macOS working tree make the next `--no-build` try to exec an ELF file — inside
 `mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
 against the host daemon, so the image build and the stack are Linux.
 
-Rehearsed 2026-10-01. Source gates: Ubuntu 24.04.5, SDK **10.0.401** resolving
-`dotnet/global.json` (pinned `10.0.100`, `rollForward: latestFeature` — which is
-also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin), unit
-**54/54**, integration **30/30**, smoke **19/19**, first try, nothing to fix;
-wall clock with a cold container and a cold NuGet cache **1:02.81**, so the
-source job's 25-minute timeout is not close even on a slower CPU. Compose gate on
-Linux: **41 passed, 0 failed** (27 before the geo-pin and alerting assertions),
-enforcement lag 12 ms and 36 ms in two runs. Console gate on Linux: **26
-assertions, 0 failed** — described below. `scripts/geo-db-freshness.sh` was run
+Rehearsed 2026-10-01, most recently at the alert-edge commit. Source gates:
+Ubuntu 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned
+`10.0.100`, `rollForward: latestFeature` — which is also the answer to
+whether `setup-dotnet` with `10.0.x` satisfies the pin), unit **58/58**,
+integration **32/32**, smoke **19/19**, first try, nothing to fix. The first
+rehearsal of this pipeline timed a cold container and a cold NuGet cache at
+**1:02.81**; the runs after it were not re-timed, so that is the only wall clock
+measured here, and the source job's 25-minute timeout is not close either way.
+Compose gate on Linux: **43 passed, 0 failed** (27 before the geo-pin and
+alerting assertions, 41 before the alert-edge ones), enforcement lag 0 ms, 12 ms
+and 36 ms in three runs. Console gate on Linux: **33 assertions, 0 failed** —
+described below. `scripts/geo-db-freshness.sh` was run
 in `mcr.microsoft.com/dotnet/sdk:10.0` too: current pin answers 0, and a forced
 `PIN=2026-05` answers 1 with the bump command, so the gate that decides whether
 the geo database is current behaves the same on the runner's OS.
