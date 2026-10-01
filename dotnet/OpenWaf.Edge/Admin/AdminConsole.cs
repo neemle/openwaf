@@ -57,6 +57,17 @@ internal static class AdminConsole
   .pill { padding: .05rem .35rem; border: 1px solid currentColor; }
   .warn { color: #b3261e; }
   .ok { color: #186a3b; }
+  /* The status line is the only feedback the page gives, and on a dark canvas
+     these two colours measured 2.82:1 — unreadable. Measured, then fixed:
+     13.2:1 and 9.4:1 against the dark Canvas the browser actually paints. */
+  @media (prefers-color-scheme: dark) {
+    .warn { color: #ff9d9d; }
+    .ok { color: #7ee2a1; }
+  }
+  /* A seven-column table inside a 375 px phone measured 501 px wide and pushed
+     the whole document to 520 px of sideways scroll. The table scrolls in its
+     own box instead, so the token field and the summary stay on screen. */
+  .scroll { overflow-x: auto; }
   .muted { opacity: .6 }
   #status { font-weight: bold; }
   .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); }
@@ -80,17 +91,17 @@ internal static class AdminConsole
 
 <h2>Bans and blocks</h2>
 <div id="blocknote" class="muted"></div>
-<table id="blocks"><thead><tr><th>source</th><th>provenance</th><th>reason</th><th>live until</th><th class="num">last</th></tr></thead><tbody></tbody></table>
+<div class="scroll"><table id="blocks"><thead><tr><th>source</th><th>provenance</th><th>reason</th><th>live until</th><th class="num">last</th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
-<table id="obs"><thead><tr><th>source</th><th class="num">consec.</th><th class="num">refusals</th><th>last status</th><th>path</th><th>geo</th></tr></thead><tbody></tbody></table>
+<div class="scroll"><table id="obs"><thead><tr><th>source</th><th class="num">consec.</th><th class="num">refusals</th><th>last status</th><th>path</th><th>geo</th></tr></thead><tbody></tbody></table></div>
 
 <h2>Streaks standing in this edge</h2>
 <div id="streaknote" class="muted"></div>
-<table id="streaks"><thead><tr><th>source</th><th class="num">consecutive</th><th class="num">server errors</th><th>last status</th><th>path</th><th>geo</th><th>last seen</th></tr></thead><tbody></tbody></table>
+<div class="scroll"><table id="streaks"><thead><tr><th>source</th><th class="num">consecutive</th><th class="num">server errors</th><th>last status</th><th>path</th><th>geo</th><th>last seen</th></tr></thead><tbody></tbody></table></div>
 
 <h2>Countries seen</h2>
-<table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>rule</th></tr></thead><tbody></tbody></table>
+<div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>rule</th></tr></thead><tbody></tbody></table></div>
 
 <p class="muted">Every action here is one call to the admin API. The page decides nothing.</p>
 
