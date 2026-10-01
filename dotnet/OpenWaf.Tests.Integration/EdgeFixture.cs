@@ -25,7 +25,8 @@ internal sealed class EdgeFixture : IAsyncDisposable
         int threshold = 3,
         string streakWindow = "00:05:00",
         string banDuration = "01:00:00",
-        string geo = "Off")
+        string geo = "Off",
+        int? refreshTtlSeconds = null)
     {
         Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
@@ -40,6 +41,8 @@ internal sealed class EdgeFixture : IAsyncDisposable
             // The only way to give a TestServer request a source address is a
             // header, so these tests exercise the trusted-proxy path too.
             builder.UseSetting("OpenWaf:Policy:TrustProxyHeaders", "true");
+            if (refreshTtlSeconds is { } ttl)
+                builder.UseSetting("OpenWaf:State:RefreshTtlSeconds", ttl.ToString());
             builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
         });
     }

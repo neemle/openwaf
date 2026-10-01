@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -45,6 +46,25 @@ public sealed class EdgeStateStore
     public EdgeSnapshot Current => _snapshot;
 
     public TimeSpan RefreshTtl { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Reads the configured TTL. The TTL is the bound on how stale the block
+    /// list may be, which makes it a security setting: an unparseable or
+    /// out-of-range value stops the process at startup instead of quietly
+    /// falling back to the default behind the operator's back. Unset means 30 s.
+    /// </summary>
+    public static TimeSpan ParseRefreshTtl(string? configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured)) return TimeSpan.FromSeconds(30);
+        if (!int.TryParse(configured.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds)
+            || seconds < 1 || seconds > 300)
+        {
+            throw new InvalidOperationException(
+                "OpenWaf:State:RefreshTtlSeconds must be a whole number of seconds between 1 and 300; "
+                + $"got \"{configured}\". Refusing to start rather than run with a block list of unknown staleness.");
+        }
+        return TimeSpan.FromSeconds(seconds);
+    }
 
     /// <summary>Blocking load, used once at startup.</summary>
     public Task WarmUpAsync(CancellationToken ct = default) => RefreshAsync(ct);

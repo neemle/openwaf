@@ -110,6 +110,13 @@ runtime through `PUT /admin-api/policy`, which persists to `policy_settings`.
 | `EngineBlockStatus` / `OperatorBlockStatus` | `403` / `301` | what a block answers |
 | `DefaultRedirectTargets` | iana example | honey-pot targets for operator blocks |
 
+One key is not policy and cannot be changed at runtime, because it decides how
+long this process may keep enforcing a list that is already out of date:
+
+| key | default | meaning |
+|-----|---------|---------|
+| `OpenWaf:State:RefreshTtlSeconds` | `30` | how stale the in-memory block list may get. On a single edge this is invisible; behind a load balancer it **is** the propagation delay — 23.7 s measured at ~36 req/s in `research/2026-10-01-multi-instance/`. Anything outside 1–300 aborts startup: the process exits non-zero and the log names the key. In Docker the container stays `Up` with nothing listening until the image `HEALTHCHECK` marks it unhealthy — that is what any startup failure in this image looks like, not a special case. `/healthz` reports the value an operator actually got, as `snapshotTtlSeconds`. |
+
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
 

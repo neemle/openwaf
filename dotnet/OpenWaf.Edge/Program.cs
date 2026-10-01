@@ -37,7 +37,18 @@ builder.Services.AddDbContext<OpenWafDbContext>(options =>
 // OPEN-2 architecture decision, not hidden.
 builder.Services.AddSingleton<StreakTracker>();
 builder.Services.AddSingleton<EdgePolicyProvider>();
-builder.Services.AddSingleton<EdgeStateStore>();
+builder.Services.AddSingleton(sp => new EdgeStateStore(
+    sp.GetRequiredService<IServiceScopeFactory>(),
+    sp.GetRequiredService<EdgePolicyProvider>(),
+    sp.GetRequiredService<ILogger<EdgeStateStore>>())
+{
+    // The TTL is how long this process may keep enforcing a block list that is
+    // already out of date. On one instance that is invisible; behind a load
+    // balancer it is the propagation delay measured in
+    // research/2026-10-01-multi-instance/, which is why it is configuration and
+    // not a constant.
+    RefreshTtl = EdgeStateStore.ParseRefreshTtl(builder.Configuration["OpenWaf:State:RefreshTtlSeconds"])
+});
 builder.Services.AddSingleton<BlockStore>();
 builder.Services.AddSingleton<AlertWriter>();
 // An empty string in appsettings.json is not the same as "unset" to the
@@ -75,6 +86,7 @@ app.MapGet("/healthz", (IGeoIpLookup geo, EdgeStateStore state) => Results.Ok(ne
     status = "ok",
     mode = state.Current.Policy.Mode.ToString(),
     snapshotAgeSeconds = Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
+    snapshotTtlSeconds = Math.Round(state.RefreshTtl.TotalSeconds, 1),
     geoLoaded = geo.IsLoaded,
     geoDatabase = geo.Info?.DatabaseType,
     geoBuiltAt = geo.Info?.BuildDate,
