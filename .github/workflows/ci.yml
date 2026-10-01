@@ -1,0 +1,79 @@
+# The gates OPEN-2's evidence rests on, run by something other than an agent who
+# chose to run them. Four mergeEvidence fields on that epic say "no CI pipeline
+# exists yet — every gate quoted above was run locally"; this closes that.
+#
+# Honest status of this file itself: every command below was run locally on the
+# commit that added it and passed. The workflow has not executed on a runner,
+# because the repository has no remote yet. Do not read this file as proof that
+# CI is green — it is proof of what CI will run.
+#
+# Timeouts are explicit. The first build of this project stalled ~12 minutes on
+# a single apt-get step; a hung job is worse than a failed one.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  # The compose smoke test needs a token to exercise the admin API. It is not a
+  # secret: it is a throwaway value for a stack that exists only inside the job.
+  OPENWAF_ADMIN_TOKEN: ci-only-throwaway
+
+jobs:
+  source:
+    name: build, test, smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the SDK pinned by dotnet/global.json
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Restore
+        run: dotnet restore dotnet/OpenWaf.slnx
+
+      # TreatWarningsAsErrors is set in Directory.Build.props, so this is also
+      # the warning gate.
+      - name: Build
+        run: dotnet build dotnet/OpenWaf.slnx -c Release --no-restore
+
+      - name: Unit tests — the decision core
+        run: dotnet test dotnet/OpenWaf.Tests.Unit/OpenWaf.Tests.Unit.csproj -c Release --no-build
+
+      - name: Integration tests — the real pipeline against a fake upstream
+        run: dotnet test dotnet/OpenWaf.Tests.Integration/OpenWaf.Tests.Integration.csproj -c Release --no-build
+
+      - name: Smoke — a running edge and a real upstream, curl assertions
+        run: ./scripts/smoke.sh
+
+  image:
+    name: build the image and smoke it
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The plain build, the one the README shows: this is the step that catches
+      # a Dockerfile regression the compose path would hide.
+      - name: docker build
+        run: docker build -t openwaf:ci .
+
+      - name: Image size
+        run: docker image ls openwaf:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+
+      # Brings up edge + nginx, waits for the image's own HEALTHCHECK, asserts 24
+      # things over a socket, and tears the stack down on exit.
+      - name: Compose smoke — the deployed image
+        run: ./scripts/compose-smoke.sh

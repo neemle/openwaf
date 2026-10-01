@@ -178,6 +178,7 @@ dotnet/
   OpenWaf.Tests.Integration/  15 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     24 assertions against the built image (compose + nginx)
+.github/workflows/ci.yml   runs all four gates on every push
 docs/ARCHITECTURE.md       the design authority and its rulings
 ```
 
