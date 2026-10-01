@@ -250,21 +250,30 @@ desktop and phone screenshots the CI job publishes as artifacts.
 ### The same gates on the runner's operating system
 
 Every green number above was produced on darwin; the workflow runs on
-`ubuntu-latest`. `scripts/ci-linux-rehearsal.sh` copies the tree (no `.git`, no
-host build output — Linux binaries landing in a macOS working tree make the next
-`--no-build` try to exec an ELF file) and runs restore, build, unit, integration
-and smoke inside `mcr.microsoft.com/dotnet/sdk:10.0`. Rehearsed 2026-10-01:
-Ubuntu 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned
-`10.0.100`, `rollForward: latestFeature` — which is also the answer to whether
-`setup-dotnet` with `10.0.x` satisfies the pin), unit **54/54**, integration
-**28/28**, smoke **19/19**, first try, nothing to fix. Wall clock for the whole
-rehearsal with a cold container and a cold NuGet cache: **1:02.81** — the source
-job's 25-minute timeout is not close, even allowing for a runner's slower CPU.
+`ubuntu-latest`. `scripts/ci-linux-rehearsal.sh` runs the gates in containers.
+The source gates (restore, build, unit, integration, smoke) run against a copy of
+the tree — no `.git`, no host build output, because Linux binaries landing in a
+macOS working tree make the next `--no-build` try to exec an ELF file — inside
+`mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
+against the host daemon, so the image build and the stack are Linux.
 
-It does not cover `compose-smoke` (needs a docker daemon inside the container) or
-the console gate (needs a real Chromium). Both of those already drive a Linux
-image, so what stays un-rehearsed there is the host-side script, not the thing
-under test.
+Rehearsed 2026-10-01. Source gates: Ubuntu 24.04.5, SDK **10.0.401** resolving
+`dotnet/global.json` (pinned `10.0.100`, `rollForward: latestFeature` — which is
+also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin), unit
+**54/54**, integration **28/28**, smoke **19/19**, first try, nothing to fix;
+wall clock with a cold container and a cold NuGet cache **1:02.81**, so the
+source job's 25-minute timeout is not close even on a slower CPU. Compose gate on
+Linux: **27 passed, 0 failed**, enforcement lag 12 ms after a ban was written.
+
+Getting the compose stage green surfaced two things about the harness rather than
+the product, both now written into the script. The gate asserts over JSON with
+**python3**: a bare container failed 23 of 27 assertions for nothing else. And
+the stack the host daemon publishes lives in the host's network namespace, so
+without `EDGE=http://host.docker.internal:8080` every HTTP assertion returns curl
+code `000` while the image's own `HEALTHCHECK` says healthy — a green stack with
+red assertions, the most confusing failure this gate can produce.
+
+What stays un-rehearsed: the console gate, which needs a real Chromium.
 
 Honest status of the workflow itself: it has never executed on a runner, because
 the repository has no remote. Everything above was run on a laptop, on the
