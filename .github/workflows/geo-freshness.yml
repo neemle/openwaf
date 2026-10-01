@@ -13,11 +13,14 @@
 # deployment keeps the old database until its named volume is removed, which is
 # exactly the thing a green PR would hide.
 #
-# Honest status, same as every other file in this directory: it has never run,
-# because the repository has no remote. One more thing worth knowing about
-# GitHub rather than about this project: schedules are disabled on a repository
-# with no push for 60 days, so a cron is a nudge with a failure mode, not a
-# guarantee.
+# Honest status, same as every other file in this directory: it has never run on
+# a GitHub-hosted runner, because the repository has no remote, and the schedule
+# has never fired. The job itself has run — as a job, in a local
+# Actions-compatible runner (act, catthehacker/ubuntu:act-latest): checkout, then
+# "pin 2026-10 / newest 2026-10 / the pin is current", exit 0. So the step plays;
+# what remains unproven is the trigger. One more thing worth knowing about GitHub
+# rather than about this project: schedules are disabled on a repository with no
+# push for 60 days, so a cron is a nudge with a failure mode, not a guarantee.
 
 name: geo-freshness
 

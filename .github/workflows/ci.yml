@@ -2,13 +2,19 @@
 # chose to run them. Four mergeEvidence fields on that epic say "no CI pipeline
 # exists yet — every gate quoted above was run locally"; this closes that.
 #
-# Honest status of this file itself: the workflow has never executed on a
-# runner, because the repository has no remote yet. Do not read this file as
-# proof that CI is green — it is proof of what CI will run. What narrowed the
-# gap between those two sentences is that the steps below no longer retype the
-# commands: they call scripts/ci-gates.sh, the same file an operator runs as
-# `scripts/ci-gates.sh all` before pushing. One definition of a gate, two
-# callers, so a local green run and a CI green run cannot drift apart.
+# Honest status of this file itself: it has never executed on a GitHub-hosted
+# runner, because the repository has no remote yet. It has executed start to
+# finish in a local Actions-compatible runner (nektos/act 0.2.89, image
+# catthehacker/ubuntu:act-latest): all four jobs below reported success, which
+# proves the YAML plays and the pinned tools resolve — and it is how the lint
+# job's shellcheck version drift was found (ubuntu-latest ships 0.9.0-1, the
+# pinned step now runs 0.11.0 with a checksum). Do not read this file as proof
+# that CI on GitHub is green: it is proof of what CI will run, executed once by
+# something other than an agent who chose the steps. What narrowed the gap
+# further is that the steps below no longer retype the commands: they call
+# scripts/ci-gates.sh, the same file an operator runs as `scripts/ci-gates.sh
+# all` before pushing. One definition of a gate, two callers, so a local green
+# run and a CI green run cannot drift apart.
 #
 # Timeouts are explicit. The first build of this project stalled ~12 minutes on
 # a single apt-get step; a hung job is worse than a failed one.
@@ -146,13 +152,17 @@ jobs:
   # the inline script, a fetch that 401s, a table that renders nothing while the
   # summary looks fine. This drives it in a real Chromium.
   #
-  # Honest status: this job has never run on a runner, like the rest of the
-  # file. What was verified is the gate it calls — scripts/ci-gates.sh console
-  # passed locally (33 assertions, playwright-core 1.63.0 — the version pinned
-  # right above, and rehearsed on Linux in the Playwright image), and its
-  # control (a wrong token) exits 1 rather than reporting success. The step
-  # calls the gate by name rather than retyping the script, so the CI definition
-  # and the operator command cannot drift.
+  # Honest status: this job has never run on a GitHub-hosted runner. It has run
+  # in a local Actions-compatible runner (act, catthehacker/ubuntu:act-latest):
+  # the pinned playwright@1.63.0 installed, chromium-1243 downloaded, the gate
+  # reported 33 assertions / 0 failed, and the screenshot step published the
+  # artifact (console-evidence.png 335998 bytes, console-evidence.phone.png
+  # 264597 bytes). Locally the same gate passes with playwright-core 1.62.1 when
+  # that is the browser the machine already holds — the version the log names is
+  # the version that ran. Its control (a missing playwright-core) exits 2, and a
+  # wrong token exits 1, rather than reporting success. The step calls the gate
+  # by name rather than retyping the script, so the CI definition and the
+  # operator command cannot drift.
   console:
     name: the operator page in a real browser
     runs-on: ubuntu-latest
