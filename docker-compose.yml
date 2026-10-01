@@ -33,6 +33,12 @@ services:
   upstream:
     image: nginx:alpine
     restart: unless-stopped
+    # deploy/upstream.conf is nginx's own default plus one path that answers 502,
+    # so scripts/compose-smoke.sh can prove "server errors alert and never ban"
+    # against the deployed image instead of only against a fake upstream in a
+    # test. Remove this mount and the demo still works; that assertion fails.
+    volumes:
+      - ./deploy/upstream.conf:/etc/nginx/conf.d/default.conf:ro
 
 volumes:
   openwaf-data:

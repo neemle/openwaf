@@ -36,13 +36,19 @@ admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
 # per assertion — sed over JSON silently returns the first match of anything.
 jcount() { python3 -c "import json,sys
 d=json.load(sys.stdin); print(sum(1 for b in d if $1))"; }
-jget()   { python3 -c "import json,sys
+jget() { python3 -c "import json,sys
 d=json.load(sys.stdin)
 for o in d:
     if $1: print(o.get('$2') or ''); break"; }
-code()  { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
-hdr()   { curl -s -m 10 -D - -o /dev/null "$@" | tr -d '\r'; }
-xff()   { printf 'X-Forwarded-For: %s' "$1"; }
+code() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+hdr() { curl -s -m 10 -D - -o /dev/null "$@" | tr -d '\r'; }
+xff() { printf 'X-Forwarded-For: %s' "$1"; }
+# Alerts are counted as a delta (see the alert sections): the data volume
+# survives `compose down`, so an absolute count would be history, not this run.
+# jcount's loop variable is `b` (jget's is `o`) — the two helpers read the same
+# JSON with different names, and mixing them up is a NameError inside an
+# assertion, which is exactly the kind of gate that reports nothing.
+alerts_for() { admin "$EDGE/admin-api/alerts?limit=500" | jcount "b['kind']=='$1' and b['sourceKey']=='$2'"; }
 
 cleanup() {
   admin -X PUT -H 'Content-Type: application/json' \
@@ -141,6 +147,62 @@ ALLOW_ID=$(admin "$EDGE/admin-api/allow" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' |
 admin -X DELETE "$EDGE/admin-api/allow/$ALLOW_ID" >/dev/null
 check 'block returns when the allow entry goes' '301' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"
 admin -X DELETE "$EDGE/admin-api/blocks?source=operator" >/dev/null
+
+echo '- server errors alert, and never ban'
+# The most important safety property in this project: a broken deploy must not
+# lock out the site's own visitors. Until now it was proven only in-process,
+# against a fake upstream. deploy/upstream.conf makes the demo upstream answer 502
+# on /boom, so the shipped image is what gets tested here.
+ERR_SRC=203.0.113.88
+admin -X PUT -H 'Content-Type: application/json' \
+  -d '{"mode":"Enforce","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
+# Counted as a delta, not an absolute: the data volume survives `compose down`,
+# so an alert from yesterday's run would otherwise satisfy the assertion and the
+# gate would be checking history instead of this run.
+BEFORE_ERR=$(alerts_for server_error_streak "$ERR_SRC")
+last=''
+for _ in 1 2 3 4; do last=$(code -H "$(xff "$ERR_SRC")" "$EDGE/boom"); done
+check 'a 502 from the upstream reaches the client through the edge' '502' "$last"
+check 'four 502s did not ban the source that saw them'              '404' "$(code -H "$(xff "$ERR_SRC")" "$EDGE/no-such-page")"
+check 'and no engine ban was written for it'                        '0'   "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$ERR_SRC'")"
+ACOUNT=0
+for _ in $(seq 1 20); do
+  ACOUNT=$(alerts_for server_error_streak "$ERR_SRC")
+  [ "${ACOUNT:-0}" -gt "${BEFORE_ERR:-0}" ] && break
+  sleep 0.5
+done
+ERR_DELTA=$(( ${ACOUNT:-0} - ${BEFORE_ERR:-0} ))
+check 'a server_error_streak alert was written for that source' 'yes' "$([ "$ERR_DELTA" -ge 1 ] && echo yes || echo no)"
+# Not an assertion, a measurement. The alert fires on every response *past* the
+# threshold, so a 5xx storm writes one row per request rather than one per
+# source. The count is taken after a pause on purpose: the alert is written after
+# the response is, so a count read the instant the last request returns
+# undercounts — the first version of this line read 1 where the settled number is
+# 2, and a number that is wrong by a race is worse than no number. Retention ages
+# alerts out (BanRetention), but the write rate is what an operator should see.
+sleep 2
+ERR_SETTLED=$(alerts_for server_error_streak "$ERR_SRC")
+printf '  info alert rows for 4 requests past the threshold: %s (N=3 — one per response past N)\n' \
+  "$(( ${ERR_SETTLED:-0} - ${BEFORE_ERR:-0} ))"
+
+echo '- Observe mode records the decision and blocks nothing'
+# The claim is that a dry run is *judgeable*: without the alert there is nothing
+# to judge, and without the missing ban there is nothing safe about the dry run.
+OBS_SRC=203.0.113.120
+admin -X PUT -H 'Content-Type: application/json' \
+  -d '{"mode":"Observe","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
+BEFORE_OBS=$(alerts_for candidate_ban "$OBS_SRC")
+for _ in 1 2 3 4 5; do code -H "$(xff "$OBS_SRC")" "$EDGE/no-such-page" >/dev/null; done
+check 'five refusals in Observe mode still reach the upstream' '404' "$(code -H "$(xff "$OBS_SRC")" "$EDGE/no-such-page")"
+check 'and no engine ban was written in Observe mode'          '0'   "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$OBS_SRC'")"
+OBS_ALERT=no
+for _ in $(seq 1 20); do
+  [ "$(alerts_for candidate_ban "$OBS_SRC")" -gt "${BEFORE_OBS:-0}" ] && OBS_ALERT=yes && break
+  sleep 0.5
+done
+check 'the dry run is visible as a candidate_ban alert' 'yes' "$OBS_ALERT"
+admin -X PUT -H 'Content-Type: application/json' \
+  -d '{"mode":"Enforce","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
 
 echo '- country deny list'
 check 'the geo source reaches the upstream while geo is off' '404' "$(code -H "$(xff "$GEO_IP")" "$EDGE/no-such-page")"
