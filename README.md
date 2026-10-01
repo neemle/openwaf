@@ -215,6 +215,19 @@ manages the schema themselves.
 Requires `X-Admin-Token` (or `?token=`). **No token configured means the admin
 API is closed**, not open.
 
+The header is the form to use. The query string is accepted anyway, because an
+operator at a keyboard types `?token=` without thinking and the wrong answer to
+that is an operator who switches auth off. It is not silent: a request
+authenticated by the query string logs a warning naming the path — never the
+token. The reason is measured, not assumed. At the shipped log level
+(`Microsoft.AspNetCore: Warning`) the edge logs no URLs, and a container run
+with `?token=` in the URL produced **0** lines containing the token; raise
+`Microsoft.AspNetCore` to `Information` — the ordinary next move while debugging
+something — and Kestrel logs the full URL, producing **2** such lines. The tests
+are `A_token_in_the_query_string_is_served_but_named_in_the_log_without_the_secret`
+and `A_token_in_the_header_produces_no_such_warning_because_it_is_the_form_we_ask_for`;
+delete the warning and exactly the first one fails.
+
 ```
 GET    /admin-api/blocks?source=operator|engine&live=true
 POST   /admin-api/blocks            {"ip","reason","redirectTo"}

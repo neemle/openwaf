@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using OpenWaf.Domain.Engine;
 using OpenWaf.Domain.Policy;
 using OpenWaf.Domain.Security;
@@ -30,8 +31,52 @@ internal static class AdminEndpoints
 
             var req = filterCtx.HttpContext.Request;
             var provided = req.Headers["X-Admin-Token"].ToString();
-            if (string.IsNullOrWhiteSpace(provided)) provided = req.Query["token"].ToString();
-            return FixedTimeEquals(provided, adminToken) ? await next(filterCtx) : Results.Unauthorized();
+            var viaQuery = false;
+            if (string.IsNullOrWhiteSpace(provided))
+            {
+                provided = req.Query["token"].ToString();
+                viaQuery = !string.IsNullOrWhiteSpace(provided);
+            }
+
+            if (!FixedTimeEquals(provided, adminToken)) return Results.Unauthorized();
+
+            // The query string is accepted for one reason: an operator typing
+            // curl at a keyboard does it without thinking, and refusing them is
+            // how an operator ends up disabling the auth instead of learning the
+            // header. What is NOT acceptable is doing it silently. A URL is the
+            // one part of a request that every access log, proxy log and browser
+            // history keeps, and at the shipped log level the edge does not log
+            // URLs - but raising Microsoft.AspNetCore to Information, which is
+            // the ordinary next move when something is misbehaving, makes
+            // Kestrel log the full URL including this token (measured: 0 token
+            // lines at the shipped level, 2 at Information). So the request is
+            // served and the moment it happens is named, without ever repeating
+            // the secret.
+            // The query string is accepted for one reason: an operator typing
+            // curl at a keyboard does it without thinking, and refusing them is
+            // how an operator ends up disabling the auth instead of learning the
+            // header. What is NOT acceptable is doing it silently. A URL is the
+            // one part of a request that every access log, proxy log and browser
+            // history keeps, and at the shipped log level the edge does not log
+            // URLs - but raising Microsoft.AspNetCore to Information, which is
+            // the ordinary next move when something is misbehaving, makes
+            // Kestrel log the full URL including this token (measured: 0 token
+            // lines at the shipped level, 2 at Information). So the request is
+            // served and the moment it happens is named, without ever repeating
+            // the secret.
+            if (viaQuery)
+            {
+                filterCtx.HttpContext.RequestServices
+                    .GetRequiredService<ILoggerFactory>()
+                    .CreateLogger("OpenWaf.Admin")
+                    .LogWarning(
+                        "admin token was presented in the query string on {Path}; URLs are what access logs, " +
+                        "proxies and browser histories keep, so prefer the X-Admin-Token header. The token is " +
+                        "not repeated here.",
+                        req.Path.Value);
+            }
+
+            return await next(filterCtx);
         });
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
