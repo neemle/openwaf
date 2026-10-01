@@ -95,6 +95,15 @@ public sealed class ResponseObservationMiddleware(
         {
             // Dry run: the decision is recorded so an operator can judge the
             // rule before it is allowed to act, but nothing is blocked.
+            //
+            // Gated on BanAlertDue, not BanTriggered. BanTriggered is true on
+            // every response once the threshold is behind it, and in Observe
+            // mode nothing ever blocks, so the source keeps being observed:
+            // raising on that flag made the dry run write one alert row per
+            // request, which turns the safest mode into the one an attacker
+            // can use to grow the operator's alert table at request rate.
+            if (!outcome.BanAlertDue) return;
+
             await alerts.RaiseAsync(
                 "candidate_ban", key, outcome.ConsecutiveRefusals, status, path,
                 $"would ban for {policy.BanDuration.TotalMinutes:0.#} min at N={policy.StreakThreshold} " +

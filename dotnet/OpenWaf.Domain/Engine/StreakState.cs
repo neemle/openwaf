@@ -17,6 +17,14 @@ public sealed class StreakState
     public int ConsecutiveServerErrors;
     public int MaxConsecutiveServerErrors;
 
+    /// <summary>The count the last alert of each kind was raised at, for this
+    /// episode. 0 means "no alert yet", which is what makes the crossing
+    /// itself always speak. Reset when the episode ends (a clean answer, or a
+    /// gap longer than the window), so the next episode gets its own alert.
+    /// See StreakTracker.IsEscalation for what counts as escalation.</summary>
+    public int LastAlertedRefusals;
+    public int LastAlertedServerErrors;
+
     public DateTimeOffset? LastRefusalAt;
     public DateTimeOffset LastSeenAt;
     public int? LastStatusCode;

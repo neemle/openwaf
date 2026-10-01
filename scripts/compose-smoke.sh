@@ -184,9 +184,9 @@ admin -X PUT -H 'Content-Type: application/json' \
 # gate would be checking history instead of this run.
 BEFORE_ERR=$(alerts_for server_error_streak "$ERR_SRC")
 last=''
-for _ in 1 2 3 4; do last=$(code -H "$(xff "$ERR_SRC")" "$EDGE/boom"); done
+for _ in $(seq 1 12); do last=$(code -H "$(xff "$ERR_SRC")" "$EDGE/boom"); done
 check 'a 502 from the upstream reaches the client through the edge' '502' "$last"
-check 'four 502s did not ban the source that saw them'              '404' "$(code -H "$(xff "$ERR_SRC")" "$EDGE/no-such-page")"
+check 'twelve 502s did not ban the source that saw them'            '404' "$(code -H "$(xff "$ERR_SRC")" "$EDGE/no-such-page")"
 check 'and no engine ban was written for it'                        '0'   "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$ERR_SRC'")"
 ACOUNT=0
 for _ in $(seq 1 20); do
@@ -196,17 +196,24 @@ for _ in $(seq 1 20); do
 done
 ERR_DELTA=$(( ${ACOUNT:-0} - ${BEFORE_ERR:-0} ))
 check 'a server_error_streak alert was written for that source' 'yes' "$([ "$ERR_DELTA" -ge 1 ] && echo yes || echo no)"
-# Not an assertion, a measurement. The alert fires on every response *past* the
-# threshold, so a 5xx storm writes one row per request rather than one per
-# source. The count is taken after a pause on purpose: the alert is written after
-# the response is, so a count read the instant the last request returns
-# undercounts — the first version of this line read 1 where the settled number is
-# 2, and a number that is wrong by a race is worse than no number. Retention ages
-# alerts out (BanRetention), but the write rate is what an operator should see.
+# A measurement *and* an assertion. The alert is edge-triggered: it speaks when
+# the streak crosses N and then when the count doubles, so twelve 502s at N=3
+# cost three rows (at 3, 6 and 12) and not ten. Before this was level-triggered
+# the number was one row per response past N, which is attacker-shaped growth:
+# a 5xx never bans, so the source is observed on every request, and the alerts
+# table grew at request rate for the whole retention window while the operator's
+# alert list (newest 100 in the console, limit 500 on the endpoint) filled with
+# a single source.
+#
+# The count is taken after a pause on purpose: the alert is written after the
+# response is, so a count read the instant the last request returns undercounts
+# — the first version of this line read 1 where the settled number was 2, and a
+# number that is wrong by a race is worse than no number.
 sleep 2
 ERR_SETTLED=$(alerts_for server_error_streak "$ERR_SRC")
-printf '  info alert rows for 4 requests past the threshold: %s (N=3 — one per response past N)\n' \
-  "$(( ${ERR_SETTLED:-0} - ${BEFORE_ERR:-0} ))"
+ERR_ROWS=$(( ${ERR_SETTLED:-0} - ${BEFORE_ERR:-0} ))
+printf '  info alert rows for 12 server errors at N=3: %s (expected 3: the crossing, then the doublings)\n' "$ERR_ROWS"
+check 'a 5xx storm alerts per escalation, not per request' '3' "$ERR_ROWS"
 
 echo '- Observe mode records the decision and blocks nothing'
 # The claim is that a dry run is *judgeable*: without the alert there is nothing
@@ -215,8 +222,8 @@ OBS_SRC=203.0.113.120
 admin -X PUT -H 'Content-Type: application/json' \
   -d '{"mode":"Observe","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
 BEFORE_OBS=$(alerts_for candidate_ban "$OBS_SRC")
-for _ in 1 2 3 4 5; do code -H "$(xff "$OBS_SRC")" "$EDGE/no-such-page" >/dev/null; done
-check 'five refusals in Observe mode still reach the upstream' '404' "$(code -H "$(xff "$OBS_SRC")" "$EDGE/no-such-page")"
+for _ in $(seq 1 10); do code -H "$(xff "$OBS_SRC")" "$EDGE/no-such-page" >/dev/null; done
+check 'ten refusals in Observe mode still reach the upstream' '404' "$(code -H "$(xff "$OBS_SRC")" "$EDGE/no-such-page")"
 check 'and no engine ban was written in Observe mode'          '0'   "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$OBS_SRC'")"
 OBS_ALERT=no
 for _ in $(seq 1 20); do
@@ -224,6 +231,15 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 check 'the dry run is visible as a candidate_ban alert' 'yes' "$OBS_ALERT"
+# Same edge-triggered rule on the other alert kind, and the one that matters
+# more: Observe mode blocks nothing, so every refusal from that source is
+# observed and the threshold stays "triggered" on all eight past N. A dry run
+# that writes a row per request is the safest mode doubling as a way to grow the
+# operator's tables.
+sleep 2
+OBS_ROWS=$(( $(alerts_for candidate_ban "$OBS_SRC") - ${BEFORE_OBS:-0} ))
+printf '  info candidate_ban rows for 10 refusals at N=3: %s (expected 2: at 3 and at 6)\n' "$OBS_ROWS"
+check 'a dry run announces a candidate ban per escalation, not per request' '2' "$OBS_ROWS"
 admin -X PUT -H 'Content-Type: application/json' \
   -d '{"mode":"Enforce","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
 

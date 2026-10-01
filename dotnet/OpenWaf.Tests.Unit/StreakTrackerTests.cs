@@ -47,14 +47,106 @@ public sealed class StreakTrackerTests
     public void A_run_of_server_errors_alerts_and_never_bans()
     {
         var t = new StreakTracker();
+        var alerts = 0;
         StreakOutcome last = default;
         for (var i = 0; i < 10; i++)
         {
             last = t.Observe("1.1.1.1", 502, ResponseClass.ServerError, Policy, T0.AddSeconds(i));
+            if (last.AlertTriggered) alerts++;
         }
 
-        Assert.True(last.AlertTriggered);
+        // N=3: the crossing at 3 and the first doubling at 6. Ten responses
+        // used to raise ten alerts; the count is what the storm test below
+        // pins down, here it is only the shape: it speaks, and it never bans.
+        Assert.Equal(2, alerts);
         Assert.False(last.BanTriggered);
+    }
+
+    [Fact]
+    public void A_storm_of_server_errors_alerts_on_the_crossing_and_then_only_as_it_doubles()
+    {
+        var t = new StreakTracker();
+        var alerts = 0;
+        for (var i = 0; i < 1_000; i++)
+        {
+            if (t.Observe("1.1.1.1", 502, ResponseClass.ServerError, Policy, T0.AddSeconds(i)).AlertTriggered)
+                alerts++;
+        }
+
+        // 3, 6, 12, 24, 48, 96, 192, 384, 768. One thousand broken responses
+        // from one source used to cost 998 alert rows, kept for the whole
+        // retention window, and the operator's alert list (newest 100) showed
+        // nothing but that one source.
+        Assert.Equal(9, alerts);
+    }
+
+    [Fact]
+    public void A_storm_that_gaps_past_the_window_is_a_new_episode_and_alerts_again()
+    {
+        var t = new StreakTracker();
+        var alerts = 0;
+        for (var i = 0; i < 3; i++)
+        {
+            if (t.Observe("1.1.1.1", 502, ResponseClass.ServerError, Policy, T0.AddSeconds(i)).AlertTriggered)
+                alerts++;
+        }
+
+        // The upstream recovers, then breaks again an hour later. The streak
+        // restarts at 1, so the second episode has to be able to speak too:
+        // an alert rule that only fires once per source per process lifetime
+        // would leave the second outage invisible.
+        for (var i = 0; i < 3; i++)
+        {
+            var at = T0.AddHours(1).AddSeconds(i);
+            if (t.Observe("1.1.1.1", 502, ResponseClass.ServerError, Policy, at).AlertTriggered)
+                alerts++;
+        }
+
+        Assert.Equal(2, alerts);
+    }
+
+    [Fact]
+    public void A_clean_answer_ends_the_episode_so_the_next_storm_alerts_again()
+    {
+        var t = new StreakTracker();
+        var alerts = 0;
+        for (var i = 0; i < 4; i++)
+        {
+            if (t.Observe("1.1.1.1", 502, ResponseClass.ServerError, Policy, T0.AddSeconds(i)).AlertTriggered)
+                alerts++;
+        }
+
+        t.Observe("1.1.1.1", 200, ResponseClass.Neutral, Policy, T0.AddSeconds(10));
+
+        for (var i = 0; i < 3; i++)
+        {
+            var at = T0.AddSeconds(11 + i);
+            if (t.Observe("1.1.1.1", 502, ResponseClass.ServerError, Policy, at).AlertTriggered)
+                alerts++;
+        }
+
+        Assert.Equal(2, alerts);
+    }
+
+    [Fact]
+    public void A_dry_run_announces_a_candidate_ban_once_and_then_only_as_it_doubles()
+    {
+        var t = new StreakTracker();
+        var banTriggered = 0;
+        var announced = 0;
+        for (var i = 0; i < 10; i++)
+        {
+            var o = t.Observe("1.1.1.1", 404, ResponseClass.Refusal, Policy, T0.AddSeconds(i));
+            if (o.BanTriggered) banTriggered++;
+            if (o.BanAlertDue) announced++;
+        }
+
+        // The gap between these two numbers is the whole point. BanTriggered is
+        // what the middleware uses to decide, and in Observe mode it was also
+        // what it used to write the candidate_ban row, so the safest mode was
+        // the one an attacker could grow the alert table with.
+        Assert.Equal(8, banTriggered);
+        Assert.Equal(2, announced);
     }
 
     [Fact]

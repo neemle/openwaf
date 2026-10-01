@@ -91,6 +91,61 @@ public sealed class EdgeBlockingTests
     }
 
     [Fact]
+    public async Task A_server_error_storm_alerts_on_the_crossing_and_the_doublings_not_once_per_request()
+    {
+        await using var f = new EdgeFixture(threshold: 3);
+        f.Upstream.StatusFor = _ => StatusCodes.Status502BadGateway;
+
+        // Twelve broken answers from one source. The upstream never bans them,
+        // so every one of the twelve is observed, and every one of them used to
+        // write its own alert row: the alerts table grew at request rate, for
+        // the whole retention window, and the operator's alert list (newest
+        // 100) was one source deep.
+        for (var i = 0; i < 12; i++)
+        {
+            using var probe = await GetAsync(f, "/checkout", Scanner);
+            Assert.Equal(HttpStatusCode.BadGateway, probe.StatusCode);
+        }
+
+        using var scope = f.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var rows = await db.Alerts.AsNoTracking()
+            .Where(a => a.Kind == "server_error_streak" && a.SourceKey == Scanner)
+            .OrderBy(a => a.Count)
+            .ToListAsync();
+
+        Assert.Equal([3, 6, 12], rows.Select(r => r.Count).ToList());
+        Assert.Empty(await db.Blocks.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public async Task A_dry_run_announces_each_candidate_ban_twice_at_most_rather_than_once_per_request()
+    {
+        await using var f = new EdgeFixture(mode: "Observe", threshold: 3);
+
+        // Nothing blocks in Observe mode, so this source is observed on every
+        // request and the ban threshold is "triggered" on eight of these ten.
+        // The dry run still has to be visible, so it announces the crossing and
+        // the first doubling, and stops growing the table after that.
+        for (var i = 0; i < 10; i++)
+        {
+            using var probe = await GetAsync(f, "/.env", Scanner);
+            Assert.Equal(HttpStatusCode.NotFound, probe.StatusCode);
+        }
+
+        using var scope = f.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var rows = await db.Alerts.AsNoTracking()
+            .Where(a => a.Kind == "candidate_ban" && a.SourceKey == Scanner)
+            .OrderBy(a => a.Count)
+            .ToListAsync();
+
+        Assert.Equal([3, 6], rows.Select(r => r.Count).ToList());
+        Assert.Contains("not enforced", rows[0].Detail);
+        Assert.Empty(await db.Blocks.Where(b => b.Source == BlockSource.Engine).ToListAsync());
+    }
+
+    [Fact]
     public async Task An_operator_block_answers_301_and_survives_clearing_the_engine_bans()
     {
         await using var f = new EdgeFixture(threshold: 2);

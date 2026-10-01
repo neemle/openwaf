@@ -55,6 +55,30 @@ alternating a 404 with a normal page view accumulated refusals across every
 honest request and still matured a ban. `A_clean_answer_between_refusals_ends_the_run…`
 in the integration suite is the test for that sentence.
 
+### Alerts speak per escalation, not per request
+
+Both alert kinds are edge-triggered: one row when the streak crosses `N`, then
+one more each time the count **doubles**. Twelve `502`s at `N=3` cost three rows
+(at 3, 6 and 12).
+
+They used to be level-triggered, which meant one alert row per request for as
+long as the condition lasted — and neither condition ends on its own. A `5xx`
+never bans, so the source is observed on every request; in `Observe` mode
+nothing bans at all, so the same is true of a refusal streak. At `N=3` a source
+hammering a broken upstream for 10,000 requests cost 9,998 rows, kept for the
+whole retention window, and the operator's alert list (newest 100 in the
+console, `limit=500` on the endpoint) showed one source and nothing else. The
+safest mode was also the cheapest way to grow the operator's tables.
+
+Silencing once was not the fix: an alert that fires once per source per process
+and never again hides an outage that got ten times worse while nobody was
+looking. So the count keeps escalating, and a gap longer than `M` or a clean
+answer ends the episode, which lets the next outage announce itself again.
+`A_storm_of_server_errors_alerts_on_the_crossing_and_then_only_as_it_doubles`
+(9 rows for 1,000 responses) and
+`A_dry_run_announces_each_candidate_ban_twice_at_most_rather_than_once_per_request`
+are the tests; both fail with the edge detection removed.
+
 ### The toggle
 
 Automatic banning is a mode, not a replacement:
