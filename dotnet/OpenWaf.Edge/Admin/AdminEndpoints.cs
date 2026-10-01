@@ -147,17 +147,27 @@ internal static class AdminEndpoints
                     return Results.BadRequest(new { error = "geo must be Off|DenyList|AllowList" });
                 overrides["geo"] = geo.ToString();
             }
-            if (req.StreakThreshold is > 0) overrides["streakThreshold"] = req.StreakThreshold.Value.ToString();
-            if (req.StreakWindowMinutes is > 0) overrides["streakWindowMinutes"] = req.StreakWindowMinutes.Value.ToString();
-            if (req.BanDurationMinutes is > 0) overrides["banDurationMinutes"] = req.BanDurationMinutes.Value.ToString();
-            if (req.RefusalRange is not null) overrides["refusalRange"] = req.RefusalRange;
-            if (req.ServerErrorRange is not null) overrides["serverErrorRange"] = req.ServerErrorRange;
+            // A field that is present but out of range is a 400, not a silent
+            // no-op. The old shape — `if (req.X is > 0)` — answered 200 with the
+            // old policy in the body for streakThreshold=0, maxTrackedSources=0,
+            // banDurationMinutes=-1 and refusalRange="not-a-range", and it
+            // stored engineBlockStatus=1000 and ipv4KeyPrefixLength=0, which the
+            // edge then obeyed: the first closed the connection on every banned
+            // request, the second made one ban apply to every IPv4 address.
+            var problem = PolicyProblem(req);
+            if (problem is not null) return Results.BadRequest(new { error = problem });
+
+            if (req.StreakThreshold is { } streakThreshold) overrides["streakThreshold"] = streakThreshold.ToString();
+            if (req.StreakWindowMinutes is { } windowMinutes) overrides["streakWindowMinutes"] = windowMinutes.ToString();
+            if (req.BanDurationMinutes is { } banMinutes) overrides["banDurationMinutes"] = banMinutes.ToString();
+            if (req.RefusalRange is not null) overrides["refusalRange"] = req.RefusalRange.Trim();
+            if (req.ServerErrorRange is not null) overrides["serverErrorRange"] = req.ServerErrorRange.Trim();
             if (req.TrustProxyHeaders is not null) overrides["trustProxyHeaders"] = req.TrustProxyHeaders.Value.ToString().ToLowerInvariant();
-            if (req.MaxTrackedSources is > 0) overrides["maxTrackedSources"] = req.MaxTrackedSources.Value.ToString();
-            if (req.Ipv4KeyPrefixLength is >= 0) overrides["ipv4KeyPrefixLength"] = req.Ipv4KeyPrefixLength.Value.ToString();
-            if (req.Ipv6KeyPrefixLength is >= 0) overrides["ipv6KeyPrefixLength"] = req.Ipv6KeyPrefixLength.Value.ToString();
-            if (req.EngineBlockStatus is > 0) overrides["engineBlockStatus"] = req.EngineBlockStatus.Value.ToString();
-            if (req.OperatorBlockStatus is > 0) overrides["operatorBlockStatus"] = req.OperatorBlockStatus.Value.ToString();
+            if (req.MaxTrackedSources is { } maxSources) overrides["maxTrackedSources"] = maxSources.ToString();
+            if (req.Ipv4KeyPrefixLength is { } v4) overrides["ipv4KeyPrefixLength"] = v4.ToString();
+            if (req.Ipv6KeyPrefixLength is { } v6) overrides["ipv6KeyPrefixLength"] = v6.ToString();
+            if (req.EngineBlockStatus is { } engineStatus) overrides["engineBlockStatus"] = engineStatus.ToString();
+            if (req.OperatorBlockStatus is { } operatorStatus) overrides["operatorBlockStatus"] = operatorStatus.ToString();
             if (req.DefaultRedirectTargets is { Length: > 0 }) overrides["redirectTargets"] = string.Join(',', req.DefaultRedirectTargets);
 
             // The toggle is a policy change, never a data change: switching
@@ -269,6 +279,62 @@ internal static class AdminEndpoints
 
         return app;
     }
+
+    /// <summary>
+    /// The one place that says no to a policy value, and says it with the key
+    /// and the range so the operator can fix the call rather than guess which
+    /// field was dropped. Returns null when every present field is usable.
+    /// </summary>
+    private static string? PolicyProblem(PolicyUpdateRequest req)
+    {
+        if (req.StreakThreshold is { } n && !PolicyBounds.StreakThresholdOk(n))
+            return $"streakThreshold must be {PolicyBounds.RangeOf("streakThreshold")}; got {n}";
+        if (req.StreakWindowMinutes is { } m && !PolicyBounds.StreakWindowMinutesOk(m))
+            return $"streakWindowMinutes must be {PolicyBounds.RangeOf("streakWindowMinutes")}; got {m}";
+        if (req.BanDurationMinutes is { } b && !PolicyBounds.BanDurationMinutesOk(b))
+            return $"banDurationMinutes must be {PolicyBounds.RangeOf("banDurationMinutes")}; got {b}";
+        if (req.MaxTrackedSources is { } t && !PolicyBounds.MaxTrackedSourcesOk(t))
+            return $"maxTrackedSources must be {PolicyBounds.RangeOf("maxTrackedSources")}; got {t}";
+        if (req.Ipv4KeyPrefixLength is { } v4 && !PolicyBounds.Ipv4KeyPrefixLengthOk(v4))
+            return $"ipv4KeyPrefixLength must be {PolicyBounds.RangeOf("ipv4KeyPrefixLength")}; got {v4}";
+        if (req.Ipv6KeyPrefixLength is { } v6 && !PolicyBounds.Ipv6KeyPrefixLengthOk(v6))
+            return $"ipv6KeyPrefixLength must be {PolicyBounds.RangeOf("ipv6KeyPrefixLength")}; got {v6}";
+        if (req.EngineBlockStatus is { } e && !PolicyBounds.EngineBlockStatusOk(e))
+            return $"engineBlockStatus must be {PolicyBounds.RangeOf("engineBlockStatus")}; got {e}";
+        if (req.OperatorBlockStatus is { } o && !PolicyBounds.OperatorBlockStatusOk(o))
+            return $"operatorBlockStatus must be {PolicyBounds.RangeOf("operatorBlockStatus")}; got {o}";
+        if (req.RefusalRange is not null && !StatusRangeUsable(req.RefusalRange))
+            return $"refusalRange must be {PolicyBounds.RangeOf("refusalRange")}; got \"{req.RefusalRange}\"";
+        if (req.ServerErrorRange is not null && !StatusRangeUsable(req.ServerErrorRange))
+            return $"serverErrorRange must be {PolicyBounds.RangeOf("serverErrorRange")}; got \"{req.ServerErrorRange}\"";
+        if (req.DefaultRedirectTargets is { Length: > 0 })
+        {
+            foreach (var target in req.DefaultRedirectTargets)
+            {
+                if (!IsHttpUrl(target))
+                    return $"redirectTargets must be absolute http(s) URLs; got \"{target}\"";
+            }
+        }
+        return null;
+    }
+
+    /// <summary>A range that classifies nothing is a pillar switched off by a
+    /// typo, so it is refused rather than stored.</summary>
+    private static bool StatusRangeUsable(string value)
+        => StatusRange.TryParse(value, out var range)
+           && range.Low >= PolicyBounds.ClassifiableStatusMin
+           && range.High <= PolicyBounds.ClassifiableStatusMax;
+
+    /// <summary>A redirect target goes into a Location header, so it has to be
+    /// a URL: measured, "http://bad target" was stored and shipped as
+    /// `Location: http://bad target`, which no client can follow.</summary>
+    private static bool IsHttpUrl(string? value)
+        => value is not null
+           && !string.IsNullOrWhiteSpace(value)
+           && value.Trim() == value
+           && value.IndexOf(' ') < 0
+           && Uri.TryCreate(value, UriKind.Absolute, out var uri)
+           && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
     private static PolicyDto ToDto(EdgePolicy p) => new(
         p.Mode.ToString(), p.StreakThreshold, p.StreakWindow.TotalMinutes, p.BanDuration.TotalMinutes,

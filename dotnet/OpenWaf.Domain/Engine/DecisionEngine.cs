@@ -86,6 +86,13 @@ public static class DecisionEngine
     private static (int Status, string? Location) BlockResponse(EdgePolicy policy, string? redirectTo, int defaultStatus)
     {
         if (!string.IsNullOrWhiteSpace(redirectTo)) return (301, redirectTo);
+        // The last line of defence, and the only one that is not the operator's
+        // problem to fix. A status the wire cannot carry does not produce a bad
+        // answer, it produces no answer: measured on the shipped image,
+        // engineBlockStatus=1000 made every banned request die as
+        // "curl: (1) Unsupported HTTP/1 subversion in response". The admin API
+        // refuses such a value; this is for a row that got there another way.
+        if (!PolicyBounds.IsSendableStatus(defaultStatus)) return (403, null);
         if (defaultStatus == 301)
         {
             var targets = policy.DefaultRedirectTargets;
