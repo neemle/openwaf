@@ -66,6 +66,24 @@ public sealed class AdminConsoleTests
     }
 
     [Fact]
+    public async Task The_console_shows_the_alerts_the_edge_says_it_raises()
+    {
+        await using var f = new EdgeFixture();
+
+        using var page = await f.Client.GetAsync("/admin");
+        var html = await page.Content.ReadAsStringAsync();
+
+        // /admin-api/alerts existed and nothing read it: the alerting pillar could
+        // have been empty and every other assertion stayed green. The page renders
+        // it now, and this is the fast half of that promise — the browser gate
+        // asserts the table holds the row this run seeded, which no static check
+        // can.
+        Assert.Contains("id=\"alerts\"", html);
+        Assert.Contains("/admin-api/alerts", html);
+        Assert.Contains("server_error_streak", html);
+    }
+
+    [Fact]
     public async Task The_console_is_reachable_from_an_address_the_edge_has_banned()
     {
         await using var f = new EdgeFixture(threshold: 2);

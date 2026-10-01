@@ -18,7 +18,11 @@ export OPENWAF_ADMIN_TOKEN="${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN befor
 EDGE=${EDGE:-http://127.0.0.1:8080}
 SEED_SOURCE=203.0.113.55
 SEED_BLOCK=203.0.113.77
-export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK
+# Per run: the alerts table is ordered newest first and the data volume survives
+# `compose down`, so a fixed address here would let last week's alert satisfy the
+# assertion. A fresh one makes the check about this run.
+SEED_ERROR="203.0.113.$(( 140 + RANDOM % 60 ))"
+export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR
 
 admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
 
@@ -62,6 +66,13 @@ curl -s -o /dev/null -H 'X-Forwarded-For: 8.8.8.8' "$EDGE/no-such-page"
 admin -X POST -H 'Content-Type: application/json' \
   -d "{\"ip\":\"$SEED_BLOCK\",\"reason\":\"console gate: operator block\"}" "$EDGE/admin-api/blocks" >/dev/null
 
+# An alert the page must show. /boom answers 502 (deploy/upstream.conf), and this
+# gate already set the threshold to 3, so four of them from one address write
+# server_error_streak rows. The alert is written after the response is, hence the
+# short wait before the page reads it.
+for _ in 1 2 3 4; do curl -s -o /dev/null -H "X-Forwarded-For: $SEED_ERROR" "$EDGE/boom"; done
+sleep 2
+
 # Durable observations are written by a background loop (flush every 15 s, at
 # most once per source per 30 s), so the observations table needs the same wait
 # the policy write needed. Without it the page is correct and the gate is wrong.
@@ -72,7 +83,13 @@ sleep 35
 # from a container that has a real Chromium, and it is also what you want when
 # debugging the page by hand against a stack that already has something to show.
 if [ "${SEED_ONLY:-0}" = 1 ]; then
-  echo '- SEED_ONLY=1: stack is up and seeded at '"$EDGE"'; the page is not driven from here'
+  # The driver lives in another container (scripts/ci-linux-rehearsal.sh runs the
+  # page in a browser image), so it cannot inherit these values. Writing them out
+  # is what keeps the alert assertion honest: SEED_ERROR is chosen per run, and an
+  # empty one on the driver side would silently weaken the check to "any alert".
+  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\n' \
+    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" > "${SEED_FILE:-console-seed.env}"
+  echo "- SEED_ONLY=1: stack is up and seeded at $EDGE; seed values in ${SEED_FILE:-console-seed.env}"
   trap - EXIT
   exit 0
 fi

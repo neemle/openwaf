@@ -121,6 +121,10 @@ internal static class AdminConsole
 <div id="streaknote" class="muted"></div>
 <div class="scroll"><table id="streaks"><thead><tr><th>source</th><th class="num">consecutive</th><th class="num">server errors</th><th>last status</th><th>path</th><th>geo</th><th>last seen</th></tr></thead><tbody></tbody></table></div>
 
+<h2>Alerts — what the edge wants a human to look at</h2>
+<div id="alertnote" class="muted"></div>
+<div class="scroll"><table id="alerts"><thead><tr><th>kind</th><th>source</th><th class="num">count</th><th class="num">last</th><th>when</th></tr></thead><tbody></tbody></table></div>
+
 <h2>Countries seen</h2>
 <div id="countrysum" class="muted"></div>
 <div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>refusals vs the busiest</th><th>rule</th><th></th></tr></thead><tbody></tbody></table></div>
@@ -163,11 +167,11 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocksRes, obs, streaks, countries, rules, allow] = await Promise.all([
+    const [state, blocksRes, obs, streaks, countries, rules, allow, alerts] = await Promise.all([
       api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       api('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
       api('/admin-api/countries/summary'), api('/admin-api/countries'),
-      api('/admin-api/allow')
+      api('/admin-api/allow'), api('/admin-api/alerts?limit=25')
     ]);
     const blocks = blocksRes.body;
     // The listing is capped server-side. Saying so is the difference between a
@@ -228,6 +232,22 @@ async function load() {
         + totalSources + ' ' + plural(totalSources, 'source') + ', '
         + totalRefusals + ' ' + plural(totalRefusals, 'refusal') + ' total'
       : 'no country-resolved sources yet';
+    // The alerting pillar is the only one whose whole point is a human reading
+    // it, so a table nobody renders is a pillar with no top. The two kinds mean
+    // different things and the page says which: a server error is never a reason
+    // to ban, and a candidate ban is a rule that has not been allowed to act.
+    el('alerts').tBodies[0].innerHTML = (alerts || []).map((a) => row([
+      { h: a.kind === 'server_error_streak'
+          ? '<span class="warn">' + esc(a.kind) + '</span>' : esc(a.kind) },
+      { v: a.sourceKey },
+      { v: a.count, n: true },
+      { v: (a.lastStatusCode || '') + ' ' + (a.lastPath || ''), n: true },
+      { v: (a.createdAt || '').replace('T', ' ').slice(0, 19) }
+    ])).join('') || row([{ v: 'nothing — no server-error streaks and no dry-run candidates' }]);
+    el('alertnote').textContent = (alerts || []).length
+      ? 'server_error_streak = your upstream is failing, and the edge will not ban the visitor who saw it; candidate_ban = the rule would have banned, mode is Observe. Newest ' + (alerts || []).length + '.'
+      : 'no alerts. server_error_streak means the upstream is failing; candidate_ban means a dry run would have banned.';
+
     el('countries').tBodies[0].innerHTML = seen.map((c) => row([
       { v: c.code }, { v: c.sources, n: true }, { v: c.refusals, n: true },
       { h: '<span class="sharebar" style="width:'

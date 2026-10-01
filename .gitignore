@@ -17,3 +17,7 @@ openwaf.db*
 
 # Written by scripts/console-smoke.sh when SCREENSHOT is a relative path.
 console-evidence*.png
+
+# Written by scripts/console-smoke.sh SEED_ONLY=1 so the browser container can
+# look at the same seeded addresses the stack was seeded with.
+console-seed.env

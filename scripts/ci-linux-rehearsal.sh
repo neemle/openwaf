@@ -167,11 +167,20 @@ if [ "$STAGE" = all ] || [ "$STAGE" = console ]; then
       ' || console_status=$?
 
     if [ "$console_status" -eq 0 ]; then
+      # The seeding container chose SEED_ERROR for this run and wrote it out; the
+      # driver has to look at the same address, or the alert assertion checks
+      # nothing in particular.
+      SEED_ERROR=$(sed -n 's/^SEED_ERROR=//p' console-seed.env 2>/dev/null)
+      [ -n "$SEED_ERROR" ] || { echo 'console stage: no SEED_ERROR in console-seed.env' >&2; console_status=1; }
+    fi
+
+    if [ "$console_status" -eq 0 ]; then
       docker run --rm \
         -v "$PWD:$PWD:ro" -w /tmp \
         --add-host=host.docker.internal:host-gateway \
         -e EDGE_URL="$HOST_EDGE" -e OPENWAF_ADMIN_TOKEN \
         -e SEED_SOURCE=203.0.113.55 -e SEED_BLOCK=203.0.113.77 \
+        -e SEED_ERROR="$SEED_ERROR" \
         -e SCREENSHOT=/tmp/console-linux.png \
         -e CHECK="$PWD/scripts/console-check.cjs" \
         -e PW_VERSION="$PLAYWRIGHT_VERSION" \

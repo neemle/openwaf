@@ -16,6 +16,7 @@ const SCREENSHOT = process.env.SCREENSHOT
   : '';
 const SEED_SOURCE = process.env.SEED_SOURCE || '';
 const SEED_BLOCK = process.env.SEED_BLOCK || '';
+const SEED_ERROR = process.env.SEED_ERROR || '';
 
 let chromium;
 try {
@@ -97,6 +98,23 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     bars.length > 0 && bars.some((b) => b.cell > 0 && b.w >= b.cell * 0.9), JSON.stringify(bars));
   check('the country table states what it counted',
     /^\d+ countr(y|ies), \d+ sources?, \d+ refusals? total$/.test(countrysum), countrysum);
+  // The alerting pillar's whole point is a human reading it, and until now no
+  // gate read /admin-api/alerts at all — the endpoint could have returned anything
+  // and every assertion would have stayed green. The seed hit /boom four times
+  // from an address chosen for this run, so a residue alert from an older run
+  // cannot satisfy this.
+  const alertRows = await cells('#alerts tbody tr');
+  const errAlerts = alertRows.filter((r) => r[0] === 'server_error_streak' && r[1] === SEED_ERROR);
+  check('the alerts table lists the server-error streak this run wrote',
+    errAlerts.length >= 1 && errAlerts.some((r) => Number(r[2]) >= 3),
+    JSON.stringify(errAlerts.map((r) => [r[2], r[3]])));
+  const alertnote = (await page.textContent('#alertnote')).replace(/\s+/g, ' ').trim();
+  check('the page says a server error is never a reason to ban',
+    /will not ban/.test(alertnote), alertnote);
+  const warnCells = await page.$$eval('#alerts tbody tr .warn', (els) => els.map((e) => e.textContent));
+  check('the kind an operator has to act on is marked, not only printed',
+    warnCells.includes('server_error_streak'), JSON.stringify(warnCells));
+
   check('the token never appears in the markup', !html.includes(TOKEN));
   check('the page threw no javascript', jsProblems.length === 0, jsProblems.join(' | '));
 
@@ -254,7 +272,9 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       m.streakRow.some((r) => r[0] === SEED_SOURCE && /2 \/ 3/.test(r[1] || '')),
       JSON.stringify(m.streakRow.map((r) => [r[0], r[1]])));
     check('the token is not in the markup at phone width either', !m.html.includes(TOKEN));
-    check('the country bars survive the phone layout',
+    const phoneAlertRows = await page.$$eval('#alerts tbody tr', (r) => r.length);
+  check('the alerts table is still there at phone width', phoneAlertRows > 0, `${phoneAlertRows} rows`);
+  check('the country bars survive the phone layout',
       m.barWidths.length > 0 && m.barWidths.every((w) => w >= 2), JSON.stringify(m.barWidths));
     check('the page threw no javascript at phone width', phoneProblems.length === 0, phoneProblems.join(' | '));
     if (SCREENSHOT) await phone.screenshot({ path: SCREENSHOT.replace(/(\.[a-z0-9]+)$/i, '.phone$1'), fullPage: true });
