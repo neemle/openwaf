@@ -131,10 +131,37 @@ Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 ### The geo database ages on purpose, and a rebuild does not replace it
 
 The image bakes a dbip-country-lite MMDB pinned by `ARG DBIP_VERSION`
-(currently `2026-10`, moved by hand on 2026-10-01; the bump is not automated in
-CI). `/healthz` reports `geoBuiltAt`, `geoDatabase` and `geoStale` (over 90
-days), and `/admin-api/geo` reports the age in days, so a stale database is
-visible at runtime rather than only at build time.
+(currently `2026-10`, moved by hand on 2026-10-01). `/healthz` reports
+`geoBuiltAt`, `geoDatabase` and `geoStale` (over 90 days), and `/admin-api/geo`
+reports the age in days.
+
+The 90-day flag is an alarm, not the policy, and the gap is measurable: with the
+named volume holding `dbip-country-lite-2026-09` while the Dockerfile pinned
+`2026-10`, `/healthz` said `geoBuiltAt: 2026-09-01T01:32:45+00:00` and
+`geoStale: false`, and every geo assertion in the smoke test still passed — the
+country deny list still refused 8.8.8.8 with 451. A month behind is a policy
+nobody chose, reported as healthy.
+
+Three things close it:
+
+* `scripts/geo-db-freshness.sh` compares the pin with the newest release the
+  vendor actually serves and answers with three codes, not two: 0 current, 1 the
+  vendor has something newer (it prints the bump), 2 could not tell — no
+  network, or a pin the vendor has never served, which would make the image build
+  fail on a 404. "Could not check" is never printed as ok.
+* `scripts/geo-db-bump.sh` rewrites the ARG and prints the two commands that make
+  the new database actually land. It refuses to write anything when the check
+  could not run: a pin moved on the strength of a check that did not run is worse
+  than a pin left alone.
+* `.github/workflows/geo-freshness.yml` runs the check on the 1st and the 8th,
+  and deliberately does not open a pull request — a bot that cannot run the geo
+  assertions bumping a data dependency is a worse default than a red job.
+
+`scripts/compose-smoke.sh` asserts the pin against the running container
+(`the loaded geo database is the pinned one`). Its teeth were checked, not
+assumed: against the stale volume above it printed `Dockerfile pins 2026-10, the
+container loaded 2026-09` plus the `docker volume rm` line, **27 passed, 1
+failed**, and after removing the volume **28 passed, 0 failed**.
 
 `docker-compose.yml` mounts a named volume at `/app/geoip` so a redeploy does
 not re-download 8 MB. Docker seeds a named volume from the image only the first
@@ -263,8 +290,12 @@ also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin), unit
 **54/54**, integration **28/28**, smoke **19/19**, first try, nothing to fix;
 wall clock with a cold container and a cold NuGet cache **1:02.81**, so the
 source job's 25-minute timeout is not close even on a slower CPU. Compose gate on
-Linux: **27 passed, 0 failed**, enforcement lag 12 ms after a ban was written.
-Console gate on Linux: **26 assertions, 0 failed** — described below.
+Linux: **28 passed, 0 failed** (27 before the geo-pin assertion was added),
+enforcement lag 12 ms and 36 ms in two runs. Console gate on Linux: **26
+assertions, 0 failed** — described below. `scripts/geo-db-freshness.sh` was run
+in `mcr.microsoft.com/dotnet/sdk:10.0` too: current pin answers 0, and a forced
+`PIN=2026-05` answers 1 with the bump command, so the gate that decides whether
+the geo database is current behaves the same on the runner's OS.
 
 Getting the compose stage green surfaced two things about the harness rather than
 the product, both now written into the script. The gate asserts over JSON with
@@ -327,7 +358,7 @@ dotnet/
   OpenWaf.Tests.Unit/      36 tests over the decision logic
   OpenWaf.Tests.Integration/  19 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     27 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     28 assertions against the built image (compose + nginx)
 .github/workflows/ci.yml   runs all four gates on every push
 docs/ARCHITECTURE.md       the design authority and its rulings
 ```

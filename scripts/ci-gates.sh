@@ -7,6 +7,11 @@
 #   scripts/ci-gates.sh restore|build|unit|integration|smoke|image|compose-smoke|all
 #   scripts/ci-gates.sh console   (needs a real Chromium; not part of `all`)
 #
+# Not here on purpose: scripts/geo-db-freshness.sh. It asks the vendor what the
+# newest geo database is, so it is the one gate that talks to the internet, and
+# putting it behind `all` would make the offline claim below false. It has its own
+# scheduled job (.github/workflows/geo-freshness.yml).
+#
 # OPENWAF_ADMIN_TOKEN defaults below to the same throwaway CI uses; set it to
 # override. Nothing here talks to anything outside the run.
 

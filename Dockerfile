@@ -56,10 +56,17 @@ RUN mkdir -p /publish/data /publish/geoip
 # never the name, so either edition below works without a code change.
 #
 # DBIP_VERSION is pinned, which means the database ages with the image. /healthz
-# reports the loaded database's build date and a geoStale flag (90 days) so a
-# stale one is visible at runtime, not only at build time. Bumping this argument
-# on a schedule from CI is NOT implemented — the pin was moved by hand to
-# 2026-10 on 2026-10-01, and the month before that it was 2026-09.
+# reports the loaded database's build date and a geoStale flag (90 days), but the
+# 90 days is an alarm, not the policy: measured 2026-10-01, a container running a
+# one-month-old database reported geoBuiltAt 2026-09-01 and geoStale:false while
+# this ARG asked for 2026-10. A month behind is invisible at runtime.
+#
+# So the build-time half exists: scripts/geo-db-freshness.sh compares this pin
+# with the newest release the vendor serves (exit 0 current, 1 behind, 2 cannot
+# tell), scripts/geo-db-bump.sh rewrites it and refuses to write anything when
+# the check could not run, and .github/workflows/geo-freshness.yml runs the check
+# on a schedule. The pin was moved by hand to 2026-10 on 2026-10-01; the check
+# says 2026-10 is what the vendor serves today.
 #
 # One trap with the bump: docker-compose.yml mounts a named volume at
 # /app/geoip, and Docker seeds a named volume from the image only the first

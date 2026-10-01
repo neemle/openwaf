@@ -1,0 +1,56 @@
+# The geo database the image bakes is pinned by a build ARG (Dockerfile
+# ARG DBIP_VERSION=YYYY-MM) and dbip publishes a new lite database every month.
+# A pin with nothing attached to it is a reminder someone has to keep: this one
+# was moved by hand on 2026-10-01, and the month before that it sat at 2026-09.
+#
+# This job asks the vendor what the newest release is and goes red when the pin
+# is behind, printing the command that moves it (scripts/geo-db-bump.sh). It is
+# the only job here that talks to the internet on purpose.
+#
+# It deliberately does NOT open a pull request. A bot that cannot run the geo
+# assertions bumping a data dependency unreviewed is a worse default than a red
+# job a human reads; and the bump is not the whole change — an existing
+# deployment keeps the old database until its named volume is removed, which is
+# exactly the thing a green PR would hide.
+#
+# Honest status, same as every other file in this directory: it has never run,
+# because the repository has no remote. One more thing worth knowing about
+# GitHub rather than about this project: schedules are disabled on a repository
+# with no push for 60 days, so a cron is a nudge with a failure mode, not a
+# guarantee.
+
+name: geo-freshness
+
+on:
+  schedule:
+    # dbip has published the month's release on the 1st so far. Check on the 1st
+    # and again a week later, so a late publish or a single failed run is still
+    # caught inside the same month.
+    - cron: '17 3 1,8 * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - Dockerfile
+      - scripts/geo-db-freshness.sh
+      - scripts/geo-db-bump.sh
+      - .github/workflows/geo-freshness.yml
+
+permissions:
+  contents: read
+
+jobs:
+  freshness:
+    name: the pinned geo database vs the vendor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # Three answers, not two: 0 the pin is current, 1 the vendor serves
+      # something newer, 2 could not tell (no network, or a pin the vendor has
+      # never served — which would make the image build fail on a 404). The exit
+      # code is passed through untouched, because a freshness check that reports
+      # success having checked nothing is the exact failure this job exists to
+      # prevent.
+      - name: pin vs vendor
+        run: ./scripts/geo-db-freshness.sh

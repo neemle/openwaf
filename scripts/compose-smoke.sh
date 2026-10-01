@@ -68,6 +68,26 @@ check 'image HEALTHCHECK reports healthy' 'healthy' "$(docker inspect --format '
 check 'healthz says ok'                'ok'      "$(curl -s "$EDGE/healthz" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')"
 check 'geo database is loaded'         'true'    "$(curl -s "$EDGE/healthz" | sed -n 's/.*"geoLoaded":\([^,]*\).*/\1/p')"
 check 'healthz names the geo database' 'yes'     "$(curl -s "$EDGE/healthz" | grep -q '"geoDatabase":"DBIP' && echo yes || echo no)"
+
+# The geo pin is a build ARG, and this compose file mounts a named volume at
+# /app/geoip that Docker seeds from the image only when the volume is first
+# created. So a rebuilt image can be running last month's database and every
+# geo assertion below still passes — the policy is enforced on a database nobody
+# chose. Compare what the container loaded with what the Dockerfile asked for.
+# The month prefix is enough because dbip stamps the release with the 1st of its
+# own month (observed: 2026-09-01T01:32:45 and 2026-10-01). If that ever changes,
+# this assertion goes red first, which is the safer direction for a gate.
+PINNED=$(awk -F= '/^ARG DBIP_VERSION=/{print $2; exit}' Dockerfile)
+BUILT=$(curl -s "$EDGE/healthz" | sed -n 's/.*"geoBuiltAt":"\([0-9]\{4\}-[0-9]\{2\}\)[^"]*".*/\1/p')
+if [ -n "$BUILT" ] && [ "$BUILT" = "$PINNED" ]; then
+  PASS=$((PASS+1)); printf '  ok   %-54s %s\n' 'the loaded geo database is the pinned one' "$BUILT"
+else
+  FAIL=$((FAIL+1))
+  printf '  FAIL %-54s Dockerfile pins %s, the container loaded %s\n' \
+    'the loaded geo database is the pinned one' "$PINNED" "${BUILT:-no build date}"
+  printf '       a named volume is seeded once: docker volume rm %s\n' \
+    "$(docker compose config --name 2>/dev/null || basename "$PWD")_openwaf-geoip"
+fi
 check 'admin api rejects no token'     '401'     "$(code "$EDGE/admin-api/blocks")"
 
 # Start from a known state. Engine bans only — an operator's manual list is
