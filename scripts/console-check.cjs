@@ -100,6 +100,97 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the token never appears in the markup', !html.includes(TOKEN));
   check('the page threw no javascript', jsProblems.length === 0, jsProblems.join(' | '));
 
+  // The read side of the page is one thing; the write side is the part that can
+  // lock a real customer out. These drive the two forms an incident actually
+  // uses and then check the consequence on the wire, not just in the table: a
+  // ban drawn on the page has to make the edge answer 403 for that address, and
+  // the delete beside it has to stop it. The stack runs with trusted proxy
+  // headers, so X-Forwarded-For is how the gate becomes a different client.
+  const WRITE_IP = process.env.WRITE_IP || '203.0.113.99';
+  const WRITE_CIDR = process.env.WRITE_CIDR || '198.51.100.0/24';
+  // redirect:'manual' is not a detail. An operator block answers 301 to the
+  // policy's default redirect target (OperatorBlockStatus=301,
+  // DefaultRedirectTargets=[iana example]), and a fetch that follows redirects
+  // walks out to the public internet and comes back 200 — which is exactly how
+  // this check first read "the ban is not enforced" while the edge was refusing
+  // the client with a 301 the whole time.
+  const probe = async (ip) => {
+    const r = await fetch(`${EDGE}/probe`, { headers: { 'X-Forwarded-For': ip }, redirect: 'manual' });
+    await r.body.cancel();
+    return { status: r.status, location: r.headers.get('location') };
+  };
+
+  const open = await probe(WRITE_IP);
+  check('before the block, that address reaches the upstream',
+    open.status === 404, `probe from ${WRITE_IP} answered ${open.status}`);
+
+  await page.fill('#blockIp', WRITE_IP);
+  await page.fill('#blockReason', 'console gate: written from the page');
+  await page.click('#addBlock');
+  await page.waitForFunction(
+    (ip) => [...document.querySelectorAll('#blocks tbody tr')].some((tr) =>
+      tr.children[0].textContent === ip && /written from the page/.test(tr.children[2].textContent)),
+    WRITE_IP, { timeout: 15000 }).catch(() => {});
+  const afterBlock = await cells('#blocks tbody tr');
+  check('the page can write a ban, and lists it with its reason',
+    afterBlock.some((r) => r[0] === WRITE_IP && /written from the page/.test(r[2] || '')),
+    JSON.stringify(afterBlock.map((r) => [r[0], r[2]])));
+
+  let wire = await probe(WRITE_IP);
+  for (let i = 0; i < 10 && wire.status === 404; i++) { await new Promise((r) => setTimeout(r, 1000)); wire = await probe(WRITE_IP); }
+  check('the ban drawn on the page is enforced on the wire, not just in the table',
+    wire.status === 301 || wire.status === 403,
+    `probe from ${WRITE_IP} answered ${wire.status}${wire.location ? ' → ' + wire.location : ''}`);
+
+  await page.click(`#blocks tbody button[data-act="delblock"][data-k="${WRITE_IP}"]`);
+  await page.waitForFunction(
+    (ip) => ![...document.querySelectorAll('#blocks tbody tr')].some((tr) => tr.children[0].textContent === ip),
+    WRITE_IP, { timeout: 15000 }).catch(() => {});
+  const afterDelete = await cells('#blocks tbody tr');
+  let wire2 = await probe(WRITE_IP);
+  for (let i = 0; i < 10 && wire2.status !== 404; i++) { await new Promise((r) => setTimeout(r, 1000)); wire2 = await probe(WRITE_IP); }
+  check('the per-row delete removes that one ban from the table',
+    !afterDelete.some((r) => r[0] === WRITE_IP), JSON.stringify(afterDelete.map((r) => r[0])));
+  check('and the address reaches the upstream again once that row is gone',
+    wire2.status === 404, `probe from ${WRITE_IP} answered ${wire2.status}`);
+
+  await page.fill('#allowMatch', WRITE_CIDR);
+  await page.fill('#allowNote', 'console gate: allow entry');
+  await page.fill('#allowTtl', '60');
+  await page.click('#addAllow');
+  await page.waitForFunction(
+    (cidr) => [...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
+    WRITE_CIDR, { timeout: 15000 }).catch(() => {});
+  const allowRows = await cells('#allow tbody tr');
+  check('the page can write an allow entry and lists it with an expiry',
+    allowRows.some((r) => r[0] === WRITE_CIDR && /console gate/.test(r[1] || '') && /\d{4}-\d{2}-\d{2}/.test(r[2] || '')),
+    JSON.stringify(allowRows.map((r) => [r[0], r[2]])));
+
+  await page.click(`#allow tbody button[data-act="delallow"]`);
+  await page.waitForFunction(
+    (cidr) => ![...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
+    WRITE_CIDR, { timeout: 15000 }).catch(() => {});
+  check('the allow entry can be removed from the page too',
+    (await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))).indexOf(WRITE_CIDR) === -1,
+    JSON.stringify(await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))));
+
+  // The country rule toggle is the one control here that changes policy for
+  // everyone, so the gate turns it and turns it back. There is no DELETE for a
+  // country rule — PUT allowed=true is as close to "back to how it was" as the
+  // API gets, and the row stays behind; worth knowing when reading the table.
+  const ruleOf = async (code) => page.$$eval('#countries tbody tr',
+    (rows, c) => { const r = rows.find((tr) => tr.children[0].textContent === c); return r ? r.children[4].textContent : 'no row'; }, 'US');
+  const before = await ruleOf('US');
+  await page.click('#countries tbody button[data-act="country"][data-k="US"]');
+  await page.waitForFunction(() => /denied/.test(document.querySelector('#countries tbody') ? document.querySelector('#countries tbody').textContent : ''), null, { timeout: 15000 }).catch(() => {});
+  const denied = await ruleOf('US');
+  await page.click('#countries tbody button[data-act="country"][data-k="US"]');
+  await page.waitForFunction(() => /allowed/.test(document.querySelector('#countries tbody') ? document.querySelector('#countries tbody').textContent : ''), null, { timeout: 15000 }).catch(() => {});
+  const restored = await ruleOf('US');
+  check('a country rule can be set from the page and put back',
+    denied === 'denied' && restored === 'allowed' && before !== 'denied',
+    `before ${before} → ${denied} → ${restored}`);
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

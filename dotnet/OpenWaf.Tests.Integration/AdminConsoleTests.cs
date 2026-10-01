@@ -42,6 +42,30 @@ public sealed class AdminConsoleTests
     }
 
     [Fact]
+    public async Task The_console_offers_the_two_writes_an_incident_needs()
+    {
+        await using var f = new EdgeFixture();
+
+        using var page = await f.Client.GetAsync("/admin");
+        var html = await page.Content.ReadAsStringAsync();
+
+        // Reading the state is the easy half. The controls an operator actually
+        // reaches for mid-incident are: block one address with a reason, pull a
+        // range back out from under the bans, delete one row instead of clearing
+        // a whole provenance, and set a country rule. Each of these is one call
+        // to an endpoint that already exists; if any of them disappears from the
+        // page, the browser gate notices late — this notices in the fast suite.
+        Assert.Contains("id=\"addBlock\"", html);
+        Assert.Contains("id=\"blockIp\"", html);
+        Assert.Contains("id=\"addAllow\"", html);
+        Assert.Contains("id=\"allowMatch\"", html);
+        Assert.Contains("data-act=\"delblock\"", html);
+        Assert.Contains("data-act=\"delallow\"", html);
+        Assert.Contains("data-act=\"country\"", html);
+        Assert.Contains("id=\"allow\"", html);
+    }
+
+    [Fact]
     public async Task The_console_is_reachable_from_an_address_the_edge_has_banned()
     {
         await using var f = new EdgeFixture(threshold: 2);

@@ -109,7 +109,7 @@ jobs:
   #
   # Honest status: this job has never run on a runner, like the rest of the
   # file. What was verified is the gate it calls — scripts/ci-gates.sh console
-  # passed locally (16 assertions, playwright-core 1.61.1), and its negative
+  # passed locally (24 assertions, playwright-core 1.61.1), and its negative
   # control (a wrong token) exits 1 rather than reporting success. The step
   # calls the gate by name rather than retyping the script, so the CI definition
   # and the operator command cannot drift.

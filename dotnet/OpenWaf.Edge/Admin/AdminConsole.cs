@@ -94,12 +94,25 @@ internal static class AdminConsole
   <button id="clearEngine">clear engine bans</button>
   <span id="status" class="muted">no token</span>
 </div>
+<div class="bar">
+  <input id="blockIp" placeholder="block this address" autocomplete="off" size="18">
+  <input id="blockReason" placeholder="reason" autocomplete="off" size="20">
+  <button id="addBlock">block</button>
+  <input id="allowMatch" placeholder="allow address or CIDR" autocomplete="off" size="18">
+  <input id="allowNote" placeholder="note" autocomplete="off" size="14">
+  <input id="allowTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
+  <button id="addAllow">allow</button>
+</div>
 
 <div id="summary" class="muted">—</div>
 
 <h2>Bans and blocks</h2>
 <div id="blocknote" class="muted"></div>
-<div class="scroll"><table id="blocks"><thead><tr><th>source</th><th>provenance</th><th>reason</th><th>live until</th><th class="num">last</th></tr></thead><tbody></tbody></table></div>
+<div class="scroll"><table id="blocks"><thead><tr><th>source</th><th>provenance</th><th>reason</th><th>live until</th><th class="num">last</th><th></th></tr></thead><tbody></tbody></table></div>
+
+<h2>Allow entries</h2>
+<div id="allownote" class="muted"></div>
+<div class="scroll"><table id="allow"><thead><tr><th>match</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
 <div class="scroll"><table id="obs"><thead><tr><th>source</th><th class="num">consec.</th><th class="num">refusals</th><th>last status</th><th>path</th><th>geo</th></tr></thead><tbody></tbody></table></div>
@@ -110,7 +123,7 @@ internal static class AdminConsole
 
 <h2>Countries seen</h2>
 <div id="countrysum" class="muted"></div>
-<div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>refusals vs the busiest</th><th>rule</th></tr></thead><tbody></tbody></table></div>
+<div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>refusals vs the busiest</th><th>rule</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <p class="muted">Every action here is one call to the admin API. The page decides nothing.</p>
 
@@ -150,10 +163,11 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocksRes, obs, streaks, countries, rules] = await Promise.all([
+    const [state, blocksRes, obs, streaks, countries, rules, allow] = await Promise.all([
       api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       api('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
-      api('/admin-api/countries/summary'), api('/admin-api/countries')
+      api('/admin-api/countries/summary'), api('/admin-api/countries'),
+      api('/admin-api/allow')
     ]);
     const blocks = blocksRes.body;
     // The listing is capped server-side. Saying so is the difference between a
@@ -173,8 +187,17 @@ async function load() {
     el('blocks').tBodies[0].innerHTML = (blocks || []).map((b) => row([
       { v: b.sourceKey }, { v: b.source }, { v: b.reason },
       { v: b.live ? (b.expiresAt || '').replace('T', ' ').slice(0, 19) : 'expired' },
-      { v: (b.lastStatusCode || '') + ' ' + (b.lastPath || ''), n: true }
+      { v: (b.lastStatusCode || '') + ' ' + (b.lastPath || ''), n: true },
+      { h: '<button data-act="delblock" data-k="' + esc(b.sourceKey) + '">delete</button>' }
     ])).join('') || row([{ v: 'none' }]);
+    el('allow').tBodies[0].innerHTML = (allow || []).map((a) => row([
+      { v: a.match }, { v: a.note },
+      { v: (a.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
+      { h: '<button data-act="delallow" data-k="' + esc(a.id) + '">remove</button>' }
+    ])).join('') || row([{ v: 'none — everything not blocked is allowed' }]);
+    el('allownote').textContent = (allow || []).length
+      ? 'an allow entry outranks every ban, engine or operator — it is the "my customer is locked out" control'
+      : 'nothing allowlisted';
     el('obs').tBodies[0].innerHTML = (obs || []).map((o) => row([
       { v: o.sourceKey }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
       { v: o.lastStatusCode }, { v: o.lastPath }, { v: [o.lastCountryCode, o.lastCity].filter(Boolean).join(' / ') }
@@ -209,7 +232,10 @@ async function load() {
       { v: c.code }, { v: c.sources, n: true }, { v: c.refusals, n: true },
       { h: '<span class="sharebar" style="width:'
         + (busiest > 0 ? Math.max(2, Math.round((c.refusals || 0) / busiest * 100)) : 0) + '%"></span>' },
-      { v: allowed.has(c.code) ? (allowed.get(c.code) ? 'allowed' : 'denied') : '—' }
+      { v: allowed.has(c.code) ? (allowed.get(c.code) ? 'allowed' : 'denied') : '—' },
+      { h: '<button data-act="country" data-k="' + esc(c.code) + '" data-allowed="'
+        + (allowed.has(c.code) && allowed.get(c.code) ? 'false' : 'true') + '">'
+        + (allowed.has(c.code) && allowed.get(c.code) ? 'deny' : 'allow') + '</button>' }
     ])).join('') || row([{ v: 'none' }]);
     note('refreshed ' + new Date().toLocaleTimeString(), false);
   } catch (e) { /* note() already said why */ }
@@ -220,6 +246,63 @@ el('save').onclick = () => {
   sessionStorage.setItem('openwaf.token', token);
   load();
 };
+// The two writes an operator reaches for during an incident: put a specific
+// address behind a block with a reason, and pull a customer range out from
+// under it. Both are one call to an endpoint that already exists; the page adds
+// no validation beyond "say what the address is" and surfacing the API's own
+// error instead of swallowing it.
+async function postJson(path, body) {
+  const r = await apiRaw(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body) });
+  if (r.body && r.body.error) { note(r.body.error, true); return false; }
+  return true;
+}
+
+el('addBlock').onclick = async () => {
+  const ip = el('blockIp').value.trim();
+  if (!ip) { note('an address first', true); return; }
+  if (await postJson('/admin-api/blocks', { ip, reason: el('blockReason').value.trim() || 'blocked from the console' })) {
+    el('blockIp').value = ''; el('blockReason').value = '';
+    note('blocked ' + ip, false);
+    load();
+  }
+};
+el('addAllow').onclick = async () => {
+  const match = el('allowMatch').value.trim();
+  if (!match) { note('an address or CIDR first', true); return; }
+  const ttl = parseInt(el('allowTtl').value, 10);
+  if (await postJson('/admin-api/allow', { match,
+      note: el('allowNote').value.trim() || 'allowlisted from the console',
+      expiresInMinutes: Number.isFinite(ttl) && ttl > 0 ? ttl : null })) {
+    el('allowMatch').value = ''; el('allowNote').value = ''; el('allowTtl').value = '';
+    note('allowlisted ' + match, false);
+    load();
+  }
+};
+
+// One delegated handler for every row button, so no key or country code is ever
+// spliced into an inline onclick string. The values live in data attributes,
+// which went through esc() on the way in.
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  b.disabled = true;
+  try {
+    if (b.dataset.act === 'delblock') {
+      const r = await api('/admin-api/blocks?key=' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      note('deleted ' + (r && r.deleted !== undefined ? r.deleted : '?') + ' block(s)', false);
+    } else if (b.dataset.act === 'delallow') {
+      await api('/admin-api/allow/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      note('allow entry removed', false);
+    } else if (b.dataset.act === 'country') {
+      await api('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
+      note('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'), false);
+    }
+    load();
+  } catch (err) { /* note() already said why */ }
+  b.disabled = false;
+});
+
 el('refresh').onclick = load;
 el('setMode').onclick = async () => {
   await api('/admin-api/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' },

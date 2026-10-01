@@ -190,6 +190,13 @@ country sized against the busiest one. That bar is the honest limit of the word
 the runtime image is distroless with no external assets, so there is no world
 outline and no tile server. A geographic map would be a decoration this page
 could not load at the moment it is wanted.
+It also writes, with the two controls an incident actually reaches for: block
+one address with a reason, and allowlist an address or CIDR with a note and an
+optional expiry (the "my customer is locked out" control — an allow entry
+outranks every ban). Each ban row has a delete that removes that row, each allow
+row a remove, and each country row a rule toggle. There is no DELETE for a
+country rule, so the toggle back is `PUT ?allowed=true`: the row stays behind
+and means "not denied".
 It decides nothing: every control on it is one call to the API above. It is on
 the always-pass list, so an operator who is themselves blocked can still reach
 the page that clears it, and it is never observed, so fumbling it cannot build a
@@ -217,12 +224,20 @@ deployment.
 
 The console gate starts the stack, seeds a source sitting at 2 of a threshold of
 3 and an operator block with a reason, drives `/admin` in a real Chromium, and
-asserts 16 things: the page authenticated, listed the streak as current-over-
-threshold rather than as a historical maximum, listed the operator block with its
-reason, listed observations and countries with bars that have real pixel widths,
-kept the token out of the markup, and threw no javascript — then repeats the
-pass at 375 px in dark mode, where the document must not scroll sideways and the
-status line must clear WCAG AA (measured 11.85:1). It needs `playwright-core`
+asserts 24 things. The read side: it authenticated, listed the streak as
+current-over-threshold rather than as a historical maximum, listed the operator
+block with its reason, listed observations and countries with bars that have
+real pixel widths, kept the token out of the markup, and threw no javascript.
+The write side, checked on the wire and not just in the table: an address
+reaches the upstream (404), the page writes a ban for it, the same address is
+then refused (301 with the policy's redirect Location — the probe uses
+`redirect: 'manual'`, because following it walks out to the public internet and
+comes back 200, which is how this assertion first read as a failure while the
+edge was refusing the client the whole time), the per-row delete removes that one
+ban and the address reaches the upstream again, an allow entry appears with an
+expiry and can be removed, and a country rule can be set and put back. Then the
+pass repeats at 375 px in dark mode, where the document must not scroll sideways
+and the status line must clear WCAG AA (measured 11.85:1). It needs `playwright-core`
 (`PLAYWRIGHT_CORE=/path/to/it`) and exits 2 when that is missing — a gate that
 reports success having asserted nothing is worse than no gate. Its negative
 control (a wrong token) exits 1. `SCREENSHOT=console-evidence.png` writes the
