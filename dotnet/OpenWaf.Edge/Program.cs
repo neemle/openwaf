@@ -97,6 +97,7 @@ app.MapGet("/readyz", async (OpenWafDbContext db, CancellationToken ct) =>
 var adminToken = builder.Configuration["OpenWaf:Admin:Token"];
 if (string.IsNullOrWhiteSpace(adminToken)) adminToken = Environment.GetEnvironmentVariable("OPENWAF_ADMIN_TOKEN");
 app.MapAdminApi(adminToken);
+app.MapAdminConsole();
 
 if (!app.Environment.IsProduction())
 {

@@ -98,6 +98,9 @@ check 'a bystander is unaffected'        '404' "$(code -H "$(xff $BYSTANDER)" "$
 check 'ban carries Retry-After'          'yes' "$(hdr -H "$(xff $SCANNER)" "$EDGE/xmlrpc.php" | grep -qi '^retry-after:' && echo yes || echo no)"
 check 'ban names its reason'             'yes' "$(curl -s -H "$(xff $SCANNER)" "$EDGE/xmlrpc.php" | grep -q 'consecutive refusals' && echo yes || echo no)"
 check 'engine ban is listed for the scanner' '1' "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$SCANNER'")"
+check 'a banned source still reaches the console' '200' "$(code -H "$(xff $SCANNER)" "$EDGE/admin")"
+check 'the console markup carries no token' 'yes' "$(curl -s "$EDGE/admin" | grep -q "$OPENWAF_ADMIN_TOKEN" && echo no || echo yes)"
+check 'the console is html, not a proxy miss' 'text/html' "$(curl -s -o /dev/null -w '%{content_type}' "$EDGE/admin" | cut -d';' -f1)"
 printf '  info enforcement lag after the ban was written: %s ms\n' "${lag:-0}"
 
 echo '- clearing only engine bans leaves the operator list alone'

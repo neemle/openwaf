@@ -1,0 +1,108 @@
+using System.Net;
+using System.Text.Json;
+using OpenWaf.Infrastructure.Persistence;
+
+namespace OpenWaf.Tests.Integration;
+
+/// <summary>
+/// The console is a page over the admin API, so the properties worth testing are
+/// the ones the page inherits from the guard: it is always reachable, it is
+/// never observed, and it does not leak the token it asks for.
+/// </summary>
+public sealed class AdminConsoleTests
+{
+    private const string Scanner = "203.0.113.66";
+
+    private static async Task<HttpResponseMessage> GetAsync(EdgeFixture f, string path, string sourceIp)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", sourceIp);
+        return await f.Client.SendAsync(request);
+    }
+
+    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response)
+        => JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+
+    [Fact]
+    public async Task The_console_is_served_at_admin_and_never_carries_the_token_in_its_markup()
+    {
+        await using var f = new EdgeFixture();
+
+        using var page = await f.Client.GetAsync("/admin");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.Contains("text/html", page.Content.Headers.ContentType?.ToString());
+
+        var html = await page.Content.ReadAsStringAsync();
+        Assert.Contains("openwaf", html);
+        // The page asks for a token; it must not already know one. A token baked
+        // into the markup is a token in every proxy log and browser cache that
+        // ever sees this page.
+        Assert.DoesNotContain(EdgeFixture.AdminToken, html);
+    }
+
+    [Fact]
+    public async Task The_console_is_reachable_from_an_address_the_edge_has_banned()
+    {
+        await using var f = new EdgeFixture(threshold: 2);
+
+        for (var i = 0; i < 2; i++) (await GetAsync(f, "/probe", Scanner)).Dispose();
+        using (var banned = await GetAsync(f, "/probe", Scanner))
+            Assert.Equal(HttpStatusCode.Forbidden, banned.StatusCode);
+
+        // The recovery hatch has to include the page an operator would use to
+        // clear the ban, not only the API behind it.
+        using var console = await GetAsync(f, "/admin", Scanner);
+        Assert.Equal(HttpStatusCode.OK, console.StatusCode);
+    }
+
+    [Fact]
+    public async Task Fumbling_the_console_never_bans_the_operator_fumbling_it()
+    {
+        await using var f = new EdgeFixture(threshold: 3);
+
+        // Typing into a console produces wrong paths. If those counted as
+        // refusals, the page meant to undo a lockout would cause one.
+        for (var i = 0; i < 8; i++)
+        {
+            // A mistyped subpath shows the page rather than being proxied to an
+            // upstream that has never heard of it, and either way it must not
+            // count as a refusal against the person typing it.
+            using var mistyped = await GetAsync(f, "/admin/observationss", Scanner);
+            Assert.Equal(HttpStatusCode.OK, mistyped.StatusCode);
+        }
+
+        using var stillOpen = await GetAsync(f, "/anything", Scanner);
+        Assert.Equal(HttpStatusCode.NotFound, stillOpen.StatusCode);
+    }
+
+    [Fact]
+    public async Task The_country_summary_counts_sources_rather_than_requests()
+    {
+        await using var f = new EdgeFixture(threshold: 50);
+
+        // Two sources from one country, one from another, several requests each.
+        for (var i = 0; i < 3; i++) (await GetAsyncWithCountry(f, "/a", "203.0.113.10", "US")).Dispose();
+        (await GetAsyncWithCountry(f, "/b", "203.0.113.11", "US")).Dispose();
+        (await GetAsyncWithCountry(f, "/c", "198.51.100.30", "DE")).Dispose();
+        await f.FlushObservationsAsync();
+
+        using var response = await f.Client.GetAsync($"/admin-api/countries/summary?token={EdgeFixture.AdminToken}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var rows = await JsonAsync(response);
+        var byCode = rows.EnumerateArray().ToDictionary(
+            r => r.GetProperty("code").GetString()!,
+            r => r.GetProperty("sources").GetInt32());
+
+        Assert.Equal(2, byCode["US"]);
+        Assert.Equal(1, byCode["DE"]);
+    }
+
+    private static async Task<HttpResponseMessage> GetAsyncWithCountry(EdgeFixture f, string path, string ip, string country)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", ip);
+        request.Headers.TryAddWithoutValidation("CF-IPCountry", country);
+        return await f.Client.SendAsync(request);
+    }
+}

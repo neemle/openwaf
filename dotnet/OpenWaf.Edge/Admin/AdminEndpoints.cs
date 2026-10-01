@@ -159,6 +159,22 @@ internal static class AdminEndpoints
             return Results.NoContent();
         });
 
+        // What the console's country table reads: the sources the edge has
+        // actually seen, counted from the observation aggregates rather than from
+        // a request log (there isn't one). A read, not new decision logic.
+        group.MapGet("/countries/summary", async (OpenWafDbContext db, CancellationToken ct) =>
+        {
+            // Anonymous projection, and the sort happens after translation: the
+            // record-constructor form compiles and then fails at query time with
+            // "could not be translated" (found by a test).
+            var rows = await db.Observations.AsNoTracking()
+                .Where(o => o.LastCountryCode != null)
+                .GroupBy(o => o.LastCountryCode)
+                .Select(g => new { Code = g.Key, Sources = g.Count(), Refusals = g.Sum(o => o.TotalRefusals) })
+                .ToListAsync(ct);
+            return Results.Ok(rows.OrderByDescending(r => r.Sources));
+        });
+
         group.MapGet("/geo", (IGeoIpLookup geo) => Results.Ok(new
         {
             loaded = geo.IsLoaded,

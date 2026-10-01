@@ -142,9 +142,22 @@ GET    /admin-api/policy            PUT  {"mode":"Enforce","streakThreshold":8,�
 GET    /admin-api/observations      per-source streaks, durable
 GET    /admin-api/alerts            server_error_streak | candidate_ban
 GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=false
+GET    /admin-api/countries/summary sources and refusals per country, from the aggregates
 GET    /admin-api/geo               which database is loaded and how old it is
 GET    /admin-api/state             snapshot age, tracked sources, counts
 ```
+
+## Console
+
+`GET /admin` serves a single page over those endpoints — mode and snapshot age,
+live bans with their reasons, the sources being watched, and the countries seen.
+It decides nothing: every control on it is one call to the API above. It is on
+the always-pass list, so an operator who is themselves blocked can still reach
+the page that clears it, and it is never observed, so fumbling it cannot build a
+streak. The token is typed into the page and sent as a header; it is never in a
+URL, because a token in a query string ends up in proxy logs and browser
+history. No external assets — a page that needs a CDN fails at the moment it is
+wanted.
 
 ## What this deliberately costs
 
@@ -175,9 +188,9 @@ dotnet/
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
   OpenWaf.Tests.Unit/      36 tests over the decision logic
-  OpenWaf.Tests.Integration/  15 tests driving the real pipeline against a fake upstream
+  OpenWaf.Tests.Integration/  19 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     24 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     27 assertions against the built image (compose + nginx)
 .github/workflows/ci.yml   runs all four gates on every push
 docs/ARCHITECTURE.md       the design authority and its rulings
 ```
