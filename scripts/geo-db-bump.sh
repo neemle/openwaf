@@ -39,8 +39,9 @@ esac
 
 newest=$(printf '%s' "$line" | awk '{print $2}')
 pin=$(printf '%s' "$line" | awk '{print $1}')
-[ -n "$newest" ] && [ "$newest" != unknown ] || {
-  echo 'geo bump: REFUSED — no release to bump to.' >&2; exit 2; }
+if [ -z "$newest" ] || [ "$newest" = unknown ]; then
+  echo 'geo bump: REFUSED — no release to bump to.' >&2; exit 2;
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "geo bump: DRY_RUN — would rewrite ARG DBIP_VERSION=$pin to $newest in $DOCKERFILE"
