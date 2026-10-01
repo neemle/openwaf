@@ -86,15 +86,28 @@ Recorded because they are the places a reader will otherwise step in again.
 1. A shared-egress IPv4 (carrier NAT, office, campus) banned by honest traffic
    → the per-address v4 key is wrong and keying must move to session or
    connection.
-2. Geo enforced on a stale MMDB → staleness must become an operational alarm,
-   not a `/healthz` field.
+2. Geo enforced on a stale MMDB → partly fired and was handled. `/healthz`
+   reports `geoBuiltAt`/`geoStale`, `/admin-api/geo` reports the age, the console
+   shows which database the process is enforcing on, and `scripts/geo-db-freshness.sh`
+   plus `.github/workflows/geo-freshness.yml` compare the pin with what the vendor
+   serves. What the 90-day runtime alarm does **not** catch: a deployment one month
+   behind reports `geoStale: false` → measured, with the named volume holding
+   2026-09 while the Dockerfile pinned 2026-10, every other geo assertion still
+   green. `compose-smoke.sh` now asserts pin == loaded, and that is the assertion
+   which catches it.
 3. Multi-instance edge → measured on `research/2026-10-01-multi-instance/`,
-   not guessed: round-robin over two edges multiplies the effective streak
-   threshold by the instance count (four refusals split 2+2 at threshold 3
-   produced no ban at all), and a block issued by one edge is enforced by the
-   other after up to the 30 s snapshot TTL (23.7 s measured under 36 req/s).
-   The block list is already shared through the database; the streak map is
-   not. Move the streak map when the threshold has to be exact behind a load
-   balancer — it costs a round trip on a path whose measured p95 is 3.3 ms.
+   not guessed. Two findings, each reproduced twice:
+   * The streak is the problem, and it is not lag. Round-robin over two edges
+     multiplies the effective streak threshold by the instance count: four
+     refusals split 2+2 at threshold 3 produced no ban anywhere (D1).
+   * Propagation is TTL-bound, and the TTL is now a setting rather than a
+     rebuild. 23.1 s at the default 30 s under ~28 req/s (D4, reproducing the
+     23.7 s of D3), 3.4 s at `OpenWaf:State:RefreshTtlSeconds=5` → a 6.9x cut,
+     with no measurable change on the request path (p50 1.75 to 1.93 ms, p95 3.15
+     to 2.78 ms at n=200; the two move in opposite directions, so the honest
+     reading is "inside noise", not "cheaper").
+   The block list is already shared through the database; the streak map is not.
+   Move the streak map when the threshold has to be exact behind a load balancer
+   — it costs a round trip on a path whose measured p95 is ~3 ms.
 4. A need for a raw request log → the GDPR question the reference repo never
    closed comes back with sharper edges.

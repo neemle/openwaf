@@ -7,7 +7,7 @@ the SQLite default the tests run on. Two `edge` containers, one shared database
 nginx upstream, `TrustProxyHeaders=true` so both edges derive the same source
 key, `Mode=Enforce`, `StreakThreshold=3`.
 
-Reproduce: `./run.sh` (M1–M5), `./run2.sh` (D1, D1b), `./run3.sh` (D3). Each
+Reproduce: `./run.sh` (M1–M5), `./run2.sh` (D1, D1b), `./run3.sh` (D3), `./run4.sh` (D4, two TTLs; its raw output is kept in `run4-output.txt`). Each
 builds the image, starts the stack, measures and tears it down; `run.sh` writes
 `results.json` next to itself.
 
@@ -23,6 +23,7 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
 | M4b | Request path with that snapshot loaded, 200 × `/healthz` through edge-b | p50 1.85 ms, p95 3.30 ms, max 4.50 ms. |
 | M4c | Propagation of an operator block at that size, edge-b idle | 1.7 s. |
 | M5 | Observations written by both edges | one row per source key; the shared table does not double-count a source both edges saw. |
+| D4 | Propagation of an operator block written on edge-a, edge-b under a steady 200-only stream (~28 req/s), at two snapshot TTLs | **23.1 s at the default 30 s; 3.4 s at `OpenWaf:State:RefreshTtlSeconds=5`** — a 6.9x cut. Request path through edge-b at the same time: p50 1.75 ms / p95 3.15 ms at TTL 30, p50 1.93 ms / p95 2.78 ms at TTL 5 (n=200 each) — the two move in opposite directions, so the honest reading is "inside noise", not "cheaper". |
 
 ## What the numbers say
 
@@ -33,13 +34,20 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
    operator console says so. An operator who scales the edge horizontally
    weakens the one defence the project exists to provide, without touching a
    setting.
-2. **Block propagation is TTL-bound, and the TTL is not operator-tunable.**
-   D3: 23.7 s under continuous traffic. `EdgeStateStore.RefreshTtl` is a
-   property initialised to 30 s with no configuration binding anywhere in the
-   tree, so "shorten the TTL" is currently a rebuild, not a deployment change.
-   On an idle edge the same propagation is 1.7 s (M4c) because the next request
-   triggers the refresh — which is why a cold-start measurement understates it
-   by more than an order of magnitude.
+2. **Block propagation is TTL-bound — and the TTL is now a setting.**
+   D3 measured 23.7 s under continuous traffic, and at the time of that run
+   `EdgeStateStore.RefreshTtl` really was a property initialised to 30 s with no
+   configuration binding anywhere in the tree: "shorten the TTL" was a rebuild.
+   That sentence is now out of date, and deliberately kept here to show what
+   changed. The key is `OpenWaf:State:RefreshTtlSeconds` (validated 1—300 s,
+   anything outside aborts startup naming the key), reported by `/healthz` as
+   `snapshotTtlSeconds` and by `/admin-api/state`, and shown on the console next
+   to the snapshot age. D4 re-measured propagation with that knob: **23.1 s at 30 s,
+   3.4 s at 5 s**, reproducing D3's 23.7 s at the default. On an idle edge the same
+   propagation is 1.7 s (M4c) because the next request triggers the refresh —
+   which is why a cold-start measurement understates it by more than an order of
+   magnitude.
+
 3. **The refresh is not the cost.** At 2000 blocks the queries are ~3 ms total
    (M4a) and the request path is unchanged (M4b). The cost of multi-instance
    correctness is not CPU or database; it is the round trip a shared streak
@@ -54,8 +62,12 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
 
 - **(a) one instance per edge, documented** — free, and the measurement says it
   is the honest default for the deployments this project targets.
-- **(b) shorten the TTL** — cheap at this data size, but it needs the TTL to
-  become configuration first, and it fixes propagation only; D1 survives it.
+- **(b) shorten the TTL** — measured now, not assumed: 23.1 s —> 3.4 s going
+  from 30 s to 5 s (D4), with no measurable request-path cost at n=200. It fixes
+  propagation only; D1 survives it untouched, and a shorter TTL is more database
+  round trips per process per minute (12/min at 5 s against 2/min at 30 s), which
+  is cheap at the measured snapshot size (M4a: ~3 ms of queries) and unmeasured at
+  a size this project has not tested.
 - **(c) a shared streak store** — the only option that fixes D1, and it buys
   exactness with a network round trip on the request path. Take it when the
   threshold has to be exact behind a load balancer, not before.
@@ -71,3 +83,8 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
   `/probe`, which is a refusal, so it banned its own source within a second and
   reported a negative propagation time. D3 in `run3.sh` is the corrected
   version, with the looper hitting a path the upstream answers with 200.
+- D4 is two runs, one source, one upstream, ~28 req/s — the same shape as D3,
+  not a distribution. The 6.9x is a ratio of two single samples.
+- The request-path comparison in D4 is n=200 per phase and the two percentiles
+  moved in opposite directions. It supports "shortening the TTL did not make the
+  request path measurably slower"; it does not support "it is free".

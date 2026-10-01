@@ -1,0 +1,12 @@
+== D4: propagation with RefreshTtlSeconds=30 ==
+  ttl edge-a=30 edge-b=30
+  block written on edge-a at t0; edge-a answers 301
+  samples=1223 over 44140 ms (~27.7 req/s), codes={'200': 782, '301': 441}
+  RESULT ttl=30s -> edge-b enforced 23100 ms after the write
+  request path through edge-b: n=200 p50 1.75 ms p95 3.15 ms max 3.79 ms
+== D4: propagation with RefreshTtlSeconds=5 ==
+  ttl edge-a=5 edge-b=5
+  block written on edge-a at t0; edge-a answers 301
+  samples=1247 over 44305 ms (~28.1 req/s), codes={'200': 228, '301': 1019}
+  RESULT ttl=5s -> edge-b enforced 3367 ms after the write
+  request path through edge-b: n=200 p50 1.93 ms p95 2.78 ms max 3.86 ms

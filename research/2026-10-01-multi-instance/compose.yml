@@ -34,6 +34,10 @@ services:
       OpenWaf__Policy__StreakThreshold: "3"
       OpenWaf__Policy__StreakWindow: "00:05:00"
       OpenWaf__Policy__BanDuration: "01:00:00"
+      # The snapshot TTL, as configuration (OPEN-13). run4.sh measures
+      # propagation at two values; run.sh/run2.sh/run3.sh ran before the key
+      # existed and measured the compiled-in 30 s.
+      OpenWaf__State__RefreshTtlSeconds: ${TTL:-30}
       # On only because the point of the experiment is that both edges see the
       # same source key. With it off, the two edges would be distinguished by
       # their own peer addresses and the divergence would be an artefact.
