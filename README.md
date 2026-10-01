@@ -224,6 +224,10 @@ outranks every ban). Each ban row has a delete that removes that row, each allow
 row a remove, and each country row a rule toggle. There is no DELETE for a
 country rule, so the toggle back is `PUT ?allowed=true`: the row stays behind
 and means "not denied".
+The summary line states which geo database this edge is enforcing on, when it was
+built and how old it is (marked past the 90-day runtime alarm), and the snapshot
+age against the TTL it is measured against — because on a single edge the TTL is
+invisible, and behind a load balancer it *is* the delay a ban has.
 It shows the alerts the edge raises — `server_error_streak` (your upstream is
 failing, and the edge will not ban the visitor who saw it) and `candidate_ban`
 (the rule would have banned, but the mode is Observe). That table is the whole
@@ -256,7 +260,7 @@ deployment.
 The console gate starts the stack, seeds a source sitting at 2 of a threshold of
 3 and an operator block with a reason, four 502s from an address chosen for this
 run (`/boom`, see the alerting note above), drives `/admin` in a real Chromium,
-and asserts 30 things. The read side: it authenticated, listed the streak as
+and asserts 33 things. The read side: it authenticated, listed the streak as
 current-over-threshold rather than as a historical maximum, listed the operator
 block with its reason, listed observations and countries with bars that have
 real pixel widths, listed the alert this run's seeding wrote (by source and
@@ -294,10 +298,10 @@ against the host daemon, so the image build and the stack are Linux.
 Rehearsed 2026-10-01. Source gates: Ubuntu 24.04.5, SDK **10.0.401** resolving
 `dotnet/global.json` (pinned `10.0.100`, `rollForward: latestFeature` — which is
 also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin), unit
-**54/54**, integration **29/29**, smoke **19/19**, first try, nothing to fix;
+**54/54**, integration **30/30**, smoke **19/19**, first try, nothing to fix;
 wall clock with a cold container and a cold NuGet cache **1:02.81**, so the
 source job's 25-minute timeout is not close even on a slower CPU. Compose gate on
-Linux: **35 passed, 0 failed** (27 before the geo-pin and alerting assertions),
+Linux: **38 passed, 0 failed** (27 before the geo-pin and alerting assertions),
 enforcement lag 12 ms and 36 ms in two runs. Console gate on Linux: **26
 assertions, 0 failed** — described below. `scripts/geo-db-freshness.sh` was run
 in `mcr.microsoft.com/dotnet/sdk:10.0` too: current pin answers 0, and a forced
@@ -320,7 +324,7 @@ and the stack is torn down afterwards. That image ships the browsers but not the
 npm package, so the script installs `playwright-core` into `/tmp` and points
 `PLAYWRIGHT_CORE` at it, mounting the repository read-only so the install never
 lands in the working tree. Rehearsed the same day on Linux 7.0.12-linuxkit
-aarch64, node v24.20.0, `chromium-1243`: **30 assertions, 0 failed**, including
+aarch64, node v24.20.0, `chromium-1243`: **33 assertions, 0 failed**, including
 the round-trip the page alone cannot fake — a ban drawn on the page answers 301
 on the next request from that address. All three scenes in one cold run:
 **2:14.33**.
@@ -363,10 +367,10 @@ dotnet/
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
   OpenWaf.Tests.Unit/      54 tests over the decision logic
-  OpenWaf.Tests.Integration/  29 tests driving the real pipeline against a fake upstream
+  OpenWaf.Tests.Integration/  30 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     35 assertions against the built image (compose + nginx)
-scripts/console-check.cjs    30 assertions against the page, in a real Chromium
+scripts/compose-smoke.sh     38 assertions against the built image (compose + nginx)
+scripts/console-check.cjs    33 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
 .github/workflows/geo-freshness.yml  the same check on a schedule

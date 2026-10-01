@@ -36,13 +36,17 @@ admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
 # per assertion — sed over JSON silently returns the first match of anything.
 jcount() { python3 -c "import json,sys
 d=json.load(sys.stdin); print(sum(1 for b in d if $1))"; }
-jget() { python3 -c "import json,sys
+jget()   { python3 -c "import json,sys
 d=json.load(sys.stdin)
 for o in d:
     if $1: print(o.get('$2') or ''); break"; }
-code() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
-hdr() { curl -s -m 10 -D - -o /dev/null "$@" | tr -d '\r'; }
-xff() { printf 'X-Forwarded-For: %s' "$1"; }
+code()  { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+hdr()   { curl -s -m 10 -D - -o /dev/null "$@" | tr -d '\r'; }
+xff()   { printf 'X-Forwarded-For: %s' "$1"; }
+# One scalar field out of a JSON object, for the endpoints that answer with an
+# object rather than a list (jcount/jget read lists).
+jval()  { python3 -c "import json,sys
+d=json.load(sys.stdin); v=d.get('$1'); print('' if v is None else v)"; }
 # Alerts are counted as a delta (see the alert sections): the data volume
 # survives `compose down`, so an absolute count would be history, not this run.
 # jcount's loop variable is `b` (jget's is `o`) — the two helpers read the same
@@ -124,6 +128,13 @@ check 'a bystander is unaffected'        '404' "$(code -H "$(xff "$BYSTANDER")" 
 check 'ban carries Retry-After'          'yes' "$(hdr -H "$(xff "$SCANNER")" "$EDGE/xmlrpc.php" | grep -qi '^retry-after:' && echo yes || echo no)"
 check 'ban names its reason'             'yes' "$(curl -s -H "$(xff "$SCANNER")" "$EDGE/xmlrpc.php" | grep -q 'consecutive refusals' && echo yes || echo no)"
 check 'engine ban is listed for the scanner' '1' "$(admin "$EDGE/admin-api/blocks" | jcount "b['sourceKey']=='$SCANNER'")"
+# /admin-api/state is what the console's summary line reads, and until now no
+# gate called it at all: the page could have been reporting a mode the edge is
+# not in, or a TTL nobody configured. Asserted at the moment the ban above
+# exists, so the numbers have a known value rather than "some number".
+check 'state names the mode in force'                'Enforce' "$(admin "$EDGE/admin-api/state" | jval mode)"
+check 'state reports the snapshot TTL as configured' '30'      "$(admin "$EDGE/admin-api/state" | jval snapshotTtlSeconds)"
+check 'state counts the engine ban the streak wrote' '1'       "$(admin "$EDGE/admin-api/state" | jval engineBans)"
 check 'a banned source still reaches the console' '200' "$(code -H "$(xff "$SCANNER")" "$EDGE/admin")"
 check 'the console markup carries no token' 'yes' "$(curl -s "$EDGE/admin" | grep -q "$OPENWAF_ADMIN_TOKEN" && echo no || echo yes)"
 check 'the console is html, not a proxy miss' 'text/html' "$(curl -s -o /dev/null -w '%{content_type}' "$EDGE/admin" | cut -d';' -f1)"

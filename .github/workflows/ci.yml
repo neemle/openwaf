@@ -16,12 +16,12 @@
 # What has been done to narrow the darwin/linux gap without a runner:
 # scripts/ci-linux-rehearsal.sh runs the gates in containers. Source gates
 # (restore, build, unit, integration, smoke) in mcr.microsoft.com/dotnet/sdk:10.0
-# — Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json, 54/54 + 29/29
+# — Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json, 54/54 + 30/30
 # + 19/19, first try, 1:02.81 wall cold: evidence that the 25-minute timeout
-# below is not near. Compose gate in docker:cli against the host daemon: 35/35 on
+# below is not near. Compose gate in docker:cli against the host daemon: 38/38 on
 # Linux. Console gate in mcr.microsoft.com/playwright:v1.63.0-noble — the stack
 # seeded by docker:cli, the same console-check.cjs driving it in a real Linux
-# Chromium: 30/30. So every gate this file runs now has a Linux number. What it
+# Chromium: 33/33. So every gate this file runs now has a Linux number. What it
 # does not have is a runner: the repository has no remote, so this file has
 # never executed on GitHub.
 #
@@ -125,7 +125,7 @@ jobs:
   #
   # Honest status: this job has never run on a runner, like the rest of the
   # file. What was verified is the gate it calls — scripts/ci-gates.sh console
-  # passed locally (30 assertions, playwright-core 1.63.0 — the version pinned
+  # passed locally (33 assertions, playwright-core 1.63.0 — the version pinned
   # right above, and rehearsed on Linux in the Playwright image), and its
   # control (a wrong token) exits 1 rather than reporting success. The step
   # calls the gate by name rather than retyping the script, so the CI definition

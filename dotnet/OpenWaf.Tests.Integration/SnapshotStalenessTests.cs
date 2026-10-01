@@ -90,4 +90,25 @@ public sealed class SnapshotStalenessTests
         await using var f = new EdgeFixture(refreshTtlSeconds: 7);
         Assert.Contains("\"snapshotTtlSeconds\":7", await f.Client.GetStringAsync("/healthz"));
     }
+
+    [Fact]
+    public async Task The_state_surface_carries_the_ttl_the_page_shows_it_against()
+    {
+        await using var f = new EdgeFixture(refreshTtlSeconds: 7);
+
+        // The console reads /admin-api/state, not /healthz, and a snapshot age
+        // without the TTL it is measured against is half a number { on a single
+        // edge the TTL is invisible, behind a load balancer it *is* the delay a
+        // ban has. So the endpoint the page reads has to carry it too, and the
+        // compose gate asserts the value on the deployed image.
+        // The admin surface is token-gated; /healthz is not, which is why the
+        // test above can read the same value with a bare client and this one
+        // cannot.
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/admin-api/state");
+        request.Headers.TryAddWithoutValidation("X-Admin-Token", EdgeFixture.AdminToken);
+        using var response = await f.Client.SendAsync(request);
+        var json = await response.Content.ReadAsStringAsync();
+        Assert.Contains("\"snapshotTtlSeconds\":7", json);
+        Assert.Contains("\"snapshotAgeSeconds\"", json);
+    }
 }

@@ -77,6 +77,11 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   if (SCREENSHOT) await page.screenshot({ path: SCREENSHOT, fullPage: true });
 
   check('the page authenticates and reads the state', /mode Enforce/.test(summary), summary);
+  // The age of the snapshot is meaningless without the TTL it is measured
+  // against, and on a single edge the TTL is otherwise invisible { yet it is the
+  // propagation delay for a ban behind a load balancer (OPEN-12/13).
+  check('the summary states the snapshot age against the configured TTL',
+    /snapshot [\d.]+s \/ ttl 30s/.test(summary), summary);
   check('a standing streak is listed as current/threshold, not as a historical maximum',
     streakRows.some((r) => r[0] === SEED_SOURCE && /2 \/ 3/.test(r[1] || '')),
     JSON.stringify(streakRows.map((r) => [r[0], r[1]])));
@@ -103,6 +108,15 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   // and every assertion would have stayed green. The seed hit /boom four times
   // from an address chosen for this run, so a residue alert from an older run
   // cannot satisfy this.
+  // Which geo database the edge is enforcing on is a question the operator can
+  // only answer from the running process { the pin ages with the image and a named
+  // volume is seeded once. /admin-api/geo had no gate at all before this.
+  check('the summary names the geo database, its build date and its age',
+    /geo DBIP-Country-Lite \u00b7 built \d{4}-\d{2}-\d{2} \u00b7 \d+(\.\d+)?d/.test(summary), summary);
+  const warnPills = await page.$$eval('#summary .pill.warn', (els) => els.map((e) => e.textContent.trim()));
+  check('a database inside the 90-day alarm is not marked stale',
+    !warnPills.some((x) => /geo/.test(x)), JSON.stringify(warnPills));
+
   const alertRows = await cells('#alerts tbody tr');
   const errAlerts = alertRows.filter((r) => r[0] === 'server_error_streak' && r[1] === SEED_ERROR);
   check('the alerts table lists the server-error streak this run wrote',

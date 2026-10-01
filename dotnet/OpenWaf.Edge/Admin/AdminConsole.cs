@@ -167,11 +167,12 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocksRes, obs, streaks, countries, rules, allow, alerts] = await Promise.all([
+    const [state, blocksRes, obs, streaks, countries, rules, allow, alerts, geo] = await Promise.all([
       api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       api('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
       api('/admin-api/countries/summary'), api('/admin-api/countries'),
-      api('/admin-api/allow'), api('/admin-api/alerts?limit=25')
+      api('/admin-api/allow'), api('/admin-api/alerts?limit=25'),
+      api('/admin-api/geo')
     ]);
     const blocks = blocksRes.body;
     // The listing is capped server-side. Saying so is the difference between a
@@ -182,11 +183,22 @@ async function load() {
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     el('summary').innerHTML =
       '<span class="pill">mode ' + esc(state.mode) + '</span> ' +
-      '<span class="pill">snapshot ' + esc(state.snapshotAgeSeconds) + 's</span> ' +
+      '<span class="pill">snapshot ' + esc(state.snapshotAgeSeconds) + 's / ttl '
+        + esc(state.snapshotTtlSeconds) + 's</span> ' +
       '<span class="pill">tracked ' + esc(state.trackedSources) + '</span> ' +
       '<span class="pill">engine bans ' + esc(state.engineBans) + '</span> ' +
       '<span class="pill">operator blocks ' + esc(state.operatorBlocks) + '</span> ' +
-      '<span class="pill">allow entries ' + esc(state.allowEntries) + '</span>';
+      '<span class="pill">allow entries ' + esc(state.allowEntries) + '</span>' +
+      // Which geo database this edge is actually enforcing on, and how old it is.
+      // The pin ages with the image and a named volume is seeded once, so "which
+      // one am I running" is a question an operator can only answer from here.
+      // Marked when it passes the 90-day runtime alarm, the same rule /healthz
+      // reports as geoStale.
+      ' ' + (geo && geo.loaded
+        ? '<span class="pill' + (Number(geo.ageDays) > 90 ? ' warn' : '') + '">geo '
+          + esc(geo.database || 'unknown') + ' \u00b7 built ' + esc((geo.builtAt || '').slice(0, 10))
+          + ' \u00b7 ' + esc(geo.ageDays) + 'd</span>'
+        : '<span class="pill warn">geo database not loaded</span>');
     el('mode').value = state.mode;
     el('blocks').tBodies[0].innerHTML = (blocks || []).map((b) => row([
       { v: b.sourceKey }, { v: b.source }, { v: b.reason },

@@ -219,6 +219,12 @@ internal static class AdminEndpoints
         group.MapGet("/state", (EdgeStateStore state, StreakTracker tracker) => Results.Ok(new
         {
             snapshotAgeSeconds = Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
+            // The age without the TTL it is measured against is half a number. On
+            // a single edge the TTL is invisible; behind a load balancer it *is*
+            // the propagation delay for a ban, so the page has to be able to say
+            // which value this process actually got (the key is validated at
+            // startup, 1-300 s, and /healthz reports it too).
+            snapshotTtlSeconds = Math.Round(state.RefreshTtl.TotalSeconds, 1),
             trackedSources = tracker.TrackedCount,
             operatorBlocks = state.Current.OperatorBlocks.Count,
             engineBans = state.Current.EngineBans.Count,
