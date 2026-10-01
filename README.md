@@ -264,6 +264,7 @@ also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin), unit
 wall clock with a cold container and a cold NuGet cache **1:02.81**, so the
 source job's 25-minute timeout is not close even on a slower CPU. Compose gate on
 Linux: **27 passed, 0 failed**, enforcement lag 12 ms after a ban was written.
+Console gate on Linux: **26 assertions, 0 failed** — described below.
 
 Getting the compose stage green surfaced two things about the harness rather than
 the product, both now written into the script. The gate asserts over JSON with
@@ -273,7 +274,19 @@ without `EDGE=http://host.docker.internal:8080` every HTTP assertion returns cur
 code `000` while the image's own `HEALTHCHECK` says healthy — a green stack with
 red assertions, the most confusing failure this gate can produce.
 
-What stays un-rehearsed: the console gate, which needs a real Chromium.
+The console gate needs a real Chromium, so it runs in
+`mcr.microsoft.com/playwright:v1.63.0-noble`: `scripts/console-smoke.sh` with
+`SEED_ONLY=1` starts and seeds the stack from `docker:cli`, the browser image
+drives `scripts/console-check.cjs` against `EDGE=http://host.docker.internal:8080`,
+and the stack is torn down afterwards. That image ships the browsers but not the
+npm package, so the script installs `playwright-core` into `/tmp` and points
+`PLAYWRIGHT_CORE` at it, mounting the repository read-only so the install never
+lands in the working tree. Rehearsed the same day on Linux 7.0.12-linuxkit
+aarch64, node v24.20.0, `chromium-1243`: **26 assertions, 0 failed**, including
+the round-trip the page alone cannot fake — a ban drawn on the page answers 301
+on the next request from that address. All three scenes in one cold run:
+**2:14.33**.
+
 
 Honest status of the workflow itself: it has never executed on a runner, because
 the repository has no remote. Everything above was run on a laptop, on the

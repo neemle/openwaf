@@ -6,15 +6,15 @@
 # passes on darwin and fails on linux is not a gate, it is a local habit. This
 # script closes the part of the gap that can be closed at a desk.
 #
-#   scripts/ci-linux-rehearsal.sh              # source gates, then the compose gate
+#   scripts/ci-linux-rehearsal.sh              # all three stages
 #   scripts/ci-linux-rehearsal.sh source       # restore, build, unit, integration, smoke
 #   scripts/ci-linux-rehearsal.sh compose      # compose-smoke against the host daemon
+#   scripts/ci-linux-rehearsal.sh console      # the page, in a real Chromium on Linux
 #
 # Covered: the dotnet suites and smoke.sh (Ubuntu 24.04, the same SDK family the
-# runner installs) and compose-smoke.sh (Alpine container, linux image build,
-# the host daemon doing the work). Not covered: the console gate, which needs a
-# real Chromium — that one stays macOS-verified until this workflow actually
-# executes somewhere that has one.
+# runner installs), compose-smoke.sh (Alpine container, linux image build, the
+# host daemon doing the work) and the console gate (the official Playwright image
+# with the same Playwright version the CI console job pins).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,13 +22,47 @@ cd "$(dirname "$0")/.."
 STAGE=${1:-all}
 SOURCE_IMAGE=${SOURCE_IMAGE:-mcr.microsoft.com/dotnet/sdk:10.0}
 COMPOSE_IMAGE=${COMPOSE_IMAGE:-docker:cli}
+BROWSER_IMAGE=${BROWSER_IMAGE:-mcr.microsoft.com/playwright:v1.63.0-noble}
+# The version the CI console job pins. If these two ever disagree, the
+# rehearsal is not rehearsing what CI will do.
+PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION:-1.63.0}
 DOCKER_SOCKET=${DOCKER_SOCKET:-/var/run/docker.sock}
+# The stack is created by the host daemon, so its published port lives in the
+# host's namespace; from inside a container that is the gateway, not 127.0.0.1.
+HOST_EDGE=${HOST_EDGE:-http://host.docker.internal:8080}
 OPENWAF_ADMIN_TOKEN=${OPENWAF_ADMIN_TOKEN:-ci-only-throwaway}
 export OPENWAF_ADMIN_TOKEN DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 
 source_status=0
 compose_status=0
+console_status=0
+source_ran=0
 compose_ran=0
+console_ran=0
+
+# A stage the caller never asked for and a stage that could not run are
+# different answers. Printing "skipped (no docker socket)" for a stage that was
+# not selected is the kind of lie a summary line tells by accident.
+verdict() {
+  ran=$1; status=$2; selected=$3; needs_socket=$4
+  if [ "$ran" -eq 1 ]; then
+    if [ "$status" -eq 0 ]; then echo PASS; else echo "FAIL ($status)"; fi
+  elif [ "$selected" -eq 0 ]; then
+    echo 'not run'
+  elif [ "$needs_socket" -eq 1 ]; then
+    echo 'skipped (no docker socket)'
+  else
+    echo 'not run'
+  fi
+}
+
+source_selected=0; compose_selected=0; console_selected=0
+case "$STAGE" in
+  all) source_selected=1; compose_selected=1; console_selected=1 ;;
+  source) source_selected=1 ;;
+  compose) compose_selected=1 ;;
+  console) console_selected=1 ;;
+esac
 
 if [ "$STAGE" = all ] || [ "$STAGE" = source ]; then
   WORK=$(mktemp -d /tmp/openwaf-linux.XXXXXX)
@@ -38,6 +72,7 @@ if [ "$STAGE" = all ] || [ "$STAGE" = source ]; then
   # make the next local `--no-build` try to exec an ELF file.
   tar --exclude='./.git' --exclude='bin' --exclude='obj' -cf - . | tar -xf - -C "$WORK"
 
+  source_ran=1
   echo "== source gates in $SOURCE_IMAGE =="
   docker run --rm -v "$WORK:/src" -w /src \
     -e DOTNET_CLI_TELEMETRY_OPTOUT=1 -e DOTNET_NOLOGO=1 \
@@ -112,26 +147,66 @@ if [ "$STAGE" = all ] || [ "$STAGE" = compose ]; then
   fi
 fi
 
-if [ "$STAGE" = compose ]; then
-  source_verdict='not run'
-elif [ "$source_status" -eq 0 ]; then
-  source_verdict='PASS'
-else
-  source_verdict="FAIL ($source_status)"
+if [ "$STAGE" = all ] || [ "$STAGE" = console ]; then
+  if [ ! -S "$DOCKER_SOCKET" ]; then
+    echo "console stage SKIPPED: no docker socket at $DOCKER_SOCKET"
+  else
+    console_ran=1
+    echo "== console gate: seeded by $COMPOSE_IMAGE, driven in $BROWSER_IMAGE =="
+    # Start and seed the stack through the host daemon, and leave it up: the
+    # page is driven from the next container, which is the one with a Chromium.
+    docker run --rm \
+      -v "$PWD:$PWD" -w "$PWD" \
+      -v "$DOCKER_SOCKET:/var/run/docker.sock" \
+      --add-host=host.docker.internal:host-gateway \
+      -e OPENWAF_ADMIN_TOKEN -e EDGE="$HOST_EDGE" -e SEED_ONLY=1 \
+      "$COMPOSE_IMAGE" sh -euo pipefail -c '
+        command -v bash >/dev/null || apk add --no-cache bash >/dev/null
+        command -v curl  >/dev/null || apk add --no-cache curl >/dev/null
+        bash ./scripts/console-smoke.sh
+      ' || console_status=$?
+
+    if [ "$console_status" -eq 0 ]; then
+      docker run --rm \
+        -v "$PWD:$PWD:ro" -w /tmp \
+        --add-host=host.docker.internal:host-gateway \
+        -e EDGE_URL="$HOST_EDGE" -e OPENWAF_ADMIN_TOKEN \
+        -e SEED_SOURCE=203.0.113.55 -e SEED_BLOCK=203.0.113.77 \
+        -e SCREENSHOT=/tmp/console-linux.png \
+        -e CHECK="$PWD/scripts/console-check.cjs" \
+        -e PW_VERSION="$PLAYWRIGHT_VERSION" \
+        "$BROWSER_IMAGE" bash -euo pipefail -c '
+          echo "-- what the container is --"
+          uname -srm
+          node --version
+          ls /ms-playwright | head -3
+          # The official image ships the browsers (PLAYWRIGHT_BROWSERS_PATH is
+          # /ms-playwright) but NOT the npm package — checked, there is no
+          # playwright-core anywhere in it. So the package is installed here at
+          # the version the CI console job pins, into /tmp: the repo is mounted
+          # read-only for this stage, and node_modules must not land in it.
+          npm init -y >/dev/null 2>&1
+          npm install --no-save "playwright@${PW_VERSION}" >/dev/null 2>&1
+          node -e "console.log(\"playwright-core: \" + require.resolve(\"playwright-core\"))"
+          echo "== gate: console =="
+          PLAYWRIGHT_CORE=/tmp/node_modules/playwright-core node "$CHECK"
+        ' || console_status=$?
+    fi
+
+    docker run --rm -v "$PWD:$PWD" -w "$PWD" \
+      -v "$DOCKER_SOCKET:/var/run/docker.sock" \
+      "$COMPOSE_IMAGE" sh -c 'docker compose down >/dev/null 2>&1 || true'
+  fi
 fi
 
-if [ "$compose_ran" -eq 0 ]; then
-  compose_verdict='skipped (no docker socket)'
-elif [ "$compose_status" -eq 0 ]; then
-  compose_verdict='PASS'
-else
-  compose_verdict="FAIL ($compose_status)"
-fi
+source_verdict=$(verdict "$source_ran" "$source_status" "$source_selected" 0)
+compose_verdict=$(verdict "$compose_ran" "$compose_status" "$compose_selected" 1)
+console_verdict=$(verdict "$console_ran" "$console_status" "$console_selected" 1)
 
 echo
 echo '== rehearsal summary =='
 printf '  source gates (restore/build/unit/integration/smoke): %s\n' "$source_verdict"
 printf '  compose gate: %s\n' "$compose_verdict"
-printf '  console gate: not covered here (needs a real Chromium)\n'
+printf '  console gate: %s\n' "$console_verdict"
 
-[ "$source_status" -eq 0 ] && [ "$compose_status" -eq 0 ]
+[ "$source_status" -eq 0 ] && [ "$compose_status" -eq 0 ] && [ "$console_status" -eq 0 ]

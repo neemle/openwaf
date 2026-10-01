@@ -19,9 +19,11 @@
 # — Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json, 54/54 + 28/28
 # + 19/19, first try, 1:02.81 wall cold: evidence that the 25-minute timeout
 # below is not near. Compose gate in docker:cli against the host daemon: 27/27 on
-# Linux. So every gate this file runs except the console one now has a Linux
-# number; the console gate needs a Chromium and stays macOS-verified until this
-# file actually executes.
+# Linux. Console gate in mcr.microsoft.com/playwright:v1.63.0-noble — the stack
+# seeded by docker:cli, the same console-check.cjs driving it in a real Linux
+# Chromium: 26/26. So every gate this file runs now has a Linux number. What it
+# does not have is a runner: the repository has no remote, so this file has
+# never executed on GitHub.
 
 name: ci
 

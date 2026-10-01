@@ -9,12 +9,13 @@
 # asserted nothing is worse than no gate.
 #
 #   OPENWAF_ADMIN_TOKEN=… SCREENSHOT=/tmp/console.png ./scripts/console-smoke.sh
+#   SEED_ONLY=1 … same, but leave the seeded stack for something else to drive
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export OPENWAF_ADMIN_TOKEN="${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before running, or run scripts/ci-gates.sh (it defaults a throwaway for the stack it starts itself)}"
-EDGE=http://127.0.0.1:8080
+EDGE=${EDGE:-http://127.0.0.1:8080}
 SEED_SOURCE=203.0.113.55
 SEED_BLOCK=203.0.113.77
 export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK
@@ -65,6 +66,16 @@ admin -X POST -H 'Content-Type: application/json' \
 # most once per source per 30 s), so the observations table needs the same wait
 # the policy write needed. Without it the page is correct and the gate is wrong.
 sleep 35
+
+# SEED_ONLY=1 stops after the seed and leaves the stack running: the page is not
+# driven from here. That is what scripts/ci-linux-rehearsal.sh uses to drive it
+# from a container that has a real Chromium, and it is also what you want when
+# debugging the page by hand against a stack that already has something to show.
+if [ "${SEED_ONLY:-0}" = 1 ]; then
+  echo '- SEED_ONLY=1: stack is up and seeded at '"$EDGE"'; the page is not driven from here'
+  trap - EXIT
+  exit 0
+fi
 
 echo '- driving the page'
 node scripts/console-check.cjs
