@@ -17,6 +17,11 @@ const SCREENSHOT = process.env.SCREENSHOT
 const SEED_SOURCE = process.env.SEED_SOURCE || '';
 const SEED_BLOCK = process.env.SEED_BLOCK || '';
 const SEED_ERROR = process.env.SEED_ERROR || '';
+// A path an anonymous visitor asked for, and a block reason somebody typed.
+// Both are API values that end up in a table cell; neither is authored by the
+// person reading this page.
+const SEED_MARKUP_PATH = process.env.SEED_MARKUP_PATH || '';
+const SEED_MARKUP_BLOCK = process.env.SEED_MARKUP_BLOCK || '';
 
 let chromium;
 try {
@@ -130,6 +135,32 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     warnCells.includes('server_error_streak'), JSON.stringify(warnCells));
 
   check('the token never appears in the markup', !html.includes(TOKEN));
+
+  // esc() is the only thing between an anonymous request and the one browser in
+  // this system that holds the admin token. The path in an observation row is
+  // whatever a visitor asked for and the reason on a block is a form field, so
+  // the assertion is not "the page looks fine" — it is "nothing from the API
+  // became an element, and the markup is still visible as text".
+  if (SEED_MARKUP_PATH) {
+    const decoded = decodeURIComponent(SEED_MARKUP_PATH);
+    const title = await page.title();
+    check('a markup path from an anonymous visitor did not execute in the operator page',
+      !/XSS/.test(title), `title: ${JSON.stringify(title)}`);
+    const injected = await page.$$eval('#obs tbody, #blocks tbody, #streaks tbody',
+      (bodies) => bodies.reduce((n, b) => n + b.querySelectorAll('img,svg,script,iframe,object,embed').length, 0));
+    check('no element was created out of a value that came from the API',
+      injected === 0, `${injected} injected elements`);
+    const obsCells = await page.$$eval('#obs tbody tr', (rows) =>
+      rows.map((tr) => [...tr.children].map((td) => td.textContent)));
+    check('the markup path is printed as the text it is',
+      obsCells.some((r) => (r[4] || '').includes(decoded)),
+      JSON.stringify(obsCells.filter((r) => (r[4] || '').includes('xss-probe')).map((r) => r[4])));
+  }
+  if (SEED_MARKUP_BLOCK) {
+    check('a markup block reason is printed as text too',
+      blockRows.some((r) => r[0] === SEED_MARKUP_BLOCK && /<svg onload=/.test(r[2] || '')),
+      JSON.stringify(blockRows.map((r) => [r[0], r[2]])));
+  }
   check('the page threw no javascript', jsProblems.length === 0, jsProblems.join(' | '));
 
   // The read side of the page is one thing; the write side is the part that can

@@ -22,7 +22,7 @@ SEED_BLOCK=203.0.113.77
 # `compose down`, so a fixed address here would let last week's alert satisfy the
 # assertion. A fresh one makes the check about this run.
 SEED_ERROR="203.0.113.$(( 140 + RANDOM % 60 ))"
-export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR
+export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR SEED_MARKUP_PATH SEED_MARKUP_BLOCK
 
 admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
 
@@ -66,6 +66,21 @@ curl -s -o /dev/null -H 'X-Forwarded-For: 8.8.8.8' "$EDGE/no-such-page"
 admin -X POST -H 'Content-Type: application/json' \
   -d "{\"ip\":\"$SEED_BLOCK\",\"reason\":\"console gate: operator block\"}" "$EDGE/admin-api/blocks" >/dev/null
 
+# Markup in a path an anonymous visitor sends, and markup in a reason the
+# operator types. Both end up in a table cell. The page renders every API value
+# through esc(), and this is the assertion that keeps it that way: the only
+# browser in this system holding the admin token is the one that renders them,
+# so an unescaped cell is a stored XSS against the operator. The path is
+# percent-encoded on the wire and arrives decoded — that is what the edge
+# stores as lastPath and what the table then prints.
+SEED_MARKUP_SOURCE="203.0.113.$(( 180 + RANDOM % 30 ))"
+SEED_MARKUP_BLOCK="203.0.113.$(( 215 + RANDOM % 30 ))"
+SEED_MARKUP_PATH="/xss-probe-$(( RANDOM % 32768 ))/%3Cimg%20src%3D1%20alt%3Dprobe%20onerror%3D%22document.title%3D%27XSS%27%22%3E"
+curl -s -o /dev/null -H "X-Forwarded-For: $SEED_MARKUP_SOURCE" "$EDGE$SEED_MARKUP_PATH"
+admin -X POST -H 'Content-Type: application/json' \
+  -d "{\"ip\":\"$SEED_MARKUP_BLOCK\",\"reason\":\"<svg onload=document.title='XSS2'> probe\"}" \
+  "$EDGE/admin-api/blocks" >/dev/null
+
 # An alert the page must show. /boom answers 502 (deploy/upstream.conf), and this
 # gate already set the threshold to 3, so four of them from one address write
 # server_error_streak rows. The alert is written after the response is, hence the
@@ -87,8 +102,8 @@ if [ "${SEED_ONLY:-0}" = 1 ]; then
   # page in a browser image), so it cannot inherit these values. Writing them out
   # is what keeps the alert assertion honest: SEED_ERROR is chosen per run, and an
   # empty one on the driver side would silently weaken the check to "any alert".
-  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\n' \
-    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" > "${SEED_FILE:-console-seed.env}"
+  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\nSEED_MARKUP_PATH=%s\nSEED_MARKUP_BLOCK=%s\n' \
+    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" "$SEED_MARKUP_PATH" "$SEED_MARKUP_BLOCK" > "${SEED_FILE:-console-seed.env}"
   echo "- SEED_ONLY=1: stack is up and seeded at $EDGE; seed values in ${SEED_FILE:-console-seed.env}"
   trap - EXIT
   exit 0

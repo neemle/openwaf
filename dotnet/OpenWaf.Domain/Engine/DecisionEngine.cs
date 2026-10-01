@@ -85,7 +85,15 @@ public static class DecisionEngine
     /// can read, while an operator can still send a scanner elsewhere.</summary>
     private static (int Status, string? Location) BlockResponse(EdgePolicy policy, string? redirectTo, int defaultStatus)
     {
-        if (!string.IsNullOrWhiteSpace(redirectTo)) return (301, redirectTo);
+        // A per-entry redirect is honoured only if it can actually be sent.
+        // The shipped image used to write whatever string the entry held
+        // straight into Location: a CRLF in there made Kestrel refuse the
+        // header, and the blocked request came back as 500 with no body — the
+        // operator's own block, accepted with 204, turned into a server error
+        // for that visitor. Falling back to the kind's default status is the
+        // defined answer for a target that arrived by a route the API did not
+        // police (a restored row, a hand edit).
+        if (Security.RedirectTarget.IsSendable(redirectTo)) return (301, redirectTo);
         // The last line of defence, and the only one that is not the operator's
         // problem to fix. A status the wire cannot carry does not produce a bad
         // answer, it produces no answer: measured on the shipped image,

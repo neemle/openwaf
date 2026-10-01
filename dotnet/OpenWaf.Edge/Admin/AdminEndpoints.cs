@@ -86,6 +86,12 @@ internal static class AdminEndpoints
         group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new { error = "ip is required" });
+            // The target goes into a Location header on the next request from
+            // this source. Measured on the shipped image, POST answered 204 for
+            // every string, and a redirectTo holding CRLF made that next request
+            // come back as 500 with no body — the block itself broke.
+            if (req.RedirectTo is not null && !RedirectTarget.IsSendable(req.RedirectTo))
+                return Results.BadRequest(new { error = $"redirectTo must be an absolute http(s) URL with no spaces or control characters; got \"{req.RedirectTo}\"" });
             var (ok, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo, DateTimeOffset.UtcNow, ct);
             return ok ? Results.NoContent() : Results.BadRequest(new { error });
         });
@@ -311,7 +317,7 @@ internal static class AdminEndpoints
         {
             foreach (var target in req.DefaultRedirectTargets)
             {
-                if (!IsHttpUrl(target))
+                if (!RedirectTarget.IsSendable(target))
                     return $"redirectTargets must be absolute http(s) URLs; got \"{target}\"";
             }
         }
@@ -324,17 +330,6 @@ internal static class AdminEndpoints
         => StatusRange.TryParse(value, out var range)
            && range.Low >= PolicyBounds.ClassifiableStatusMin
            && range.High <= PolicyBounds.ClassifiableStatusMax;
-
-    /// <summary>A redirect target goes into a Location header, so it has to be
-    /// a URL: measured, "http://bad target" was stored and shipped as
-    /// `Location: http://bad target`, which no client can follow.</summary>
-    private static bool IsHttpUrl(string? value)
-        => value is not null
-           && !string.IsNullOrWhiteSpace(value)
-           && value.Trim() == value
-           && value.IndexOf(' ') < 0
-           && Uri.TryCreate(value, UriKind.Absolute, out var uri)
-           && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
     private static PolicyDto ToDto(EdgePolicy p) => new(
         p.Mode.ToString(), p.StreakThreshold, p.StreakWindow.TotalMinutes, p.BanDuration.TotalMinutes,

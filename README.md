@@ -275,6 +275,26 @@ GET    /admin-api/geo               which database is loaded and how old it is
 GET    /admin-api/state             snapshot age, tracked sources, counts
 ```
 
+`redirectTo` on a block is the one field that ends up in a response header, and
+the shipped image used to accept any string in it — `POST /admin-api/blocks`
+answered 204 for all of these, and the next request from that source paid:
+
+| target written | what the blocked request answered |
+|---|---|
+| `https://example.com/ok` | `301 Location: https://example.com/ok` |
+| `http://bad target` | `301 Location: http://bad target` — unparseable |
+| `http://x.invalid/` + CRLF + `X-Injected: 1` | **`500 Internal Server Error`, `Content-Length: 0`** |
+| `javascript:alert(1)` | `301 Location: javascript:alert(1)` |
+| `not-a-url` | `301 Location: not-a-url` |
+
+The CRLF row is the one that makes this a defect rather than a wart: Kestrel
+refuses to write the header, so the operator's own block — accepted with 204 —
+turned that visitor's request into a server error. No header was injected, which
+is the only part of the old behaviour that was safe. `redirectTo` is now an
+absolute http(s) URL or a 400, and the decision point ignores a target it cannot
+send and answers the block's own default instead, for a row that arrived by a
+restored backup or a hand edit.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,

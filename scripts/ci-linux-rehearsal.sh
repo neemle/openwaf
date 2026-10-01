@@ -171,6 +171,8 @@ if [ "$STAGE" = all ] || [ "$STAGE" = console ]; then
       # driver has to look at the same address, or the alert assertion checks
       # nothing in particular.
       SEED_ERROR=$(sed -n 's/^SEED_ERROR=//p' console-seed.env 2>/dev/null)
+      SEED_MARKUP_PATH=$(sed -n 's/^SEED_MARKUP_PATH=//p' console-seed.env 2>/dev/null)
+      SEED_MARKUP_BLOCK=$(sed -n 's/^SEED_MARKUP_BLOCK=//p' console-seed.env 2>/dev/null)
       [ -n "$SEED_ERROR" ] || { echo 'console stage: no SEED_ERROR in console-seed.env' >&2; console_status=1; }
     fi
 
@@ -181,6 +183,7 @@ if [ "$STAGE" = all ] || [ "$STAGE" = console ]; then
         -e EDGE_URL="$HOST_EDGE" -e OPENWAF_ADMIN_TOKEN \
         -e SEED_SOURCE=203.0.113.55 -e SEED_BLOCK=203.0.113.77 \
         -e SEED_ERROR="$SEED_ERROR" \
+        -e SEED_MARKUP_PATH="$SEED_MARKUP_PATH" -e SEED_MARKUP_BLOCK="$SEED_MARKUP_BLOCK" \
         -e SCREENSHOT=/tmp/console-linux.png \
         -e CHECK="$PWD/scripts/console-check.cjs" \
         -e PW_VERSION="$PLAYWRIGHT_VERSION" \
