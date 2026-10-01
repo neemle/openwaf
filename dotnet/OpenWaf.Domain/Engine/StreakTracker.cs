@@ -58,6 +58,12 @@ public sealed class StreakTracker
                     state.TotalRefusals++;
                     if (state.ConsecutiveRefusals > state.MaxConsecutiveRefusals)
                         state.MaxConsecutiveRefusals = state.ConsecutiveRefusals;
+                    // A refusal ends the server-error run, and with it the
+                    // episode: without this, a source that alternates 5xx with
+                    // 4xx keeps the "already alerted at 12" mark while its
+                    // error count restarts at 1, and the next outage is silent
+                    // until the count doubles the old mark.
+                    state.LastAlertedServerErrors = 0;
                     state.ConsecutiveServerErrors = 0;
                     break;
 
