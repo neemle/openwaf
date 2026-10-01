@@ -1,0 +1,51 @@
+# Two edges, one PostgreSQL, one upstream. This is the deployment the
+# ARCHITECTURE.md evolution trigger is about: streak state is per process, the
+# block list is shared. Nothing here is production config — it exists so the
+# multi-instance answer on OPEN-12 is a measurement rather than an opinion.
+#
+# Run it with run.sh, which builds the image, starts the stack, measures and
+# tears it down.
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: openwaf
+      POSTGRES_PASSWORD: openwaf
+      POSTGRES_DB: openwaf
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openwaf -d openwaf"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  upstream:
+    image: nginx:alpine
+
+  edge-a: &edge
+    image: openwaf:multi
+    ports:
+      - "18081:8080"
+    environment:
+      OPENWAF_ADMIN_TOKEN: ${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN}
+      Database__Provider: postgres
+      ConnectionStrings__OpenWaf: "Host=db;Database=openwaf;Username=openwaf;Password=openwaf"
+      OpenWaf__Policy__Mode: Enforce
+      OpenWaf__Policy__StreakThreshold: "3"
+      OpenWaf__Policy__StreakWindow: "00:05:00"
+      OpenWaf__Policy__BanDuration: "01:00:00"
+      # On only because the point of the experiment is that both edges see the
+      # same source key. With it off, the two edges would be distinguished by
+      # their own peer addresses and the divergence would be an artefact.
+      OpenWaf__Policy__TrustProxyHeaders: "true"
+      ReverseProxy__Clusters__upstream__Destinations__upstream1__Address: "http://upstream:80/"
+    depends_on:
+      db:
+        condition: service_healthy
+      upstream:
+        condition: service_started
+
+  edge-b:
+    <<: *edge
+    ports:
+      - "18082:8080"

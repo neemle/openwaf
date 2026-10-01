@@ -88,6 +88,13 @@ Recorded because they are the places a reader will otherwise step in again.
    connection.
 2. Geo enforced on a stale MMDB → staleness must become an operational alarm,
    not a `/healthz` field.
-3. Multi-instance edge → the in-memory streak map must move to a shared store.
+3. Multi-instance edge → measured on `research/2026-10-01-multi-instance/`,
+   not guessed: round-robin over two edges multiplies the effective streak
+   threshold by the instance count (four refusals split 2+2 at threshold 3
+   produced no ban at all), and a block issued by one edge is enforced by the
+   other after up to the 30 s snapshot TTL (23.7 s measured under 36 req/s).
+   The block list is already shared through the database; the streak map is
+   not. Move the streak map when the threshold has to be exact behind a load
+   balancer — it costs a round trip on a path whose measured p95 is 3.3 ms.
 4. A need for a raw request log → the GDPR question the reference repo never
    closed comes back with sharper edges.

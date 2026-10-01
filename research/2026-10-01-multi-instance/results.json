@@ -1,0 +1,16 @@
+{
+  "migrations": "1",
+  "tables": "7",
+  "startup_log_errors": "0",
+  "divergence_edge_a": "404",
+  "divergence_edge_b": "404",
+  "propagation_ms_thin": "587",
+  "snapshot_blocks_at_edge_b": "2000",
+  "psql_timings": "Time: 1.627 ms|Time: 1.023 ms|Time: 0.455 ms",
+  "request_latency_fat": "p50=1.85ms p95=3.30ms max=4.50ms",
+  "propagation_ms_fat": "1722",
+  "observations_a": "1",
+  "observations_b": "1",
+  "measured_at_utc": "2026-10-01T10:23:19Z",
+  "wall_seconds": 75
+}
