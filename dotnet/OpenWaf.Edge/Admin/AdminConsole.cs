@@ -71,6 +71,14 @@ internal static class AdminConsole
   .muted { opacity: .6 }
   #status { font-weight: bold; }
   .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); }
+  /* The country table is the closest thing this page has to a map, and a column
+     of numbers does not show a distribution. One div per row, sized against the
+     busiest country: no tiles, no CDN, no asset file, because the runtime image
+     is distroless and the edge is usually the thing standing in front of a site
+     that is being attacked. A geographic map is deliberately NOT here — the
+     admin API exposes counts per ISO code, not coordinates, and a world outline
+     drawn from memory would be decoration that misleads. */
+  .sharebar { display: block; height: .55em; background: currentColor; opacity: .45; min-width: 2px; }
 </style>
 </head>
 <body>
@@ -101,7 +109,8 @@ internal static class AdminConsole
 <div class="scroll"><table id="streaks"><thead><tr><th>source</th><th class="num">consecutive</th><th class="num">server errors</th><th>last status</th><th>path</th><th>geo</th><th>last seen</th></tr></thead><tbody></tbody></table></div>
 
 <h2>Countries seen</h2>
-<div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>rule</th></tr></thead><tbody></tbody></table></div>
+<div id="countrysum" class="muted"></div>
+<div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>refusals vs the busiest</th><th>rule</th></tr></thead><tbody></tbody></table></div>
 
 <p class="muted">Every action here is one call to the admin API. The page decides nothing.</p>
 
@@ -129,8 +138,13 @@ function note(text, bad) {
   s.className = bad ? 'warn' : 'ok';
 }
 
+// c.v is text and goes through esc(); c.h is markup this file wrote itself (the
+// country bar) and nothing else. Every value that came from the API is text.
+const plural = (n, word) => (n === 1 ? word : word + 's');
+
 function row(cells) {
-  return '<tr>' + cells.map((c) => '<td' + (c.n ? ' class="num"' : '') + '>' + esc(c.v) + '</td>').join('') + '</tr>';
+  return '<tr>' + cells.map((c) => '<td' + (c.n ? ' class="num"' : '') + '>'
+    + (c.h !== undefined ? c.h : esc(c.v)) + '</td>').join('') + '</tr>';
 }
 
 async function load() {
@@ -177,8 +191,24 @@ async function load() {
           + ' tracked sources have a streak standing; threshold ' + streaks.threshold
           + ' within ' + streaks.windowMinutes + ' min; map capped at ' + streaks.maxTrackedSources
         : 'unknown scope';
-    el('countries').tBodies[0].innerHTML = (countries || []).map((c) => row([
+    // The bar is a share of the busiest country, not of some absolute scale:
+    // what an operator wants out of this table is "where is the traffic coming
+    // from right now", and that is a comparison. Widths are percentages of the
+    // cell, so the table still fits a 375 px phone (the phone pass of the gate
+    // measures the document, not this column).
+    const seen = countries || [];
+    const busiest = seen.reduce((m, c) => Math.max(m, c.refusals || 0), 0);
+    const totalSources = seen.reduce((t, c) => t + (c.sources || 0), 0);
+    const totalRefusals = seen.reduce((t, c) => t + (c.refusals || 0), 0);
+    el('countrysum').textContent = seen.length
+      ? seen.length + ' ' + plural(seen.length, 'country') + ', '
+        + totalSources + ' ' + plural(totalSources, 'source') + ', '
+        + totalRefusals + ' ' + plural(totalRefusals, 'refusal') + ' total'
+      : 'no country-resolved sources yet';
+    el('countries').tBodies[0].innerHTML = seen.map((c) => row([
       { v: c.code }, { v: c.sources, n: true }, { v: c.refusals, n: true },
+      { h: '<span class="sharebar" style="width:'
+        + (busiest > 0 ? Math.max(2, Math.round((c.refusals || 0) / busiest * 100)) : 0) + '%"></span>' },
       { v: allowed.has(c.code) ? (allowed.get(c.code) ? 'allowed' : 'denied') : '—' }
     ])).join('') || row([{ v: 'none' }]);
     note('refreshed ' + new Date().toLocaleTimeString(), false);

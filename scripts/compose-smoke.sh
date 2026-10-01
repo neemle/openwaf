@@ -17,7 +17,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
-: "${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before running}"
+: "${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before running, or run scripts/ci-gates.sh compose-smoke (it defaults a throwaway for the stack it starts itself)}"
 export OPENWAF_ADMIN_TOKEN
 EDGE=${EDGE:-http://127.0.0.1:8080}
 SCANNER=203.0.113.66

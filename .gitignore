@@ -14,3 +14,6 @@ publish/
 # local run artefacts
 openwaf.db*
 *.log
+
+# Written by scripts/console-smoke.sh when SCREENSHOT is a relative path.
+console-evidence*.png

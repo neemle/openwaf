@@ -20,7 +20,7 @@ ARG DOTNET_VERSION=10.0
 # later stage, and the geoip stage re-declares these without defaults to pick
 # these values up. Declaring them after the build stage is what made the URL
 # expand to dbip-city-lite-.mmdb.gz and 404 in the geoip stage.
-ARG DBIP_VERSION=2026-09
+ARG DBIP_VERSION=2026-10
 ARG DBIP_EDITION=country
 
 FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS restore
@@ -56,8 +56,17 @@ RUN mkdir -p /publish/data /publish/geoip
 # never the name, so either edition below works without a code change.
 #
 # DBIP_VERSION is pinned, which means the database ages with the image. /healthz
-# reports the loaded database's build date so a stale one is visible at runtime,
-# not only at build time; bump this argument in CI on a schedule.
+# reports the loaded database's build date and a geoStale flag (90 days) so a
+# stale one is visible at runtime, not only at build time. Bumping this argument
+# on a schedule from CI is NOT implemented — the pin was moved by hand to
+# 2026-10 on 2026-10-01, and the month before that it was 2026-09.
+#
+# One trap with the bump: docker-compose.yml mounts a named volume at
+# /app/geoip, and Docker seeds a named volume from the image only the first
+# time it is created. An existing deployment keeps the OLD database after a
+# rebuild; `docker volume rm <project>_openwaf-geoip` is what makes the new one
+# land. /healthz's geoBuiltAt is how you check which one you are actually
+# running.
 #
 # DBIP_EDITION=country is the default: the geo pillar decides on the ISO country
 # code, and country-lite is 4 MB compressed / 6 MB on disk. city-lite is 60 MB

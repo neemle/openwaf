@@ -108,9 +108,11 @@ jobs:
   # summary looks fine. This drives it in a real Chromium.
   #
   # Honest status: this job has never run on a runner, like the rest of the
-  # file. What was verified is the script it calls — scripts/console-smoke.sh
-  # passed locally on the commit that added it (playwright-core 1.61.1), and its
-  # negative control (a wrong token) exits 1 rather than reporting success.
+  # file. What was verified is the gate it calls — scripts/ci-gates.sh console
+  # passed locally (16 assertions, playwright-core 1.61.1), and its negative
+  # control (a wrong token) exits 1 rather than reporting success. The step
+  # calls the gate by name rather than retyping the script, so the CI definition
+  # and the operator command cannot drift.
   console:
     name: the operator page in a real browser
     runs-on: ubuntu-latest
@@ -133,4 +135,20 @@ jobs:
           echo "PLAYWRIGHT_CORE=$(node -e 'console.log(require.resolve("playwright-core"))')" >> "$GITHUB_ENV"
 
       - name: Console smoke — the page, not only its endpoints
-        run: ./scripts/console-smoke.sh
+        env:
+          # Written into the job's workspace so the next step can publish it.
+          # A green console job with no picture leaves nothing to inspect once
+          # the runner is gone; a red one leaves the reviewer the page as it
+          # broke. console-check.cjs writes <path> and <path>.phone.png.
+          SCREENSHOT: console-evidence.png
+        run: ./scripts/ci-gates.sh console
+
+      # always(): the failure case is the one worth looking at.
+      - name: Publish the console screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-evidence
+          path: console-evidence*.png
+          if-no-files-found: warn
+          retention-days: 14

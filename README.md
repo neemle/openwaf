@@ -128,6 +128,22 @@ long this process may keep enforcing a list that is already out of date:
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
 
+### The geo database ages on purpose, and a rebuild does not replace it
+
+The image bakes a dbip-country-lite MMDB pinned by `ARG DBIP_VERSION`
+(currently `2026-10`, moved by hand on 2026-10-01; the bump is not automated in
+CI). `/healthz` reports `geoBuiltAt`, `geoDatabase` and `geoStale` (over 90
+days), and `/admin-api/geo` reports the age in days, so a stale database is
+visible at runtime rather than only at build time.
+
+`docker-compose.yml` mounts a named volume at `/app/geoip` so a redeploy does
+not re-download 8 MB. Docker seeds a named volume from the image only the first
+time the volume is created, so **an existing deployment keeps the old database
+after a rebuild**. Measured on 2026-10-01: the same rebuilt image reported
+`geoBuiltAt: 2026-09-01` against the existing volume and `2026-10-01` after
+`docker volume rm openwaf_openwaf-geoip`. That is the command to reach for when
+the pin moves.
+
 ## Schema
 
 Migrations are the schema of record for PostgreSQL, which is the provider a
@@ -168,7 +184,12 @@ GET    /admin-api/state             snapshot age, tracked sources, counts
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
 live bans with their reasons, the streak standing in this process right now
 (current count against the threshold, not the historical maximum), the sources
-being watched, and the countries seen.
+being watched, and the countries seen — counted per ISO code, with a bar per
+country sized against the busiest one. That bar is the honest limit of the word
+"map" here: the admin API exposes counts per country code, not coordinates, and
+the runtime image is distroless with no external assets, so there is no world
+outline and no tile server. A geographic map would be a decoration this page
+could not load at the moment it is wanted.
 It decides nothing: every control on it is one call to the API above. It is on
 the always-pass list, so an operator who is themselves blocked can still reach
 the page that clears it, and it is never observed, so fumbling it cannot build a
@@ -186,16 +207,26 @@ cannot mean different things.
 ```
 scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, image, compose-smoke
 scripts/ci-gates.sh unit           # or any one gate on its own
-OPENWAF_ADMIN_TOKEN=… scripts/console-smoke.sh
+scripts/ci-gates.sh console        # the page, in a real Chromium (not part of `all`)
 ```
 
-The last one is the console gate: it starts the stack, seeds a source sitting at
-2 of a threshold of 3 and an operator block with a reason, drives `/admin` in a
-real Chromium, and asserts the page authenticated, rendered both tables, kept
-the token out of the markup and threw no javascript. It needs `playwright-core`
-(`PLAYWRIGHT_CORE=/path/to/it`) and exits non-zero when it is missing — a gate
-that reports success having asserted nothing is worse than no gate. Its negative
-control (a wrong token) exits 1.
+`OPENWAF_ADMIN_TOKEN` defaults inside `ci-gates.sh` to a throwaway for the stack
+the gate starts itself and tears down on exit; the standalone scripts still
+refuse to invent one, because run by hand they can be pointed at a real
+deployment.
+
+The console gate starts the stack, seeds a source sitting at 2 of a threshold of
+3 and an operator block with a reason, drives `/admin` in a real Chromium, and
+asserts 16 things: the page authenticated, listed the streak as current-over-
+threshold rather than as a historical maximum, listed the operator block with its
+reason, listed observations and countries with bars that have real pixel widths,
+kept the token out of the markup, and threw no javascript — then repeats the
+pass at 375 px in dark mode, where the document must not scroll sideways and the
+status line must clear WCAG AA (measured 11.85:1). It needs `playwright-core`
+(`PLAYWRIGHT_CORE=/path/to/it`) and exits 2 when that is missing — a gate that
+reports success having asserted nothing is worse than no gate. Its negative
+control (a wrong token) exits 1. `SCREENSHOT=console-evidence.png` writes the
+desktop and phone screenshots the CI job publishes as artifacts.
 
 Honest status of the workflow itself: it has never executed on a runner, because
 the repository has no remote. Everything above was run on a laptop, on the

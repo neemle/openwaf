@@ -29,6 +29,12 @@ try {
   process.exit(2);
 }
 
+// A page that cannot be driven at all is the failure worth seeing, and a stack
+// trace from a click timeout says nothing about what the page looked like. The
+// first version of the country bars did exactly this: the class name collided
+// with the toolbar's own .bar, the toolbar collapsed to 0.55em tall, and every
+// assertion after the token click died. Best-effort picture on the way out — a
+// screenshot failure must not mask the real error.
 const failures = [];
 const check = (name, ok, detail) => {
   console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  — ' + detail : ''}`);
@@ -78,6 +84,19 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     JSON.stringify(blockRows.map((r) => [r[0], r[2]])));
   check('durable observations are listed', obsRows > 0, `${obsRows} rows`);
   check('the per-country summary is listed', countryRows > 0, `${countryRows} rows`);
+  // The country table is the page's answer to "where is this coming from", and a
+  // column of numbers does not answer that. The bar has to be a real box with a
+  // real width — a span styled to nothing would still pass a text assertion.
+  const bars = await page.$$eval('#countries tbody tr .sharebar', (els) => els.map((e) => ({
+    w: e.clientWidth, cell: e.parentElement.clientWidth,
+  })));
+  const countrysum = (await page.textContent('#countrysum')).replace(/\s+/g, ' ').trim();
+  check('the country bars are boxes with real width',
+    bars.length > 0 && bars.every((b) => b.w >= 2), JSON.stringify(bars));
+  check('the busiest country fills its cell, so a bar is a share and not decoration',
+    bars.length > 0 && bars.some((b) => b.cell > 0 && b.w >= b.cell * 0.9), JSON.stringify(bars));
+  check('the country table states what it counted',
+    /^\d+ countr(y|ies), \d+ sources?, \d+ refusals? total$/.test(countrysum), countrysum);
   check('the token never appears in the markup', !html.includes(TOKEN));
   check('the page threw no javascript', jsProblems.length === 0, jsProblems.join(' | '));
 
@@ -115,6 +134,7 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
         innerWidth: window.innerWidth,
         html: document.documentElement.outerHTML,
         streakRow,
+        barWidths: [...document.querySelectorAll('#countries tbody tr .sharebar')].map((e) => e.clientWidth),
       };
     });
 
@@ -127,15 +147,38 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       m.streakRow.some((r) => r[0] === SEED_SOURCE && /2 \/ 3/.test(r[1] || '')),
       JSON.stringify(m.streakRow.map((r) => [r[0], r[1]])));
     check('the token is not in the markup at phone width either', !m.html.includes(TOKEN));
+    check('the country bars survive the phone layout',
+      m.barWidths.length > 0 && m.barWidths.every((w) => w >= 2), JSON.stringify(m.barWidths));
     check('the page threw no javascript at phone width', phoneProblems.length === 0, phoneProblems.join(' | '));
     if (SCREENSHOT) await phone.screenshot({ path: SCREENSHOT.replace(/(\.[a-z0-9]+)$/i, '.phone$1'), fullPage: true });
     await phone.close();
   }
 
-  await browser.close();
   if (failures.length) {
+    // The two ways this gate goes red are different and both need a picture:
+    // "the page could not be driven" (the catch below) and "the page was driven
+    // and is wrong" (here). The first version only covered the first.
+    if (SCREENSHOT) {
+      try {
+        await page.screenshot({ path: SCREENSHOT.replace(/(\.[a-z0-9]+)$/i, '.failure$1'), fullPage: true });
+      } catch (e) { console.error('  (no failure screenshot: ' + e.message + ')'); }
+    }
     console.error(`console check: ${failures.length} assertion(s) failed`);
+    await browser.close();
     process.exit(1);
   }
+  await browser.close();
   console.log('console check: all assertions passed');
-})().catch((e) => { console.error('console check failed to run:', e.message); process.exit(1); });
+})().catch(async (e) => {
+  console.error('console check failed to run:', e.message);
+  if (SCREENSHOT) {
+    try {
+      const b = await chromium.launch({ headless: true });
+      const p2 = await b.newPage({ viewport: { width: 1280, height: 1100 } });
+      await p2.goto(`${EDGE}/admin`, { waitUntil: 'domcontentloaded' });
+      await p2.screenshot({ path: SCREENSHOT.replace(/(\.[a-z0-9]+)$/i, '.failure$1'), fullPage: true });
+      await b.close();
+    } catch (e2) { console.error('  (no failure screenshot: ' + e2.message + ')'); }
+  }
+  process.exit(1);
+});
