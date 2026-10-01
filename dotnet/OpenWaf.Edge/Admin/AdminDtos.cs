@@ -20,6 +20,15 @@ internal sealed record BlockDto(
 
 internal sealed record NewBlockRequest(string Ip, string? Reason, string? RedirectTo);
 
+internal sealed record StreakDto(
+    string SourceKey,
+    int ConsecutiveRefusals,
+    int ConsecutiveServerErrors,
+    int? LastStatusCode,
+    string? LastPath,
+    string? LastCountryCode,
+    DateTimeOffset LastSeenAt);
+
 internal sealed record AllowDto(long Id, string Match, string? Note, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt);
 
 internal sealed record NewAllowRequest(string Match, string? Note, int? ExpiresInMinutes);

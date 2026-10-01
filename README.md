@@ -47,6 +47,14 @@ the edge generated itself must never feed the streak that produced the ban.
 The ban takes effect on the request *after* the one that matured the streak,
 because the edge decides from the response it has already served.
 
+The reset is done by the observer, not only by the counter: a `2xx`/`3xx` calls
+`StreakTracker.ResetIfTracked`, which costs one dictionary lookup for a source
+the map has never seen and no MMDB read for anyone. Before that, the sentence
+above was true in the domain object and false on the wire — a visitor
+alternating a 404 with a normal page view accumulated refusals across every
+honest request and still matured a ban. `A_clean_answer_between_refusals_ends_the_run…`
+in the integration suite is the test for that sentence.
+
 ### The toggle
 
 Automatic banning is a mode, not a replacement:
@@ -146,7 +154,8 @@ POST   /admin-api/blocks            {"ip","reason","redirectTo"}
 DELETE /admin-api/blocks?source=engine[&key=…]
 GET    /admin-api/allow             POST {"match","note","expiresInMinutes"}   DELETE /admin-api/allow/{id}
 GET    /admin-api/policy            PUT  {"mode":"Enforce","streakThreshold":8,…}
-GET    /admin-api/observations      per-source streaks, durable
+GET    /admin-api/observations      per-source streaks, durable — the maximum ever seen
+GET    /admin-api/streaks           the streak standing right now, in this process, with the threshold
 GET    /admin-api/alerts            server_error_streak | candidate_ban
 GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=false
 GET    /admin-api/countries/summary sources and refusals per country, from the aggregates

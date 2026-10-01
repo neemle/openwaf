@@ -125,7 +125,57 @@ public sealed class StreakTracker
         }
     }
 
+    /// <summary>
+    /// The streaks standing in this process right now, worst first. A source
+    /// whose last answer was clean has nothing standing and is left out: an
+    /// operator reading this is looking for the one source about to trip the
+    /// threshold, and a list of zeroes is how you lose it.
+    /// </summary>
+    public IReadOnlyList<LiveStreak> LiveStreaks(DateTimeOffset now, EdgePolicy policy, int limit)
+    {
+        var take = Math.Max(1, limit);
+        lock (_gate)
+        {
+            EvictIdle(now, policy);
+            var list = new List<LiveStreak>();
+            foreach (var s in _states.Values)
+            {
+                if (s.ConsecutiveRefusals == 0 && s.ConsecutiveServerErrors == 0) continue;
+                list.Add(new LiveStreak(
+                    s.SourceKey, s.ConsecutiveRefusals, s.ConsecutiveServerErrors,
+                    s.LastStatusCode, s.LastPath, s.LastCountryCode, s.LastSeenAt));
+            }
+            return list
+                .OrderByDescending(x => x.ConsecutiveRefusals)
+                .ThenByDescending(x => x.ConsecutiveServerErrors)
+                .ThenByDescending(x => x.LastSeenAt)
+                .Take(take)
+                .ToList();
+        }
+    }
+
     public int TrackedCount { get { lock (_gate) return _states.Count; } }
+
+    /// <summary>
+    /// Ends a standing streak when the source just got a clean answer. This is
+    /// what makes "consecutive" mean what the README says it means: without it
+    /// a visitor who alternates a 404 with a normal page view still matures a
+    /// ban, because nothing ever told the tracker the run ended.
+    ///
+    /// Cheap on purpose — it is called for every 2xx/3xx, which is most of the
+    /// traffic. A source the map has never seen costs one dictionary lookup and
+    /// nothing else; no evidence, no MMDB read, no write.
+    /// </summary>
+    public void ResetIfTracked(string sourceKey)
+    {
+        if (string.IsNullOrEmpty(sourceKey)) return;
+        lock (_gate)
+        {
+            if (!_states.TryGetValue(sourceKey, out var s)) return;
+            s.ConsecutiveRefusals = 0;
+            s.ConsecutiveServerErrors = 0;
+        }
+    }
 
     public void Forget(string sourceKey)
     {

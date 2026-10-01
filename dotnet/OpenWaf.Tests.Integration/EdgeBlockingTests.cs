@@ -351,6 +351,29 @@ public sealed class EdgeObservationBoundaryTests
     }
 
     [Fact]
+    public async Task A_clean_answer_between_refusals_ends_the_run_because_consecutive_means_consecutive()
+    {
+        await using var f = new EdgeFixture(threshold: 3);
+        f.Upstream.StatusFor = path => path == "/ok" ? 200 : 404;
+        const string Visitor = "203.0.113.190";
+
+        // Five refusals, none of them consecutive. The README names "one honest
+        // click resets it" as the mitigation for banning honest traffic off a
+        // shared egress, and the streak tracker agrees — but the observer used
+        // to return before it ever told the tracker about a 2xx, so the
+        // mitigation existed in the domain and not on the wire.
+        foreach (var path in new[] { "/probe", "/ok", "/probe", "/ok", "/probe", "/ok", "/probe", "/ok", "/probe" })
+            (await GetAsync(f, path, Visitor)).Dispose();
+
+        using var stillOpen = await GetAsync(f, "/probe", Visitor);
+        Assert.Equal(HttpStatusCode.NotFound, stillOpen.StatusCode);
+
+        using var scope = f.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        Assert.Empty(await db.Blocks.AsNoTracking().Where(b => b.Source == BlockSource.Engine).ToListAsync());
+    }
+
+    [Fact]
     public async Task Two_requests_that_finish_at_the_same_moment_write_one_ban_not_two()
     {
         await using var f = new EdgeFixture(threshold: 2);

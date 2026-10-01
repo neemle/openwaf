@@ -39,7 +39,20 @@ public sealed class ResponseObservationMiddleware(
 
         var status = ctx.Response.StatusCode;
         var responseClass = ResponseClassifier.Classify(status, policy);
-        if (responseClass == ResponseClass.Neutral) return;
+        if (responseClass == ResponseClass.Neutral)
+        {
+            // A clean answer is the end of a run of refusals, and the tracker
+            // only knows that if it is told. Returning here — which is what this
+            // used to do — left the documented mitigation ("one honest click
+            // resets it", README) unenforced end to end: a visitor alternating
+            // 404 and a normal page view accumulated refusals across every
+            // honest request and still got banned. The reset is the only thing
+            // done for a 2xx: no evidence is built, so no MMDB read is paid.
+            var neutralIp = ClientIp.Resolve(ctx, policy.TrustProxyHeaders);
+            if (string.IsNullOrWhiteSpace(neutralIp)) return;
+            tracker.ResetIfTracked(SourceKey.For(neutralIp, policy));
+            return;
+        }
 
         var ip = ClientIp.Resolve(ctx, policy.TrustProxyHeaders);
         if (string.IsNullOrWhiteSpace(ip)) return;

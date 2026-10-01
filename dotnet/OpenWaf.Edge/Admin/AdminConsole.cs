@@ -85,6 +85,10 @@ internal static class AdminConsole
 <h2>Sources the edge is watching</h2>
 <table id="obs"><thead><tr><th>source</th><th class="num">consec.</th><th class="num">refusals</th><th>last status</th><th>path</th><th>geo</th></tr></thead><tbody></tbody></table>
 
+<h2>Streaks standing in this edge</h2>
+<div id="streaknote" class="muted"></div>
+<table id="streaks"><thead><tr><th>source</th><th class="num">consecutive</th><th class="num">server errors</th><th>last status</th><th>path</th><th>geo</th><th>last seen</th></tr></thead><tbody></tbody></table>
+
 <h2>Countries seen</h2>
 <table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>rule</th></tr></thead><tbody></tbody></table>
 
@@ -121,10 +125,10 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocksRes, obs, countries, rules] = await Promise.all([
+    const [state, blocksRes, obs, streaks, countries, rules] = await Promise.all([
       api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
-      api('/admin-api/observations?limit=25'), api('/admin-api/countries/summary'),
-      api('/admin-api/countries')
+      api('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
+      api('/admin-api/countries/summary'), api('/admin-api/countries')
     ]);
     const blocks = blocksRes.body;
     // The listing is capped server-side. Saying so is the difference between a
@@ -150,6 +154,18 @@ async function load() {
       { v: o.sourceKey }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
       { v: o.lastStatusCode }, { v: o.lastPath }, { v: [o.lastCountryCode, o.lastCity].filter(Boolean).join(' / ') }
     ])).join('') || row([{ v: 'none' }]);
+    el('streaks').tBodies[0].innerHTML = (streaks.streaks || []).map((st) => row([
+      { v: st.sourceKey }, { v: st.consecutiveRefusals + ' / ' + streaks.threshold, n: true },
+      { v: st.consecutiveServerErrors, n: true }, { v: st.lastStatusCode }, { v: st.lastPath },
+      { v: st.lastCountryCode },
+      { v: (st.lastSeenAt || '').replace('T', ' ').slice(0, 19) }
+    ])).join('') || row([{ v: 'nothing standing — every tracked source last saw a clean answer' }]);
+    el('streaknote').textContent =
+      streaks.scope === 'this-process'
+        ? 'this edge process only — ' + (streaks.streaks || []).length + ' of ' + streaks.trackedSources
+          + ' tracked sources have a streak standing; threshold ' + streaks.threshold
+          + ' within ' + streaks.windowMinutes + ' min; map capped at ' + streaks.maxTrackedSources
+        : 'unknown scope';
     el('countries').tBodies[0].innerHTML = (countries || []).map((c) => row([
       { v: c.code }, { v: c.sources, n: true }, { v: c.refusals, n: true },
       { v: allowed.has(c.code) ? (allowed.get(c.code) ? 'allowed' : 'denied') : '—' }

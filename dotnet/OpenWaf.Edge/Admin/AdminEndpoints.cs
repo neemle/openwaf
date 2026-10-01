@@ -145,6 +145,31 @@ internal static class AdminEndpoints
                     o.LastCountryCode, o.LastCity))
                 .ToListAsync(ct)));
 
+        // The streak map is per process, so the answer says which process it
+        // came from instead of letting a console behind a load balancer imply
+        // it read the whole deployment. research/2026-10-01-multi-instance
+        // measured what that assumption costs: round-robin over two edges
+        // multiplied the effective threshold, and four refusals split 2+2 at a
+        // threshold of 3 produced no ban at all.
+        group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var policy = policyProvider.Current;
+            var take = Math.Clamp(limit ?? 50, 1, 1000);
+            var streaks = tracker.LiveStreaks(now, policy, take);
+            ctx.Response.Headers["X-Truncated"] = (streaks.Count < tracker.TrackedCount).ToString().ToLowerInvariant();
+            return Results.Ok(new
+            {
+                scope = "this-process",
+                threshold = policy.StreakThreshold,
+                windowMinutes = policy.StreakWindow.TotalMinutes,
+                trackedSources = tracker.TrackedCount,
+                maxTrackedSources = policy.MaxTrackedSources,
+                streaks = streaks.Select(st => new StreakDto(st.SourceKey, st.ConsecutiveRefusals,
+                    st.ConsecutiveServerErrors, st.LastStatusCode, st.LastPath, st.LastCountryCode, st.LastSeenAt))
+            });
+        });
+
         group.MapGet("/alerts", async (OpenWafDbContext db, int? limit, CancellationToken ct) =>
             Results.Ok(await db.Alerts.AsNoTracking()
                 .OrderByDescending(a => a.CreatedAt)
