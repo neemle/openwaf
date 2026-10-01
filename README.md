@@ -243,6 +243,23 @@ reports success having asserted nothing is worse than no gate. Its negative
 control (a wrong token) exits 1. `SCREENSHOT=console-evidence.png` writes the
 desktop and phone screenshots the CI job publishes as artifacts.
 
+### The same gates on the runner's operating system
+
+Every green number above was produced on darwin; the workflow runs on
+`ubuntu-latest`. `scripts/ci-linux-rehearsal.sh` copies the tree (no `.git`, no
+host build output — Linux binaries landing in a macOS working tree make the next
+`--no-build` try to exec an ELF file) and runs restore, build, unit, integration
+and smoke inside `mcr.microsoft.com/dotnet/sdk:10.0`. Rehearsed 2026-10-01:
+Ubuntu 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned
+`10.0.100`, `rollForward: latestFeature` — which is also the answer to whether
+`setup-dotnet` with `10.0.x` satisfies the pin), unit **54/54**, integration
+**28/28**, smoke **19/19**, first try, nothing to fix.
+
+It does not cover `compose-smoke` (needs a docker daemon inside the container) or
+the console gate (needs a real Chromium). Both of those already drive a Linux
+image, so what stays un-rehearsed there is the host-side script, not the thing
+under test.
+
 Honest status of the workflow itself: it has never executed on a runner, because
 the repository has no remote. Everything above was run on a laptop, on the
 commit that claims it.

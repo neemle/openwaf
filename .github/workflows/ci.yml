@@ -12,6 +12,14 @@
 #
 # Timeouts are explicit. The first build of this project stalled ~12 minutes on
 # a single apt-get step; a hung job is worse than a failed one.
+#
+# What has been done to narrow the darwin/linux gap without a runner:
+# scripts/ci-linux-rehearsal.sh runs the source-tree gates (restore, build, unit,
+# integration, smoke) inside mcr.microsoft.com/dotnet/sdk:10.0 — Ubuntu 24.04.5,
+# SDK 10.0.401 resolving the pinned global.json, 54/54 + 28/28 + 19/19 on
+# 2026-10-01, first try. The image and compose gates already run a Linux image;
+# the console gate needs a Chromium and stays macOS-verified until this file
+# actually executes.
 
 name: ci
 
