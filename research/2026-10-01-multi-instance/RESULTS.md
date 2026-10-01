@@ -7,7 +7,7 @@ the SQLite default the tests run on. Two `edge` containers, one shared database
 nginx upstream, `TrustProxyHeaders=true` so both edges derive the same source
 key, `Mode=Enforce`, `StreakThreshold=3`.
 
-Reproduce: `./run.sh` (M1–M5), `./run2.sh` (D1, D1b), `./run3.sh` (D3), `./run4.sh` (D4, two TTLs; its raw output is kept in `run4-output.txt`). Each
+Reproduce: `./run.sh` (M1–M5), `./run2.sh` (D1, D1b), `./run3.sh` (D3), `./run4.sh` (D4, two TTLs; its raw output is kept in `run4-output.txt`), `./run5.sh` (D5, both sides of the alert-edge change; raw output in `run5-output.txt`). Each
 builds the image, starts the stack, measures and tears it down; `run.sh` writes
 `results.json` next to itself.
 
@@ -24,6 +24,7 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
 | M4c | Propagation of an operator block at that size, edge-b idle | 1.7 s. |
 | M5 | Observations written by both edges | one row per source key; the shared table does not double-count a source both edges saw. |
 | D4 | Propagation of an operator block written on edge-a, edge-b under a steady 200-only stream (~28 req/s), at two snapshot TTLs | **23.1 s at the default 30 s; 3.4 s at `OpenWaf:State:RefreshTtlSeconds=5`** — a 6.9x cut. Request path through edge-b at the same time: p50 1.75 ms / p95 3.15 ms at TTL 30, p50 1.93 ms / p95 2.78 ms at TTL 5 (n=200 each) — the two move in opposite directions, so the honest reading is "inside noise", not "cheaper". |
+| D5 | Alert rows in the shared table for one upstream outage, measured on both sides of the edge-trigger fix | **After: 2 rows [3, 6] through one edge, 4 rows [3, 3, 6, 6] through two. Before: 8 rows [3..10] and 16 rows.** The dedup is per process, so two edges produce exactly twice the rows of one — and the row counts are identical per process, which is what proves it is the same rule running twice rather than a shared counter. 0 engine bans in both runs: a 5xx still never bans.
 
 ## What the numbers say
 
@@ -57,6 +58,16 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
    same way: the `PUT /admin-api/policy` in run2.sh was visible on the other
    edge within one TTL, so the environment block in compose is a fallback, not
    a per-instance setting.
+5. **The alert dedup is per process too, and that is visible in the shared
+   table.** D5 sent the same broken upstream through one edge and then through
+   two. One edge: 2 rows, counts [3, 6]. Two edges, same source, same outage:
+   4 rows, counts [3, 3, 6, 6] — the single-process answer, twice. Before the
+   fix the same two phases wrote 8 and 16. So the fix removes the per-request
+   growth (which was attacker-shaped) but not the per-instance duplication, and
+   the duplication is the same root cause as D1: the counter that decides
+   whether to alert lives in the process. Option (c) below would collapse both
+   at once; option (a) makes the operator's alert list read correctly by
+   construction.
 
 ## The decision this feeds (OPEN-12)
 
@@ -85,6 +96,10 @@ builds the image, starts the stack, measures and tears it down; `run.sh` writes
   version, with the looper hitting a path the upstream answers with 200.
 - D4 is two runs, one source, one upstream, ~28 req/s — the same shape as D3,
   not a distribution. The 6.9x is a ratio of two single samples.
+- D5 is one run per side, N=10 per phase, one source per phase. The row counts
+  are exact (they are counts, not timings), so the 8 -> 2 and 16 -> 4 comparison
+  does not depend on a distribution; what has not been measured is behaviour at
+  more than two instances, where the expectation is N rows per escalation.
 - The request-path comparison in D4 is n=200 per phase and the two percentiles
   moved in opposite directions. It supports "shortening the TTL did not make the
   request path measurably slower"; it does not support "it is free".

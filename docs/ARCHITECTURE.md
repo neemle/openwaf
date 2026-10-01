@@ -96,7 +96,7 @@ Recorded because they are the places a reader will otherwise step in again.
    green. `compose-smoke.sh` now asserts pin == loaded, and that is the assertion
    which catches it.
 3. Multi-instance edge → measured on `research/2026-10-01-multi-instance/`,
-   not guessed. Two findings, each reproduced twice:
+   not guessed. Three findings, the first two reproduced twice:
    * The streak is the problem, and it is not lag. Round-robin over two edges
      multiplies the effective streak threshold by the instance count: four
      refusals split 2+2 at threshold 3 produced no ban anywhere (D1).
@@ -106,6 +106,13 @@ Recorded because they are the places a reader will otherwise step in again.
      with no measurable change on the request path (p50 1.75 to 1.93 ms, p95 3.15
      to 2.78 ms at n=200; the two move in opposite directions, so the honest
      reading is "inside noise", not "cheaper").
+   * Alerting is per process as well. One upstream outage seen by one edge wrote
+     2 alert rows (counts 3 and 6); the same outage seen by both edges wrote 4
+     (3, 3, 6, 6) → the single-process answer, twice, with identical
+     counts per process. Before the edge-trigger fix the same two phases wrote 8
+     and 16 (D5). So the per-request growth is gone and the per-instance
+     duplication is not, because both are decided by a counter that lives in the
+     process.
    The block list is already shared through the database; the streak map is not.
    Move the streak map when the threshold has to be exact behind a load balancer
    — it costs a round trip on a path whose measured p95 is ~3 ms.
