@@ -349,7 +349,7 @@ deployment.
 The console gate starts the stack, seeds a source sitting at 2 of a threshold of
 3 and an operator block with a reason, four 502s from an address chosen for this
 run (`/boom`, see the alerting note above), drives `/admin` in a real Chromium,
-and asserts 33 things. The read side: it authenticated, listed the streak as
+and asserts 37 things. The read side: it authenticated, listed the streak as
 current-over-threshold rather than as a historical maximum, listed the operator
 block with its reason, listed observations and countries with bars that have
 real pixel widths, listed the alert this run's seeding wrote (by source and
@@ -366,7 +366,15 @@ expiry and can be removed, and a country rule can be set and put back. The quiet
 failure mode is asserted too: typing `not-an-ip` into the block form has to come
 back as the API's own error (`not an IP address: not-an-ip`) with no new row,
 because an operator who believes they blocked an address and did not is worse
-than an operator with no console at all. Then the pass repeats at 375 px in dark
+than an operator with no console at all. The escaping invariant is asserted too:
+the seed asks for a path carrying a percent-encoded `<img … onerror=…>` and
+writes an operator block whose reason carries `<svg onload=…>`, and the page
+must show both as text, create no `img`/`svg`/`script`/`iframe`/`object`/`embed`
+inside any table body, and keep its own title — the path in an observation row
+is whatever an anonymous visitor asked for, and the only browser in this system
+holding the admin token is the one rendering it. Reducing `esc()` to the identity
+function makes this gate go red with 6 failures and the page title becomes
+`"XSS"`, which is the price of the invariant. Then the pass repeats at 375 px in dark
 mode, where the document must not scroll sideways
 and the status line must clear WCAG AA (measured 11.85:1). It needs `playwright-core`
 (`PLAYWRIGHT_CORE=/path/to/it`) and exits 2 when that is missing — a gate that
@@ -384,17 +392,17 @@ macOS working tree make the next `--no-build` try to exec an ELF file — inside
 `mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
 against the host daemon, so the image build and the stack are Linux.
 
-Rehearsed 2026-10-01, most recently at `52f4167`. Source gates: Ubuntu
+Rehearsed 2026-10-02, most recently at `00f6dd9`. Source gates: Ubuntu
 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned `10.0.100`,
 `rollForward: latestFeature` — which is also the answer to whether
-`setup-dotnet` with `10.0.x` satisfies the pin), unit **105/105**, integration
-**55/55**, smoke **19/19**, first try, nothing to fix. The first
+`setup-dotnet` with `10.0.x` satisfies the pin), unit **126/126**, integration
+**62/62**, smoke **19/19**, first try, nothing to fix. The first
 rehearsal of this pipeline timed a cold container and a cold NuGet cache at
 **1:02.81**; the runs after it were not re-timed, so that is the only wall clock
 measured here, and the source job's 25-minute timeout is not close either way.
 Compose gate on Linux: **43 passed, 0 failed** (27 before the geo-pin and
 alerting assertions, 41 before the alert-edge ones), enforcement lag 0 ms, 12 ms
-and 36 ms in three runs. Console gate on Linux: **33 assertions, 0 failed** —
+and 36 ms in three runs. Console gate on Linux: **37 assertions, 0 failed** —
 described below. `scripts/geo-db-freshness.sh` was run
 in `mcr.microsoft.com/dotnet/sdk:10.0` too: current pin answers 0, and a forced
 `PIN=2026-05` answers 1 with the bump command, so the gate that decides whether
@@ -416,7 +424,7 @@ and the stack is torn down afterwards. That image ships the browsers but not the
 npm package, so the script installs `playwright-core` into `/tmp` and points
 `PLAYWRIGHT_CORE` at it, mounting the repository read-only so the install never
 lands in the working tree. Rehearsed the same day on Linux 7.0.12-linuxkit
-aarch64, node v24.20.0, `chromium-1243`: **33 assertions, 0 failed**, including
+aarch64, node v24.20.0, `chromium-1243`: **37 assertions, 0 failed**, including
 the round-trip the page alone cannot fake — a ban drawn on the page answers 301
 on the next request from that address. All three scenes in one cold run:
 **2:14.33**.
@@ -425,11 +433,11 @@ on the next request from that address. All three scenes in one cold run:
 Honest status of the workflow itself: it has never executed on a GitHub-hosted
 runner, because the repository has no remote. It *has* been executed start to
 finish by a local Actions-compatible runner — `nektos/act` 0.2.89 on
-`catthehacker/ubuntu:act-latest`, most recently at `52f4167` — and every job
+`catthehacker/ubuntu:act-latest`, most recently at `00f6dd9` — and every job
 reported success: `lint` (both pinned tools download, verify their checksums
-and find nothing), `source` (unit 105/105, integration 55/55, smoke 19/19),
+and find nothing), `source` (unit 126/126, integration 62/62, smoke 19/19),
 `image` (`openwaf:ci` 261 MB, compose smoke 43 passed / 0 failed), `console`
-(33 assertions / 0 failed with `playwright@1.63.0` and `chromium-1243`,
+(37 assertions / 0 failed with `playwright@1.63.0` and `chromium-1243`,
 screenshot artifact published) and the `freshness` job (pin 2026-10 = newest
 2026-10). That is a stronger claim than
 "the steps were run by hand", and a weaker one than "CI is green": it proves the
@@ -476,7 +484,7 @@ dotnet/
   OpenWaf.Tests.Integration/  30 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     41 assertions against the built image (compose + nginx)
-scripts/console-check.cjs    33 assertions against the page, in a real Chromium
+scripts/console-check.cjs    37 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
 .github/workflows/geo-freshness.yml  the same check on a schedule

@@ -5,8 +5,10 @@
 # Honest status of this file itself: it has never executed on a GitHub-hosted
 # runner, because the repository has no remote yet. It has executed start to
 # finish in a local Actions-compatible runner (nektos/act 0.2.89, image
-# catthehacker/ubuntu:act-latest): all four jobs below reported success, which
-# proves the YAML plays and the pinned tools resolve — and it is how the lint
+# catthehacker/ubuntu:act-latest): all four jobs below reported success, and so
+# did the freshness job in geo-freshness.yml — five jobs on a push in total,
+# four here plus one there. That run proves the YAML plays and the pinned tools
+# resolve — and it is how the lint
 # job's shellcheck version drift was found (ubuntu-latest ships 0.9.0-1, the
 # pinned step now runs 0.11.0 with a checksum). Do not read this file as proof
 # that CI on GitHub is green: it is proof of what CI will run, executed once by
@@ -22,11 +24,11 @@
 # What has been done to narrow the darwin/linux gap without a runner:
 # scripts/ci-linux-rehearsal.sh runs the gates in containers. Source gates
 # (restore, build, unit, integration, smoke) in mcr.microsoft.com/dotnet/sdk:10.0
-# - Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json: unit 105/105,
-# integration 55/55, smoke 19/19, first try (at 52f4167). Compose gate in docker:cli against
+# - Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json: unit 126/126,
+# integration 62/62, smoke 19/19, first try (at 00f6dd9). Compose gate in docker:cli against
 # the host daemon: 43/43 on Linux. Console gate in
 # mcr.microsoft.com/playwright:v1.63.0-noble - the stack seeded by docker:cli,
-# the same console-check.cjs driving it in a real Linux Chromium: 33/33. The
+# the same console-check.cjs driving it in a real Linux Chromium: 37/37. The
 # only wall clock ever measured for the source job is 1:02.81 cold (first
 # rehearsal); later rehearsals were not re-timed, so that number is quoted as
 # measured once, not as current. So every gate this file runs has a Linux
