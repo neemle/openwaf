@@ -25,10 +25,10 @@
 # scripts/ci-linux-rehearsal.sh runs the gates in containers. Source gates
 # (restore, build, unit, integration, smoke) in mcr.microsoft.com/dotnet/sdk:10.0
 # - Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json: unit 126/126,
-# integration 62/62, smoke 19/19, first try (at 00f6dd9). Compose gate in docker:cli against
+# integration 73/73, smoke 19/19, first try (at 8fba844). Compose gate in docker:cli against
 # the host daemon: 43/43 on Linux. Console gate in
 # mcr.microsoft.com/playwright:v1.63.0-noble - the stack seeded by docker:cli,
-# the same console-check.cjs driving it in a real Linux Chromium: 37/37. The
+# the same console-check.cjs driving it in a real Linux Chromium: 39/39. The
 # only wall clock ever measured for the source job is 1:02.81 cold (first
 # rehearsal); later rehearsals were not re-timed, so that number is quoted as
 # measured once, not as current. So every gate this file runs has a Linux
