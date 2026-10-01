@@ -301,7 +301,7 @@ also the answer to whether `setup-dotnet` with `10.0.x` satisfies the pin), unit
 **54/54**, integration **30/30**, smoke **19/19**, first try, nothing to fix;
 wall clock with a cold container and a cold NuGet cache **1:02.81**, so the
 source job's 25-minute timeout is not close even on a slower CPU. Compose gate on
-Linux: **38 passed, 0 failed** (27 before the geo-pin and alerting assertions),
+Linux: **41 passed, 0 failed** (27 before the geo-pin and alerting assertions),
 enforcement lag 12 ms and 36 ms in two runs. Console gate on Linux: **26
 assertions, 0 failed** — described below. `scripts/geo-db-freshness.sh` was run
 in `mcr.microsoft.com/dotnet/sdk:10.0` too: current pin answers 0, and a forced
@@ -369,7 +369,7 @@ dotnet/
   OpenWaf.Tests.Unit/      54 tests over the decision logic
   OpenWaf.Tests.Integration/  30 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           19 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     38 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     41 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    33 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push

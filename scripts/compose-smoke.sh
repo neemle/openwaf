@@ -45,8 +45,12 @@ hdr()   { curl -s -m 10 -D - -o /dev/null "$@" | tr -d '\r'; }
 xff()   { printf 'X-Forwarded-For: %s' "$1"; }
 # One scalar field out of a JSON object, for the endpoints that answer with an
 # object rather than a list (jcount/jget read lists).
+# Booleans are printed as JSON spells them (json.dumps), not as Python spells
+# them: the first version of this helper answered `True` and the assertion
+# against a JSON `true` failed on the spelling, not on the product.
 jval()  { python3 -c "import json,sys
-d=json.load(sys.stdin); v=d.get('$1'); print('' if v is None else v)"; }
+d=json.load(sys.stdin); v=d.get('$1')
+print('' if v is None else (json.dumps(v) if isinstance(v,(bool,int,float)) else v))"; }
 # Alerts are counted as a delta (see the alert sections): the data volume
 # survives `compose down`, so an absolute count would be history, not this run.
 # jcount's loop variable is `b` (jget's is `o`) — the two helpers read the same
@@ -78,6 +82,14 @@ check 'image HEALTHCHECK reports healthy' 'healthy' "$(docker inspect --format '
 check 'healthz says ok'                'ok'      "$(curl -s "$EDGE/healthz" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')"
 check 'geo database is loaded'         'true'    "$(curl -s "$EDGE/healthz" | sed -n 's/.*"geoLoaded":\([^,]*\).*/\1/p')"
 check 'healthz names the geo database' 'yes'     "$(curl -s "$EDGE/healthz" | grep -q '"geoDatabase":"DBIP' && echo yes || echo no)"
+# The console's geo pill is behavioural coverage of this endpoint; this is the
+# contract itself, so a change to the field names or to what "loaded" means fails
+# here rather than only as a missing pill on a page.
+check 'the geo endpoint says a database is loaded' 'true'           "$(admin "$EDGE/admin-api/geo" | jval loaded)"
+check 'the geo endpoint names what it loaded'      'DBIP-Country-Lite' "$(admin "$EDGE/admin-api/geo" | jval database)"
+check 'the geo endpoint reports an age in days'    'yes'            "$(admin "$EDGE/admin-api/geo" | python3 -c 'import json,sys
+a=json.load(sys.stdin)
+print("yes" if isinstance(a.get("ageDays"), (int,float)) and a["ageDays"] >= 0 else "no")')"
 
 # The geo pin is a build ARG, and this compose file mounts a named volume at
 # /app/geoip that Docker seeds from the image only when the volume is first
