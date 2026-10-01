@@ -71,11 +71,12 @@ internal static class AdminEndpoints
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryParseSource(source, out var wanted)) return BadSource(source);
             var now = DateTimeOffset.UtcNow;
             var take = Math.Clamp(limit ?? BlockStore.ListDefaultLimit, 1, BlockStore.ListMaxLimit);
             var skip = Math.Max(0, offset ?? 0);
-            var rows = await store.ListAsync(ParseSource(source), live ?? true, now, take, skip, ct);
-            var total = await store.CountAsync(ParseSource(source), live ?? true, now, ct);
+            var rows = await store.ListAsync(wanted, live ?? true, now, take, skip, ct);
+            var total = await store.CountAsync(wanted, live ?? true, now, ct);
             // The listing is capped; the header is what stops a page of 500
             // reading like a complete answer.
             ctx.Response.Headers["X-Total-Count"] = total.ToString();
@@ -86,6 +87,8 @@ internal static class AdminEndpoints
         group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new { error = "ip is required" });
+            if (!EntryLimits.NoteOk(req.Reason))
+                return Results.BadRequest(new { error = $"reason must be at most {EntryLimits.NoteMaxLength} characters; got {req.Reason!.Length}" });
             // The target goes into a Location header on the next request from
             // this source. Measured on the shipped image, POST answered 204 for
             // every string, and a redirectTo holding CRLF made that next request
@@ -100,7 +103,7 @@ internal static class AdminEndpoints
         // automatic bans" must never be able to erase an operator's list.
         group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, CancellationToken ct) =>
         {
-            var parsed = ParseSource(source);
+            if (!TryParseSource(source, out var parsed)) return BadSource(source);
             if (parsed is null && string.IsNullOrWhiteSpace(key))
                 return Results.BadRequest(new { error = "refusing to delete every block: pass source=operator|engine or key=..." });
             var n = await store.DeleteAsync(parsed, key, ct);
@@ -115,6 +118,13 @@ internal static class AdminEndpoints
             if (string.IsNullOrWhiteSpace(req.Match) || !IsValidMatch(req.Match))
                 return Results.BadRequest(new { error = "match must be an address or CIDR" });
 
+            if (!EntryLimits.NoteOk(req.Note))
+                return Results.BadRequest(new { error = $"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}" });
+            // Present but out of range is a 400. Absent is the only way to say
+            // "never expires" — it used to be what 0 and -5 said as well.
+            if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
+                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+
             var existing = await db.AllowEntries.FirstOrDefaultAsync(a => a.Match == req.Match, ct);
             if (existing is not null) return Results.Conflict(new { error = "already allowlisted" });
 
@@ -122,7 +132,7 @@ internal static class AdminEndpoints
             {
                 Match = req.Match.Trim(),
                 Note = req.Note,
-                ExpiresAt = req.ExpiresInMinutes is > 0 ? DateTimeOffset.UtcNow.AddMinutes(req.ExpiresInMinutes.Value) : null
+                ExpiresAt = req.ExpiresInMinutes is { } expiry ? DateTimeOffset.UtcNow.AddMinutes(expiry) : null
             });
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
@@ -337,13 +347,30 @@ internal static class AdminEndpoints
         p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
         p.OperatorBlockStatus, p.DefaultRedirectTargets);
 
-    private static BlockSource? ParseSource(string? source) => source?.Trim().ToLowerInvariant() switch
+    /// <summary>
+    /// The provenance filter, parsed honestly. The old shape mapped any unrecognised
+    /// string to <c>BlockSource.Operator</c>, measured on the shipped image: with two
+    /// operator blocks and three engine bans live, <c>GET ?source=enigne</c> returned
+    /// the operator list and hid the engine bans, and
+    /// <c>DELETE ?source=enigne</c> answered <c>{"deleted":1}</c> and left
+    /// <c>operator=0 engine=3</c> — the caller who mistyped "engine" while clearing
+    /// automatic bans erased the operator's own list instead, which is the exact
+    /// failure the comment above that endpoint says this API exists to prevent. A
+    /// missing source is still "all"; a misspelled one is a 400.
+    /// </summary>
+    private static bool TryParseSource(string? source, out BlockSource? parsed)
     {
-        "operator" => BlockSource.Operator,
-        "engine" => BlockSource.Engine,
-        "all" or "" or null => null,
-        _ => BlockSource.Operator
-    };
+        switch (source?.Trim().ToLowerInvariant())
+        {
+            case null or "" or "all": parsed = null; return true;
+            case "operator": parsed = BlockSource.Operator; return true;
+            case "engine": parsed = BlockSource.Engine; return true;
+            default: parsed = null; return false;
+        }
+    }
+
+    private static IResult BadSource(string? source)
+        => Results.BadRequest(new { error = $"source must be operator|engine|all; got \"{source}\"" });
 
     private static bool FixedTimeEquals(string a, string b)
     {

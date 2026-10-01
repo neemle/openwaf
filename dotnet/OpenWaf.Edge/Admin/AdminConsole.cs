@@ -302,10 +302,23 @@ el('addBlock').onclick = async () => {
 el('addAllow').onclick = async () => {
   const match = el('allowMatch').value.trim();
   if (!match) { note('an address or CIDR first', true); return; }
-  const ttl = parseInt(el('allowTtl').value, 10);
+  // A TTL of 0 used to fall through to null, and null is how this API says
+  // "never expires" — the one exemption that outranks every ban, arriving from a
+  // field left at zero. The API refuses that now; the page says so before the
+  // round trip. Empty is still the way to ask for never, on purpose.
+  const rawTtl = el('allowTtl').value.trim();
+  let ttl = null;
+  if (rawTtl !== '') {
+    const parsed = Number(rawTtl);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5256000) {
+      note('a TTL in minutes (1..5256000), or leave it empty for never', true);
+      return;
+    }
+    ttl = parsed;
+  }
   if (await postJson('/admin-api/allow', { match,
       note: el('allowNote').value.trim() || 'allowlisted from the console',
-      expiresInMinutes: Number.isFinite(ttl) && ttl > 0 ? ttl : null })) {
+      expiresInMinutes: ttl })) {
     el('allowMatch').value = ''; el('allowNote').value = ''; el('allowTtl').value = '';
     note('allowlisted ' + match, false);
     load();

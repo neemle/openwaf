@@ -237,6 +237,37 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     (await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))).indexOf(WRITE_CIDR) === -1,
     JSON.stringify(await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))));
 
+  // The other quiet failure on this form: a TTL of 0. It used to fall through to
+  // null, and null is how the API says "never expires" — so a field left at zero
+  // bought the one exemption that outranks every ban. The API refuses it now, and
+  // the page refuses it before the round trip; empty is still "never", on purpose.
+  await page.fill('#allowMatch', WRITE_CIDR);
+  await page.fill('#allowNote', 'console gate: zero ttl');
+  await page.fill('#allowTtl', '0');
+  await page.click('#addAllow');
+  await page.waitForFunction(
+    () => /TTL in minutes/.test(document.getElementById('status').textContent),
+    null, { timeout: 5000 }).catch(() => {});
+  const ttlStatus = (await page.textContent('#status')).trim();
+  const rowsAfterZero = await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent));
+  check('a TTL of 0 is refused by the page instead of becoming a permanent exemption',
+    /TTL in minutes/.test(ttlStatus) && !rowsAfterZero.includes(WRITE_CIDR),
+    `${JSON.stringify(ttlStatus)} rows=${JSON.stringify(rowsAfterZero)}`);
+
+  await page.fill('#allowTtl', '');
+  await page.click('#addAllow');
+  await page.waitForFunction(
+    (cidr) => [...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
+    WRITE_CIDR, { timeout: 15000 }).catch(() => {});
+  const neverRows = await cells('#allow tbody tr');
+  check('leaving the TTL empty is still the way to ask for never',
+    neverRows.some((r) => r[0] === WRITE_CIDR && /never/.test(r[2] || '')),
+    JSON.stringify(neverRows.map((r) => [r[0], r[2]])));
+  await page.click('#allow tbody button[data-act="delallow"]');
+  await page.waitForFunction(
+    (cidr) => ![...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
+    WRITE_CIDR, { timeout: 15000 }).catch(() => {});
+
   // The failure mode worth asserting on a write form is the quiet one: the
   // operator believes they blocked an address and did not. A typo in the field
   // must come back as the API's own error, not as a status line that says
