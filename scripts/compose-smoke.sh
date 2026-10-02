@@ -584,6 +584,59 @@ check 'the ban lands on a later refusal once the write path heals' 'yes' \
   "$(admin "$EDGE/admin-api/blocks?source=engine" | jcount "b['sourceKey']=='$BAN_SRC'" | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
 check 'and readiness returns on that write, not on a timer' '200' "$(code "$EDGE/readyz")"
 
+
+echo '- a ban that failed to write is retried without waiting for the attacker'
+# The consequence of the fix above, measured before it existed: with the ban
+# write path broken and then REPAIRED (triggers dropped, zero triggers left) and
+# no further traffic from the source, /readyz answered 503 at t+30, t+60, t+90
+# and t+120 s with banWriteFailures and bansNotWritten unmoved. The only event
+# that cleared the ban pillar was a successful ban write, and the only thing
+# that produced one was the source crossing the threshold again — so the signal
+# an orchestrator uses to keep an edge in rotation was coupled to attack
+# traffic, and the quieter the site, the longer a healed edge sat out of service.
+RETRY_SRC=203.0.113.242
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+for op in ("INSERT", "UPDATE"):
+    c.execute(f'CREATE TRIGGER "gate_block_entries_{op}" BEFORE {op} ON "block_entries" '
+              "BEGIN SELECT RAISE(ABORT, 'gate: ban write blocked'); END")
+print("triggers:", [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")])
+PYSQL
+admin -X PUT -H 'Content-Type: application/json' \
+  -d '{"streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
+for i in $(seq 1 5); do code -H "$(xff "$RETRY_SRC")" "$EDGE/retry-$i" >/dev/null; done
+PENDING=0
+for _ in $(seq 1 10); do
+  PENDING=$(admin "$EDGE/admin-api/state" | jval bansPendingRetry)
+  [ "${PENDING:-0}" != "0" ] && break
+  sleep 3
+done
+printf '  info bans queued for retry while storage refuses them: %s\n' "$PENDING"
+check 'the failed ban is queued for retry rather than left to the next attack' 'yes' \
+  "$([ "${PENDING:-0}" -ge 1 ] && echo yes || echo no)"
+# Repair the storage failure. Nothing else is sent from this source: that is the
+# whole point of the scene.
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+for r in list(c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")):
+    c.execute(f'DROP TRIGGER "{r[0]}"')
+print("triggers after repair:", [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")])
+PYSQL
+RETRY_READY=000
+for _ in $(seq 1 20); do
+  RETRY_READY=$(code "$EDGE/readyz")
+  [ "$RETRY_READY" = "200" ] && break
+  sleep 3
+done
+printf '  info readiness after the repair, with no further request from that source: %s\n' "$RETRY_READY"
+check 'readiness returns on the retry, not on attacker traffic' '200' "$RETRY_READY"
+check 'and the ban the edge decided hours of polling ago is now in storage' 'yes' \
+  "$(admin "$EDGE/admin-api/blocks?source=engine" | jcount "b['sourceKey']=='$RETRY_SRC'" | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
+check 'the pending queue is empty again' '0' "$(admin "$EDGE/admin-api/state" | jval bansPendingRetry)"
+check 'and the source that was never banned during the break is banned on the wire' '403' \
+  "$(code -H "$(xff "$RETRY_SRC")" "$EDGE/retry-6")"
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

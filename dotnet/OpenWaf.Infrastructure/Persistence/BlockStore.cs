@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -51,13 +52,90 @@ public sealed class BlockStore
     /// blocked must not be able to extend its own sentence indefinitely. Its
     /// evidence is refreshed so the operator sees the latest probe.
     /// </summary>
-    public async Task<BlockEntry?> BanAsync(StreakSnapshot streak, int statusCode, DateTimeOffset now, CancellationToken ct = default)
+    public Task<BlockEntry?> BanAsync(StreakSnapshot streak, int statusCode, DateTimeOffset now, CancellationToken ct = default)
+        => WriteBanAsync(PendingBan.From(streak, statusCode, now), now, ct);
+
+    /// <summary>
+    /// A ban the engine decided and could not write, kept in memory so the retry
+    /// does not depend on the source offending again.
+    ///
+    /// Measured on the shipped image (2026-10-02): with writes to block_entries
+    /// aborted, five refusals produced three counted write failures and
+    /// /readyz 503. The triggers were then REMOVED — the write path healthy,
+    /// zero triggers left — and no further traffic was sent. /readyz answered 503
+    /// at t+30, t+60, t+90 and t+120 s with the counters unmoved. The only thing
+    /// that clears the counter is a successful ban write, and the only thing that
+    /// produced one was the attacker coming back. So an edge that enforces
+    /// everything except one ban it decided during a storage blip sat out of
+    /// rotation for as long as the site stayed quiet: the recovery signal was
+    /// attacker traffic.
+    ///
+    /// The sentence still runs from DecidedAt, so a retry that lands late does
+    /// not quietly extend a ban; and a pending ban whose sentence has already
+    /// expired is reported as never enforced rather than written as a fresh one.
+    /// </summary>
+    public sealed record PendingBan(
+        string SourceKey, int ConsecutiveRefusals, int StatusCode, string? Path, string? UserAgent,
+        string? CountryCode, string? City, string? Region, DateTimeOffset DecidedAt)
+    {
+        public static PendingBan From(StreakSnapshot s, int statusCode, DateTimeOffset now) => new(
+            s.SourceKey, s.MaxConsecutiveRefusals, statusCode, s.LastPath, s.LastUserAgent,
+            s.LastCountryCode, s.LastCity, s.LastRegion, now);
+    }
+
+    /// <summary>Pending bans waiting to be written. Bounded by the number of
+    /// distinct sources the engine has decided to ban, which is bounded by the
+    /// streak map; a dead database cannot grow it without limit.</summary>
+    private readonly ConcurrentDictionary<string, PendingBan> _pendingBans = new(StringComparer.Ordinal);
+    private long _bansNeverEnforced;
+
+    public int PendingBanRetries => _pendingBans.Count;
+
+    /// <summary>Bans that were decided, failed to reach storage, and whose
+    /// sentence expired before a retry could land. Cumulative: a ban that was
+    /// never enforced is a hole in the record, not a gauge.</summary>
+    public long BansNeverEnforced => Interlocked.Read(ref _bansNeverEnforced);
+
+    /// <summary>
+    /// Re-attempt every ban that failed to reach storage. Called by
+    /// <see cref="PendingBanRetryWorker"/> on the same cadence the other writers
+    /// use, so a storage failure that heals returns the edge to ready without
+    /// waiting for traffic.
+    /// </summary>
+    public async Task<int> RetryPendingBansAsync(CancellationToken ct = default)
+    {
+        if (_pendingBans.IsEmpty) return 0;
+        var now = DateTimeOffset.UtcNow;
+        var policy = _policy.Current;
+        var written = 0;
+        foreach (var (_, ban) in _pendingBans.ToArray())
+        {
+            if (ban.DecidedAt + policy.BanDuration <= now)
+            {
+                if (_pendingBans.TryRemove(ban.SourceKey, out _))
+                {
+                    Interlocked.Increment(ref _bansNeverEnforced);
+                    _log.LogWarning(
+                        "BlockStore: a ban decided for {Key} at {Decided} expired before it could be written. "
+                        + "It was never enforced by any edge.", ban.SourceKey, ban.DecidedAt);
+                }
+                continue;
+            }
+            await WriteBanAsync(ban, now, ct);
+            if (!_pendingBans.ContainsKey(ban.SourceKey)) written++;
+        }
+        return written;
+    }
+
+    private async Task<BlockEntry?> WriteBanAsync(PendingBan ban, DateTimeOffset now, CancellationToken ct)
     {
         var policy = _policy.Current;
-        var expiresAt = now + policy.BanDuration;
-        var reason = $"{streak.MaxConsecutiveRefusals} consecutive refusals " +
+        // From when the ban was decided, not from when a retry landed: a write
+        // that arrives late must not silently lengthen the sentence.
+        var expiresAt = ban.DecidedAt + policy.BanDuration;
+        var reason = $"{ban.ConsecutiveRefusals} consecutive refusals " +
                      $"({policy.RefusalRange}) within {policy.StreakWindow.TotalMinutes:0.#} min; " +
-                     $"last {statusCode} {(streak.LastPath is null ? "" : streak.LastPath)}";
+                     $"last {ban.StatusCode} {(ban.Path is null ? "" : ban.Path)}";
 
         // Serialised: the observer runs after the response has been written,
         // so the next request from the same source can arrive while this ban is
@@ -69,18 +147,18 @@ public sealed class BlockStore
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
             var existing = await db.Blocks
-                .FirstOrDefaultAsync(b => b.SourceKey == streak.SourceKey && b.Source == BlockSource.Engine, ct);
+                .FirstOrDefaultAsync(b => b.SourceKey == ban.SourceKey && b.Source == BlockSource.Engine, ct);
 
             if (existing is null)
             {
                 existing = new BlockEntry
                 {
-                    SourceKey = streak.SourceKey,
+                    SourceKey = ban.SourceKey,
                     Source = BlockSource.Engine,
                     CreatedAt = now,
                     ExpiresAt = expiresAt,
                     Reason = reason,
-                    ConsecutiveRefusals = streak.MaxConsecutiveRefusals
+                    ConsecutiveRefusals = ban.ConsecutiveRefusals
                 };
                 db.Blocks.Add(existing);
             }
@@ -89,21 +167,22 @@ public sealed class BlockStore
                 existing.CreatedAt = now;
                 existing.ExpiresAt = expiresAt;
                 existing.Reason = reason;
-                existing.ConsecutiveRefusals = streak.MaxConsecutiveRefusals;
+                existing.ConsecutiveRefusals = ban.ConsecutiveRefusals;
             }
 
-            existing.LastStatusCode = statusCode;
-            existing.LastPath = streak.LastPath;
-            existing.LastUserAgent = streak.LastUserAgent;
-            existing.LastCountryCode = streak.LastCountryCode;
-            existing.LastCity = streak.LastCity;
-            existing.LastRegion = streak.LastRegion;
+            existing.LastStatusCode = ban.StatusCode;
+            existing.LastPath = ban.Path;
+            existing.LastUserAgent = ban.UserAgent;
+            existing.LastCountryCode = ban.CountryCode;
+            existing.LastCity = ban.City;
+            existing.LastRegion = ban.Region;
 
             await db.SaveChangesAsync(ct);
             // Clears the counter only when a ban actually reached storage, so
             // readiness comes back on evidence rather than on the passage of
             // time.
             _health.RecordSuccess(DurabilityHealth.Bans, 1);
+            _pendingBans.TryRemove(ban.SourceKey, out _);
             await _state.InvalidateAsync(ct);
             return existing;
         }
@@ -125,17 +204,21 @@ public sealed class BlockStore
             // for this source and provenance means somebody won the race; no
             // row — or a read that cannot run either — means the write never
             // happened and the ban is not in force anywhere.
-            if (await HasLiveEngineBanAsync(streak.SourceKey, now, ct))
+            if (await HasLiveEngineBanAsync(ban.SourceKey, now, ct))
             {
-                _log.LogWarning(ex, "BlockStore: concurrent ban on {Key}; keeping the winner.", streak.SourceKey);
+                // Somebody else's ban is in force, so this one is not pending:
+                // leaving it queued would retry a write that is already settled.
+                _pendingBans.TryRemove(ban.SourceKey, out _);
+                _log.LogWarning(ex, "BlockStore: concurrent ban on {Key}; keeping the winner.", ban.SourceKey);
                 return null;
             }
 
             _health.RecordFailure(DurabilityHealth.Bans, ex, 1);
+            _pendingBans[ban.SourceKey] = ban;
             _log.LogWarning(ex,
                 "BlockStore: could not persist a ban for {Key}. This edge is NOT enforcing it — enforcement "
-                + "reads the snapshot, and the snapshot is built from storage — so no edge is. The next refusal "
-                + "from this source retries the write.", streak.SourceKey);
+                + "reads the snapshot, and the snapshot is built from storage — so no edge is. The write is "
+                + "queued for retry; it does not wait for this source to offend again.", ban.SourceKey);
             return null;
         }
         catch (Exception ex)
@@ -143,10 +226,11 @@ public sealed class BlockStore
             // A ban that could not be written must not take the request down.
             // The streak is still in memory, so the next refusal retries.
             _health.RecordFailure(DurabilityHealth.Bans, ex, 1);
+            _pendingBans[ban.SourceKey] = ban;
             _log.LogWarning(ex,
                 "BlockStore: could not persist a ban for {Key}. This edge is NOT enforcing it — enforcement "
-                + "reads the snapshot, and the snapshot is built from storage — so no edge is. The next refusal "
-                + "from this source retries the write.", streak.SourceKey);
+                + "reads the snapshot, and the snapshot is built from storage — so no edge is. The write is "
+                + "queued for retry; it does not wait for this source to offend again.", ban.SourceKey);
             return null;
         }
         finally

@@ -68,6 +68,7 @@ builder.Services.AddSingleton<ObservationWriter>();
 builder.Services.AddSingleton<RetentionWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ObservationWriter>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<RetentionWorker>());
+builder.Services.AddHostedService<PendingBanRetryWorker>();
 
 builder.Services.AddReverseProxy()
     .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));

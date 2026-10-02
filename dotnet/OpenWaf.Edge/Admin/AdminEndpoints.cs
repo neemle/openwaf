@@ -426,7 +426,7 @@ internal static class AdminEndpoints
             supportsCity = geo.Info?.SupportsCity ?? false
         }));
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker, DurabilityHealth durability) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker, DurabilityHealth durability, BlockStore blockStore) =>
         {
             var now = DateTimeOffset.UtcNow;
             var allowLive = state.Current.AllowEntries.Count(a => a.IsLive(now));
@@ -483,6 +483,12 @@ internal static class AdminEndpoints
             bansNotWritten = durability.Get(DurabilityHealth.Bans).EntriesLost,
             banLastWriteError = durability.Get(DurabilityHealth.Bans).LastError,
             banLastWriteAt = durability.Get(DurabilityHealth.Bans).LastSuccessAt,
+            // The two numbers that say what happens to a ban that failed to
+            // reach storage: how many are waiting to be written again, and how
+            // many expired before a retry could land. Without the first, a
+            // healed storage failure looks indistinguishable from a quiet site.
+            bansPendingRetry = blockStore.PendingBanRetries,
+            bansNeverEnforced = blockStore.BansNeverEnforced,
             observationWriteFailures = durability.Get(DurabilityHealth.Observations).Failures,
             observationsLost = durability.Get(DurabilityHealth.Observations).EntriesLost,
             observationLastWriteError = durability.Get(DurabilityHealth.Observations).LastError,
