@@ -142,6 +142,17 @@ check 'the policy answer carries its provenance header' 0 \
   "$(curl -s -D- -o /dev/null -H "X-Admin-Token: $TOKEN" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | tr -d '\r' \
       | sed -n 's/^[Xx]-[Pp]olicy-[Rr]eload-[Ff]ailures: //p')"
+# The write side of the same contract. A failed write is worse than a failed
+# read — the row never existed and no later request brings it back — so the
+# counters exist even in a clean run, where they read 0 0 0. A surface that
+# answers "0" for a field it never publishes is indistinguishable from one that
+# publishes it and means it, which is why the keys are asserted too.
+check 'the state counts writes it could not persist, and there are none' '0 0 0' \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["observationWriteFailures"], d["alertWriteFailures"], d["retentionPruneFailures"])')"
+check 'and it carries what was lost and when a write last landed' True \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(all(k in d for k in ("observationsLost","alertsLost","observationLastWriteAt","alertLastWriteAt","retentionLastPruneAt")))')"
+check 'readiness is ready while the write path is healthy' 200 \
+  "$(code "http://127.0.0.1:$EDGE_PORT/readyz")"
 check 'switching the engine off is accepted' Off \
   "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' --data-binary "$POLICY_OFF_JSON" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | python3 -c 'import sys,json;print(json.load(sys.stdin)["mode"])')"

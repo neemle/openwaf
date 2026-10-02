@@ -50,6 +50,7 @@ builder.Services.AddSingleton(sp => new EdgeStateStore(
     RefreshTtl = EdgeStateStore.ParseRefreshTtl(builder.Configuration["OpenWaf:State:RefreshTtlSeconds"])
 });
 builder.Services.AddSingleton<BlockStore>();
+builder.Services.AddSingleton<DurabilityHealth>();
 builder.Services.AddSingleton<AlertWriter>();
 // An empty string in appsettings.json is not the same as "unset" to the
 // configuration system, and it silently defeats the environment fallback —
@@ -93,7 +94,7 @@ app.MapGet("/healthz", (IGeoIpLookup geo, EdgeStateStore state) => Results.Ok(ne
     geoStale = geo.Info is not null && geo.Info.IsStale(TimeSpan.FromDays(90))
 }));
 
-app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy, CancellationToken ct) =>
+app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy, DurabilityHealth durability, CancellationToken ct) =>
 {
     try
     {
@@ -127,6 +128,42 @@ app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePoli
                         + $"{(DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds:0.#} s old against "
                         + $"a ttl of {state.RefreshTtl.TotalSeconds:0.#} s",
                 statusCode: StatusCodes.Status503ServiceUnavailable);
+
+        // The read side was made honest first; the write side was still silent.
+        // Measured on the shipped image with SQLite triggers aborting every
+        // INSERT/UPDATE on source_observations and edge_alerts while reads kept
+        // working: /admin-api/observations answered 200 with the same
+        // X-Total-Count as before the break (4 — three new sources never
+        // arrived), /admin-api/alerts still showed its one row after a six
+        // request 5xx storm, and /readyz answered {"status":"ready"} the whole
+        // time. A failed read keeps a stale value; a failed write loses a row
+        // that no later request can bring back, and the operator's listings
+        // quietly stop being the set the edge actually saw.
+        var observations = durability.Get(DurabilityHealth.Observations);
+        if (observations.Failures > 0)
+            return Results.Problem(
+                detail: $"the streak history is not being persisted: {observations.Failures} consecutive failed "
+                        + $"writes, {observations.EntriesLost} source rows lost (last error: "
+                        + $"{observations.LastError}); the observation listings are missing sources this edge "
+                        + $"saw, and the last write that succeeded was "
+                        + $"{observations.LastSuccessAt?.ToString("O") ?? "never"}",
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        var alerts = durability.Get(DurabilityHealth.Alerts);
+        if (alerts.Failures > 0)
+            return Results.Problem(
+                detail: $"alerts are not being persisted: {alerts.Failures} consecutive failed writes, "
+                        + $"{alerts.EntriesLost} alerts lost (last error: {alerts.LastError}); the alerting "
+                        + $"pillar is not reaching the operator, so a failing upstream is invisible",
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+
+        // Retention is counted and reported on /admin-api/state, and is
+        // deliberately NOT a readiness failure. A prune that cannot run keeps
+        // aggregates past the age the README promises they age out at — a
+        // privacy and disk-space problem, and one an operator has to be told
+        // about — but it does not change what this edge enforces or what it
+        // tells the operator about what it enforced. Pulling every edge out of
+        // rotation because a 30-minute cleanup loop is failing would trade a
+        // data-retention defect for an outage.
         return Results.Ok(new { status = "ready" });
     }
     catch (Exception ex)

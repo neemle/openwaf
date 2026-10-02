@@ -16,13 +16,15 @@ public sealed class RetentionWorker : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly EdgePolicyProvider _policy;
+    private readonly DurabilityHealth _health;
     private readonly ILogger<RetentionWorker> _log;
     private readonly TimeSpan _interval = TimeSpan.FromMinutes(30);
 
-    public RetentionWorker(IServiceScopeFactory scopeFactory, EdgePolicyProvider policy, ILogger<RetentionWorker> log)
+    public RetentionWorker(IServiceScopeFactory scopeFactory, EdgePolicyProvider policy, DurabilityHealth health, ILogger<RetentionWorker> log)
     {
         _scopeFactory = scopeFactory;
         _policy = policy;
+        _health = health;
         _log = log;
     }
 
@@ -45,10 +47,25 @@ public sealed class RetentionWorker : BackgroundService
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
 
-        await db.Observations.Where(o => o.LastSeenAt < now - policy.ObservationRetention).ExecuteDeleteAsync(ct);
-        await db.Blocks
-            .Where(b => b.Source == BlockSource.Engine && b.ExpiresAt != null && b.ExpiresAt < now - policy.BanRetention)
-            .ExecuteDeleteAsync(ct);
-        await db.Alerts.Where(a => a.CreatedAt < now - policy.BanRetention).ExecuteDeleteAsync(ct);
+        try
+        {
+            await db.Observations.Where(o => o.LastSeenAt < now - policy.ObservationRetention).ExecuteDeleteAsync(ct);
+            await db.Blocks
+                .Where(b => b.Source == BlockSource.Engine && b.ExpiresAt != null && b.ExpiresAt < now - policy.BanRetention)
+                .ExecuteDeleteAsync(ct);
+            await db.Alerts.Where(a => a.CreatedAt < now - policy.BanRetention).ExecuteDeleteAsync(ct);
+            _health.RecordSuccess(DurabilityHealth.Retention);
+        }
+        catch (Exception ex)
+        {
+            // The retention promise is a privacy promise: aggregates age out on
+            // purpose. A prune that fails and only logs leaves idle sources in
+            // the database longer than the README says they are kept, with no
+            // way for an operator to tell "nothing was due" from "this has not
+            // run in a week". Counted here and reported on /state; deliberately
+            // NOT a readiness failure — see Program.cs.
+            _health.RecordFailure(DurabilityHealth.Retention, ex);
+            throw;
+        }
     }
 }

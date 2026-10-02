@@ -331,6 +331,87 @@ check 'putting the table back clears the counters and readiness returns' '200' "
 check 'and the policy answer says so again' 'X-Policy-Reload-Failures: 0' \
   "$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/policy" | grep -i '^x-policy-reload-failures:' | tr -d '\r')"
 
+echo '- a pillar that cannot write says so'
+# The read side got its counters first; the write side was still silent, and a
+# failed write is worse than a failed read — the row never existed, and no later
+# request brings it back. Measured on the shipped image with SQLite triggers
+# aborting every INSERT and UPDATE on source_observations and edge_alerts while
+# reads stayed working: three new sources refused and a six-request 5xx storm
+# later, GET /admin-api/observations answered 200 with the same X-Total-Count it
+# had before the break, GET /admin-api/alerts still showed its one row, /healthz
+# and /readyz answered 200, /admin-api/state had no write-side field at all, and
+# the log carried "ObservationWriter: flush failed, 4 entries dropped." plus two
+# "AlertWriter: could not persist…". A trigger, not a dropped table, on purpose:
+# a missing table breaks the listing too, and a broken listing is honest about
+# being broken. The lie this asserts is the 200 that stays complete-looking.
+TOTAL_BEFORE=$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/observations?limit=1" \
+  | grep -i '^x-total-count:' | tr -d '\r' | awk '{print $2}')
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+for t in ("source_observations", "edge_alerts"):
+    for op in ("INSERT", "UPDATE"):
+        c.execute(f'CREATE TRIGGER "gate_{t}_{op}" BEFORE {op} ON "{t}" '
+                  "BEGIN SELECT RAISE(ABORT, 'gate: durable write blocked'); END")
+print("triggers:", [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")])
+PYSQL
+for src in 203.0.113.201 203.0.113.202 203.0.113.203; do
+  for i in 1 2 3; do code -H "$(xff "$src")" "$EDGE/no-write-$i" >/dev/null; done
+done
+for i in $(seq 1 6); do code -H "$(xff 203.0.113.210)" "$EDGE/boom" >/dev/null; done
+OBS_FAILS=0
+for _ in $(seq 1 12); do
+  OBS_FAILS=$(admin "$EDGE/admin-api/state" | jval observationWriteFailures)
+  [ "${OBS_FAILS:-0}" != "0" ] && break
+  sleep 3
+done
+printf '  info observation write failures counted after writes were blocked: %s\n' "${OBS_FAILS:-0}"
+check 'the state counts observations this edge could not persist' 'yes' \
+  "$([ "${OBS_FAILS:-0}" != "0" ] && echo yes || echo no)"
+check 'and it says how many rows were lost, not only that something failed' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | jval observationsLost | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
+check 'the alerting pillar counts its lost alerts too' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | jval alertWriteFailures | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
+TOTAL_AFTER=$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/observations?limit=1" \
+  | grep -i '^x-total-count:' | tr -d '\r' | awk '{print $2}')
+printf '  info X-Total-Count across the break: %s -> %s (three new sources saw, none stored)\n' "$TOTAL_BEFORE" "$TOTAL_AFTER"
+check 'the listing still answers with the count it had before the break' "$TOTAL_BEFORE" "$TOTAL_AFTER"
+check 'readiness names the write pillar that is failing' '503' "$(code "$EDGE/readyz")"
+check 'the failure it names is the real reason, not an EF wrapper' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | jval observationLastWriteError | grep -qi 'durable write blocked' && echo yes || echo no)"
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+for r in list(c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")):
+    c.execute(f'DROP TRIGGER "{r[0]}"')
+print("triggers after cleanup:", c.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0])
+PYSQL
+for src in 203.0.113.221 203.0.113.222; do
+  for i in 1 2 3; do code -H "$(xff "$src")" "$EDGE/healed-$i" >/dev/null; done
+done
+for _ in $(seq 1 12); do
+  [ "$(admin "$EDGE/admin-api/state" | jval observationWriteFailures)" = "0" ] && break
+  sleep 3
+done
+check 'the observation pillar heals on its next successful write' '0' \
+  "$(admin "$EDGE/admin-api/state" | jval observationWriteFailures)"
+# Readiness does not come back yet, and that is the semantics being asserted: a
+# counter clears only on a successful write of its own pillar, so the alert
+# pillar — which has had nothing to write since the break — keeps the edge
+# unready. A gauge that reset on any write would have said "ready" here while
+# the alerting pillar had still not produced a single row.
+check 'readiness still refuses until the alert pillar writes again' '503' "$(code "$EDGE/readyz")"
+# Twelve 502s from a fresh source: the alerting threshold this run set is 3,
+# and the escalation alerts at 3 and 6, so this is enough to raise one for sure.
+for i in $(seq 1 12); do code -H "$(xff 203.0.113.230)" "$EDGE/boom" >/dev/null; done
+for _ in $(seq 1 12); do
+  [ "$(code "$EDGE/readyz")" = "200" ] && break
+  sleep 3
+done
+check 'and readiness returns once every failing pillar has written again' '200' "$(code "$EDGE/readyz")"
+check 'the rows the edge sees now land again' 'yes' \
+  "$([ "$(admin "$EDGE/admin-api/state" | jval alertWriteFailures)" = "0" ] && echo yes || echo no)"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

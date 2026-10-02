@@ -14,11 +14,13 @@ namespace OpenWaf.Infrastructure.Persistence;
 public sealed class AlertWriter
 {
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly DurabilityHealth _health;
     private readonly ILogger<AlertWriter> _log;
 
-    public AlertWriter(IServiceScopeFactory scopeFactory, ILogger<AlertWriter> log)
+    public AlertWriter(IServiceScopeFactory scopeFactory, DurabilityHealth health, ILogger<AlertWriter> log)
     {
         _scopeFactory = scopeFactory;
+        _health = health;
         _log = log;
     }
 
@@ -46,9 +48,18 @@ public sealed class AlertWriter
                 CreatedAt = DateTimeOffset.UtcNow
             });
             await db.SaveChangesAsync(ct);
+            _health.RecordSuccess(DurabilityHealth.Alerts, 1);
         }
         catch (Exception ex)
         {
+            // Counted, not just logged. The alert table is the whole point of
+            // this pillar — "an alert nobody reads is a log line" — and an
+            // alert that never reached the table is worse: measured on the
+            // shipped image with writes to edge_alerts aborted, a six-request
+            // 5xx storm left the alert listing at the one row it already had,
+            // /readyz answered "ready", and the storm was invisible to the
+            // operator while the upstream was failing.
+            _health.RecordFailure(DurabilityHealth.Alerts, ex, 1);
             _log.LogWarning(ex, "AlertWriter: could not persist a {Kind} alert for {Key}.", kind, sourceKey);
         }
     }

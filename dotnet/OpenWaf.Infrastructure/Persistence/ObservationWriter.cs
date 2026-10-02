@@ -19,6 +19,7 @@ public sealed class ObservationWriter : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly StreakTracker _tracker;
     private readonly EdgePolicyProvider _policy;
+    private readonly DurabilityHealth _health;
     private readonly ILogger<ObservationWriter> _log;
     private readonly TimeSpan _flushInterval = TimeSpan.FromSeconds(15);
     private readonly Dictionary<string, DateTimeOffset> _lastWrittenAt = new(StringComparer.Ordinal);
@@ -27,11 +28,13 @@ public sealed class ObservationWriter : BackgroundService
         IServiceScopeFactory scopeFactory,
         StreakTracker tracker,
         EdgePolicyProvider policy,
+        DurabilityHealth health,
         ILogger<ObservationWriter> log)
     {
         _scopeFactory = scopeFactory;
         _tracker = tracker;
         _policy = policy;
+        _health = health;
         _log = log;
     }
 
@@ -113,12 +116,21 @@ public sealed class ObservationWriter : BackgroundService
                 }
             }
             await db.SaveChangesAsync(ct);
+            _health.RecordSuccess(DurabilityHealth.Observations, due.Count);
             return due.Count;
         }
         catch (Exception ex)
         {
             // The writer must survive: losing observations is better than
-            // taking the host down over a transient database error.
+            // taking the host down over a transient database error. What it may
+            // not do is survive quietly. Measured on the shipped image with the
+            // write path aborted by SQLite triggers: three new sources never
+            // reached source_observations, /admin-api/observations kept
+            // answering 200 with the same X-Total-Count as before the break,
+            // /readyz said "ready", and the only trace was this log line. The
+            // rows are not recoverable later — the streak history the operator
+            // reasons about is simply missing them.
+            _health.RecordFailure(DurabilityHealth.Observations, ex, due.Count);
             _log.LogWarning(ex, "ObservationWriter: flush failed, {Count} entries dropped.", due.Count);
             return 0;
         }

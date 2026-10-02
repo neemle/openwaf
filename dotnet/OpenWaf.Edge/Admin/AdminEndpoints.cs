@@ -403,7 +403,7 @@ internal static class AdminEndpoints
             supportsCity = geo.Info?.SupportsCity ?? false
         }));
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker, DurabilityHealth durability) =>
         {
             var now = DateTimeOffset.UtcNow;
             var allowLive = state.Current.AllowEntries.Count(a => a.IsLive(now));
@@ -443,6 +443,32 @@ internal static class AdminEndpoints
             snapshotLastRefreshError = state.LastRefreshError,
             policyReloadFailures = policyProvider.ReloadFailures,
             policyLastReadAt = policyProvider.LastReloadSuccessAt,
+            // The read side says whether what this edge is enforcing came from
+            // storage. The write side says whether what this edge saw ever
+            // reached storage — and it used to say nothing at all. Measured on
+            // the shipped image with SQLite triggers aborting every write to
+            // source_observations and edge_alerts while reads kept answering:
+            // /admin-api/observations held X-Total-Count: 4 across the break
+            // while three new sources were being refused, /admin-api/alerts
+            // held 1 row through a six-request 5xx storm, and the log carried
+            // "flush failed, 4 entries dropped" plus two "could not persist".
+            // EntriesLost is cumulative on purpose: a dropped row is not
+            // recovered by a later successful write.
+            observationWriteFailures = durability.Get(DurabilityHealth.Observations).Failures,
+            observationsLost = durability.Get(DurabilityHealth.Observations).EntriesLost,
+            observationLastWriteError = durability.Get(DurabilityHealth.Observations).LastError,
+            observationLastWriteAt = durability.Get(DurabilityHealth.Observations).LastSuccessAt,
+            alertWriteFailures = durability.Get(DurabilityHealth.Alerts).Failures,
+            alertsLost = durability.Get(DurabilityHealth.Alerts).EntriesLost,
+            alertLastWriteError = durability.Get(DurabilityHealth.Alerts).LastError,
+            alertLastWriteAt = durability.Get(DurabilityHealth.Alerts).LastSuccessAt,
+            // Counted, and deliberately not a /readyz failure: a prune that
+            // cannot run keeps aggregates past the age they promise to age out
+            // at, which the operator has to be able to see, but it does not
+            // change what this edge enforces. See Program.cs.
+            retentionPruneFailures = durability.Get(DurabilityHealth.Retention).Failures,
+            retentionLastError = durability.Get(DurabilityHealth.Retention).LastError,
+            retentionLastPruneAt = durability.Get(DurabilityHealth.Retention).LastSuccessAt,
             mode = state.Current.Policy.Mode.ToString()
             });
         });

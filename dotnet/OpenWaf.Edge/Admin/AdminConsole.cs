@@ -238,6 +238,21 @@ async function load() {
       ? 'newest ' + obs.length + ' of ' + obsRes.total + ' recorded sources — the rest are older and this table is not the whole window'
       : obsRes.total + ' ' + plural(Number(obsRes.total), 'source') + ' the edge has recorded';
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
+    // A failed write is not a stale read: the row never existed, and the
+    // listing kept answering 200 with the count it already had. Measured on the
+    // shipped image with writes to source_observations and edge_alerts aborted:
+    // X-Total-Count stayed at 4 while three new sources were refused, the alert
+    // table stayed at 1 row through a six-request 5xx storm, and /readyz said
+    // "ready". Each number is escaped on its own, so the join stays raw.
+    const writeProblems = [];
+    if (Number(state.observationWriteFailures) > 0)
+      writeProblems.push('observations not persisted \u00d7' + esc(state.observationWriteFailures)
+        + ' (' + esc(state.observationsLost) + ' rows lost)');
+    if (Number(state.alertWriteFailures) > 0)
+      writeProblems.push('alerts not persisted \u00d7' + esc(state.alertWriteFailures)
+        + ' (' + esc(state.alertsLost) + ' lost)');
+    if (Number(state.retentionPruneFailures) > 0)
+      writeProblems.push('retention not running \u00d7' + esc(state.retentionPruneFailures));
     el('summary').innerHTML =
       '<span class="pill">mode ' + esc(state.mode) + '</span> ' +
       // The age against the bound it is measured against was half the story, and
@@ -256,6 +271,8 @@ async function load() {
         + (Number(state.policyReloadFailures) > 0
           ? ' \u00b7 policy not re-read from storage \u00d7' + esc(state.policyReloadFailures) : '')
         + '</span> ' +
+      '<span class="pill' + (writeProblems.length ? ' warn' : '') + '">durable writes '
+        + (writeProblems.length ? writeProblems.join(' \u00b7 ') : 'ok') + '</span> ' +
       '<span class="pill">tracked ' + esc(state.trackedSources) + '</span> ' +
       '<span class="pill">engine bans ' + esc(state.engineBans) + '</span> ' +
       '<span class="pill">operator blocks ' + esc(state.operatorBlocks) + '</span> ' +

@@ -496,6 +496,78 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     await broken.close();
   }
 
+  // The write half of the same contract. A failed write loses a row for good —
+  // measured on the shipped image with SQLite triggers aborting every INSERT
+  // and UPDATE on source_observations and edge_alerts: the observation listing
+  // kept answering with the X-Total-Count it had before the break while three
+  // new sources were being refused, the alert table kept its one row through a
+  // six-request 5xx storm, and /readyz said "ready". scripts/compose-smoke.sh
+  // proves that end to end against the image; what is proven here is that the
+  // page renders the fields it now has to render, and that a write failure is
+  // shown as a write failure rather than folded into the snapshot pill.
+  {
+    const lost = await browser.newPage();
+    const lostProblems = [];
+    lost.on('pageerror', (e) => lostProblems.push('pageerror: ' + e.message));
+    await lost.route('**/admin-api/state', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        snapshotAgeSeconds: 0.4, snapshotTtlSeconds: 30, snapshotStale: false,
+        snapshotRefreshFailures: 0, snapshotLastRefreshError: null,
+        policyReloadFailures: 0, policyLastReadAt: '2026-10-02T05:12:07.0000000+00:00',
+        observationWriteFailures: 3, observationsLost: 4,
+        observationLastWriteError: 'gate: durable write blocked',
+        observationLastWriteAt: '2026-10-02T05:11:52.0000000+00:00',
+        alertWriteFailures: 2, alertsLost: 2,
+        alertLastWriteError: 'gate: durable write blocked',
+        retentionPruneFailures: 1, retentionLastError: 'gate: durable write blocked',
+        retentionLastPruneAt: '2026-10-02T04:41:19.0000000+00:00',
+        trackedSources: 4, operatorBlocks: 2, engineBans: 0,
+        allowEntries: 0, allowEntriesExpired: 0, mode: 'Enforce'
+      })
+    }));
+    await lost.goto(`${EDGE}/admin`, { waitUntil: 'domcontentloaded' });
+    await lost.fill('#token', TOKEN);
+    await lost.click('#save');
+    await lost.waitForFunction(
+      () => /durable writes/.test([...document.querySelectorAll('#summary .pill')]
+        .map((p) => p.textContent).join(' | ')),
+      null, { timeout: 15000 }).catch(() => {});
+    const writePill = await lost.evaluate(() => {
+      const pill = [...document.querySelectorAll('#summary .pill')].find((p) => /durable writes/.test(p.textContent));
+      return pill ? { text: pill.textContent.replace(/\s+/g, ' ').trim(), cls: pill.className } : null;
+    });
+    const snapshotPill = await lost.evaluate(() => {
+      const pill = [...document.querySelectorAll('#summary .pill')].find((p) => /snapshot/.test(p.textContent));
+      return pill ? { text: pill.textContent.replace(/\s+/g, ' ').trim(), cls: pill.className } : null;
+    });
+    check('a write that never reached storage is marked on the page, with what it cost',
+      !!writePill && /observations not persisted/.test(writePill.text)
+        && /4 rows lost/.test(writePill.text) && /alerts not persisted/.test(writePill.text)
+        && /warn/.test(writePill.cls),
+      JSON.stringify(writePill));
+    check('and it is shown as a write failure, not folded into the snapshot pill',
+      !!snapshotPill && !/warn/.test(snapshotPill.cls) && !/not persisted/.test(snapshotPill.text)
+        && /retention not running/.test(writePill.text || ''),
+      JSON.stringify({ write: writePill, snapshot: snapshotPill }));
+    check('the page threw no javascript on that answer', lostProblems.length === 0, lostProblems.join(' | '));
+    await lost.close();
+  }
+
+  // The clean case, on the real stand rather than a rendered contract: the pill
+  // has to say it checked, because a pill that only appears when something is
+  // wrong is how "no alerts" and "alerts are not being written" look identical.
+  {
+    const cleanPill = await page.evaluate(() => {
+      const pill = [...document.querySelectorAll('#summary .pill')].find((p) => /durable writes/.test(p.textContent));
+      return pill ? { text: pill.textContent.replace(/\s+/g, ' ').trim(), cls: pill.className } : null;
+    });
+    check('with the write path healthy the page says so rather than staying quiet',
+      !!cleanPill && /durable writes ok/.test(cleanPill.text) && !/warn/.test(cleanPill.cls),
+      JSON.stringify(cleanPill));
+  }
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a
