@@ -32,6 +32,30 @@ public sealed class EdgePolicyProvider
 
     public EdgePolicy Current => _current;
 
+    /// <summary>
+    /// Consecutive reload failures — zero means the last read succeeded. Kept
+    /// because "keeping the current policy" is the right thing to do and the
+    /// wrong thing to leave unmentioned: measured on the shipped image, a
+    /// deleted policy_settings table produced exactly one log line, while
+    /// GET /admin-api/policy went on answering the operator's own
+    /// streakThreshold: 2 for as long as the process lived, /admin-api/state
+    /// reported a snapshot age of 0 (the refresh "succeeded"), and /readyz said
+    /// ready. After a restart that policy was gone — the threshold silently
+    /// returned to 10 and trustProxyHeaders to false — and nothing on any
+    /// surface had ever said the value being shown was an in-memory copy.
+    /// </summary>
+    public int ReloadFailures => Volatile.Read(ref _reloadFailures);
+
+    /// <summary>The last reload error, or null when the last reload succeeded.</summary>
+    public string? LastReloadError => Volatile.Read(ref _lastReloadError);
+
+    /// <summary>When storage last confirmed this policy. Null means never.</summary>
+    public DateTimeOffset? LastReloadSuccessAt => _lastReloadSuccessAt;
+
+    private int _reloadFailures;
+    private string? _lastReloadError;
+    private DateTimeOffset? _lastReloadSuccessAt;
+
     public async Task<EdgePolicy> ReloadAsync(CancellationToken ct = default)
     {
         try
@@ -40,9 +64,14 @@ public sealed class EdgePolicyProvider
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
             var rows = await db.PolicySettings.AsNoTracking().ToListAsync(ct);
             _current = ApplyOverrides(_current, rows);
+            Interlocked.Exchange(ref _reloadFailures, 0);
+            Volatile.Write(ref _lastReloadError, null);
+            _lastReloadSuccessAt = DateTimeOffset.UtcNow;
         }
         catch (Exception ex)
         {
+            Interlocked.Increment(ref _reloadFailures);
+            Volatile.Write(ref _lastReloadError, ex.Message);
             _log.LogWarning(ex, "EdgePolicyProvider: reload failed; keeping the current policy.");
         }
         return _current;

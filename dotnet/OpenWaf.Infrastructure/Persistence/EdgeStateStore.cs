@@ -48,6 +48,24 @@ public sealed class EdgeStateStore
     public TimeSpan RefreshTtl { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// Older than the TTL. The TTL is documented as the bound on how stale the
+    /// block list may be, and the process refuses to start with an unparseable
+    /// one — "rather than run with a block list of unknown staleness". Until now
+    /// nothing checked that bound after startup, so a snapshot could sit at ten
+    /// times the bound and every surface still looked normal.
+    /// </summary>
+    public bool IsStale => DateTimeOffset.UtcNow - _snapshot.GeneratedAt > RefreshTtl;
+
+    /// <summary>Consecutive refresh failures; zero means the last one worked.</summary>
+    public int RefreshFailures => Volatile.Read(ref _refreshFailures);
+
+    /// <summary>The last refresh error, or null when the last refresh succeeded.</summary>
+    public string? LastRefreshError => Volatile.Read(ref _lastRefreshError);
+
+    private int _refreshFailures;
+    private string? _lastRefreshError;
+
+    /// <summary>
     /// Reads the configured TTL. The TTL is the bound on how stale the block
     /// list may be, which makes it a security setting: an unparseable or
     /// out-of-range value stops the process at startup instead of quietly
@@ -113,6 +131,9 @@ public sealed class EdgeStateStore
             var countryMap = new Dictionary<string, CountryRule>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in countries) countryMap[c.Code] = c;
 
+            Interlocked.Exchange(ref _refreshFailures, 0);
+            Volatile.Write(ref _lastRefreshError, null);
+
             _snapshot = new EdgeSnapshot
             {
                 GeneratedAt = DateTimeOffset.UtcNow,
@@ -125,6 +146,13 @@ public sealed class EdgeStateStore
         }
         catch (Exception ex)
         {
+            // Fail closed for the decision, and say so where an operator looks.
+            // Keeping the previous snapshot is right; keeping it silently is not:
+            // the snapshot is the operator's list, and a refresh that has been
+            // failing for an hour means a ban written since then is not being
+            // enforced — while /readyz, /state and the page all looked normal.
+            Interlocked.Increment(ref _refreshFailures);
+            Volatile.Write(ref _lastRefreshError, ex.Message);
             _log.LogWarning(ex, "EdgeStateStore: refresh failed; keeping the previous snapshot.");
         }
         finally

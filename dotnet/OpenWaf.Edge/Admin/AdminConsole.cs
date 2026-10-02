@@ -240,8 +240,22 @@ async function load() {
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     el('summary').innerHTML =
       '<span class="pill">mode ' + esc(state.mode) + '</span> ' +
-      '<span class="pill">snapshot ' + esc(state.snapshotAgeSeconds) + 's / ttl '
-        + esc(state.snapshotTtlSeconds) + 's</span> ' +
+      // The age against the bound it is measured against was half the story, and
+      // the number alone was the other half: a snapshot can sit at ten times the
+      // TTL, or a pillar can have stopped reading its table altogether and kept
+      // answering from memory, and either way this pill used to look normal.
+      // Marked on both counts, because this is the line an operator reads to
+      // decide whether the edge is obeying the list they are looking at.
+      '<span class="pill'
+        + (state.snapshotStale || Number(state.snapshotRefreshFailures) > 0
+          || Number(state.policyReloadFailures) > 0 ? ' warn' : '') + '">snapshot '
+        + esc(state.snapshotAgeSeconds) + 's / ttl ' + esc(state.snapshotTtlSeconds) + 's'
+        + (state.snapshotStale ? ' \u00b7 older than the ttl' : '')
+        + (Number(state.snapshotRefreshFailures) > 0
+          ? ' \u00b7 snapshot refresh failing \u00d7' + esc(state.snapshotRefreshFailures) : '')
+        + (Number(state.policyReloadFailures) > 0
+          ? ' \u00b7 policy not re-read from storage \u00d7' + esc(state.policyReloadFailures) : '')
+        + '</span> ' +
       '<span class="pill">tracked ' + esc(state.trackedSources) + '</span> ' +
       '<span class="pill">engine bans ' + esc(state.engineBans) + '</span> ' +
       '<span class="pill">operator blocks ' + esc(state.operatorBlocks) + '</span> ' +

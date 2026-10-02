@@ -448,6 +448,54 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the button that clears automatic bans says what the edge answered',
     /engine bans cleared: \d+/.test(clearedStatus), clearedStatus);
 
+  // The other honesty fix this round lives in the summary line: a pillar whose
+  // table stopped being readable keeps its last good value (the right failure
+  // posture) and used to do it invisibly — one log line, a snapshot age that
+  // still looked fresh, /readyz saying ready. scripts/compose-smoke.sh proves the
+  // API half of that against the shipped image, with the table really dropped.
+  // What is proven here is the page half: given that answer, the summary line has
+  // to say it. The state body is served through a route rather than produced by
+  // breaking the stand, because the guard refreshes the snapshot on every request
+  // — a live stand cannot be left to age — and the contract being rendered is the
+  // one the other gate already measured end to end.
+  {
+    const broken = await browser.newPage();
+    const brokenProblems = [];
+    broken.on('pageerror', (e) => brokenProblems.push('pageerror: ' + e.message));
+    await broken.route('**/admin-api/state', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        snapshotAgeSeconds: 412.7, snapshotTtlSeconds: 30, snapshotStale: true,
+        snapshotRefreshFailures: 14,
+        snapshotLastRefreshError: 'no such table: country_rules',
+        policyReloadFailures: 14, policyLastReadAt: '2026-10-02T04:44:43.0000000+00:00',
+        trackedSources: 0, operatorBlocks: 2, engineBans: 0,
+        allowEntries: 0, allowEntriesExpired: 0, mode: 'Enforce'
+      })
+    }));
+    await broken.goto(`${EDGE}/admin`, { waitUntil: 'domcontentloaded' });
+    await broken.fill('#token', TOKEN);
+    await broken.click('#save');
+    await broken.waitForFunction(
+      () => /older than the ttl/.test([...document.querySelectorAll('#summary .pill')]
+        .map((p) => p.textContent).join(' | ')),
+      null, { timeout: 15000 }).catch(() => {});
+    const brokenPill = await broken.evaluate(() => {
+      const pill = [...document.querySelectorAll('#summary .pill')].find((p) => /snapshot/.test(p.textContent));
+      return pill ? { text: pill.textContent.replace(/\s+/g, ' ').trim(), cls: pill.className } : null;
+    });
+    check('a snapshot older than its TTL is marked on the page, not only left in the log',
+      !!brokenPill && /older than the ttl/.test(brokenPill.text) && /warn/.test(brokenPill.cls),
+      JSON.stringify(brokenPill));
+    check('and the page names the pillars that stopped reading their tables',
+      !!brokenPill && /snapshot refresh failing/.test(brokenPill.text)
+        && /policy not re-read from storage/.test(brokenPill.text),
+      JSON.stringify(brokenPill));
+    check('the page threw no javascript on that answer', brokenProblems.length === 0, brokenProblems.join(' | '));
+    await broken.close();
+  }
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

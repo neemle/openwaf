@@ -129,6 +129,19 @@ echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \
   "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | python3 -c 'import sys,json;print(json.load(sys.stdin)["mode"])')"
+# Each pillar keeps its last good value when its own read fails, which is the
+# right failure posture and was, until recently, an unmentioned one. The healthy
+# case has to be said with numbers too — silence and "0" look the same from
+# outside, and only one of them is a claim.
+STATE_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"
+check 'the state counts failed pillar reads, and there are none' '0 0' \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["snapshotRefreshFailures"], d["policyReloadFailures"])')"
+check 'the state says the snapshot is inside its ttl' False \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["snapshotStale"])')"
+check 'the policy answer carries its provenance header' 0 \
+  "$(curl -s -D- -o /dev/null -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | tr -d '\r' \
+      | sed -n 's/^[Xx]-[Pp]olicy-[Rr]eload-[Ff]ailures: //p')"
 check 'switching the engine off is accepted' Off \
   "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' --data-binary "$POLICY_OFF_JSON" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | python3 -c 'import sys,json;print(json.load(sys.stdin)["mode"])')"

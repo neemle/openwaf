@@ -281,6 +281,56 @@ else
   FAIL=$((FAIL+1)); printf '  FAIL %-54s no country resolved for %s\n' 'geo pillar' "$GEO_IP"
 fi
 
+echo '- a pillar that stops reading its table says so'
+# Measured on the shipped image before this was fixed: with policy_settings
+# dropped out from under a running edge, GET /admin-api/policy kept answering the
+# operator's own streakThreshold, /admin-api/state reported snapshotAgeSeconds 0
+# (the refresh "succeeded" at reading the tables that were still there), /healthz
+# and /readyz answered 200, and the whole system produced exactly one log line.
+# After a restart the policy was simply gone — a streakThreshold of 2 came back
+# as 10 and trustProxyHeaders as false, and four refusals from a fresh source no
+# longer matured a ban. Keeping the last good value is the right failure posture;
+# keeping it unmentioned is not.
+EDGE_CID=$(docker compose ps -q edge)
+sidecar() { docker run --rm -i --volumes-from "$EDGE_CID" python:3.12-slim python -; }
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+c.execute("DROP TABLE policy_settings")
+PYSQL
+# The refresh runs off the request path on the TTL, so the failure has to be
+# allowed to happen at least once before it can be counted.
+for _ in $(seq 1 15); do
+  code "$EDGE/no-such-page" >/dev/null
+  POLICY_FAILS=$(admin "$EDGE/admin-api/state" | jval policyReloadFailures)
+  [ "${POLICY_FAILS:-0}" != "0" ] && break
+  sleep 3
+done
+printf '  info policy reload failures counted after the table went away: %s\n' "${POLICY_FAILS:-0}"
+check 'the state counts a policy pillar that cannot read its table' 'yes' \
+  "$([ "${POLICY_FAILS:-0}" != "0" ] && echo yes || echo no)"
+check 'readiness stops saying ready while it cannot' '503' "$(code "$EDGE/readyz")"
+check 'the policy answer carries its own provenance' 'yes' \
+  "$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/policy" | grep -qi '^x-policy-reload-failures: [1-9]' && echo yes || echo no)"
+# The two pillars are counted separately on purpose: here the snapshot is still
+  # refreshing fine and only the policy read is broken, and a single blended
+  # "storage is unhappy" flag would lose exactly that.
+check 'the snapshot pillar is still reported healthy' '0' \
+  "$(admin "$EDGE/admin-api/state" | jval snapshotRefreshFailures)"
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+c.execute('CREATE TABLE IF NOT EXISTS policy_settings ("Key" TEXT NOT NULL CONSTRAINT "PK_policy_settings" PRIMARY KEY, "Value" TEXT NOT NULL, "UpdatedAt" INTEGER NOT NULL)')
+PYSQL
+for _ in $(seq 1 15); do
+  code "$EDGE/no-such-page" >/dev/null
+  [ "$(code "$EDGE/readyz")" = "200" ] && break
+  sleep 3
+done
+check 'putting the table back clears the counters and readiness returns' '200' "$(code "$EDGE/readyz")"
+check 'and the policy answer says so again' 'X-Policy-Reload-Failures: 0' \
+  "$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/policy" | grep -i '^x-policy-reload-failures:' | tr -d '\r')"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

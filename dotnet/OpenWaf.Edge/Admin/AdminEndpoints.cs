@@ -203,7 +203,19 @@ internal static class AdminEndpoints
                 : Results.NotFound(new { error = $"no allow entry with id {id}" });
         });
 
-        group.MapGet("/policy", (EdgePolicyProvider policy) => Results.Ok(ToDto(policy.Current)));
+        // The policy answer carries its provenance in headers, the same way a
+        // capped listing carries its completeness there. The body is the policy
+        // this edge is enforcing — that is what the operator asked for and what
+        // the page renders — but "enforcing" and "storage confirmed this minute"
+        // are different claims, and a deleted policy_settings table used to make
+        // the first look like the second for the whole life of the process.
+        group.MapGet("/policy", (EdgePolicyProvider policy, HttpContext ctx) =>
+        {
+            ctx.Response.Headers["X-Policy-Reload-Failures"] = policy.ReloadFailures.ToString();
+            ctx.Response.Headers["X-Policy-Last-Read"] =
+                policy.LastReloadSuccessAt?.ToString("O") ?? "never";
+            return Results.Ok(ToDto(policy.Current));
+        });
 
         group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state, CancellationToken ct) =>
         {
@@ -391,7 +403,7 @@ internal static class AdminEndpoints
             supportsCity = geo.Info?.SupportsCity ?? false
         }));
 
-        group.MapGet("/state", (EdgeStateStore state, StreakTracker tracker) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker) =>
         {
             var now = DateTimeOffset.UtcNow;
             var allowLive = state.Current.AllowEntries.Count(a => a.IsLive(now));
@@ -416,6 +428,21 @@ internal static class AdminEndpoints
             // own writes — so they are counted separately rather than hidden.
             allowEntries = allowLive,
             allowEntriesExpired = allowExpired,
+            // Which of these numbers the storage actually confirmed. Both pillars
+            // keep their last good value when a read fails — the right failure
+            // posture — and both used to do it invisibly: one log line, a
+            // snapshot age that still looked fresh because the refresh "succeeded"
+            // at reading the tables that were still there, and /readyz saying
+            // ready. Measured on the shipped image with policy_settings dropped:
+            // /policy kept answering the operator's streakThreshold: 2, /state
+            // said snapshotAgeSeconds 0, /healthz and /readyz said 200, and after
+            // a restart the threshold was 10 again with nothing ever having said
+            // the number on screen was a copy.
+            snapshotStale = state.IsStale,
+            snapshotRefreshFailures = state.RefreshFailures,
+            snapshotLastRefreshError = state.LastRefreshError,
+            policyReloadFailures = policyProvider.ReloadFailures,
+            policyLastReadAt = policyProvider.LastReloadSuccessAt,
             mode = state.Current.Policy.Mode.ToString()
             });
         });

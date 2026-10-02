@@ -93,7 +93,7 @@ app.MapGet("/healthz", (IGeoIpLookup geo, EdgeStateStore state) => Results.Ok(ne
     geoStale = geo.Info is not null && geo.Info.IsStale(TimeSpan.FromDays(90))
 }));
 
-app.MapGet("/readyz", async (OpenWafDbContext db, CancellationToken ct) =>
+app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy, CancellationToken ct) =>
 {
     try
     {
@@ -104,6 +104,29 @@ app.MapGet("/readyz", async (OpenWafDbContext db, CancellationToken ct) =>
         // touch is actually readable, because this is the surface an operator
         // or an orchestrator consults to decide whether the edge is healthy.
         await db.Blocks.AsNoTracking().AnyAsync(ct);
+
+        // Reading the block table is necessary and not sufficient. Each pillar
+        // keeps its last good value when its own read fails, so an edge can be
+        // enforcing a policy and a block list that its storage stopped
+        // confirming minutes ago — measured on the shipped image with
+        // policy_settings dropped, /readyz answered 200 for the whole time, and
+        // after a restart the operator's streakThreshold of 2 was 10 again.
+        // "Ready" is the answer an orchestrator acts on; it has to mean every
+        // pillar read its table.
+        if (policy.ReloadFailures > 0)
+            return Results.Problem(
+                detail: $"the policy has not been re-read from storage: {policy.ReloadFailures} consecutive "
+                        + $"failed reads (last error: {policy.LastReloadError}); the edge is enforcing the last "
+                        + $"value it read, confirmed at {policy.LastReloadSuccessAt?.ToString("O") ?? "never"}",
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        if (state.RefreshFailures > 0)
+            return Results.Problem(
+                detail: $"the guard's snapshot has not refreshed: {state.RefreshFailures} consecutive failed "
+                        + $"refreshes (last error: {state.LastRefreshError}); the edge is enforcing the snapshot "
+                        + $"from {state.Current.GeneratedAt:O}, which is "
+                        + $"{(DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds:0.#} s old against "
+                        + $"a ttl of {state.RefreshTtl.TotalSeconds:0.#} s",
+                statusCode: StatusCodes.Status503ServiceUnavailable);
         return Results.Ok(new { status = "ready" });
     }
     catch (Exception ex)
