@@ -26,13 +26,17 @@ internal sealed class EdgeFixture : IAsyncDisposable
         string streakWindow = "00:05:00",
         string banDuration = "01:00:00",
         string geo = "Off",
-        int? refreshTtlSeconds = null)
+        int? refreshTtlSeconds = null,
+        string? adminToken = AdminToken)
     {
         Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseSetting("ConnectionStrings:OpenWaf", $"Data Source={_dbPath}");
             builder.UseSetting("Database:Provider", "sqlite");
-            builder.UseSetting("OpenWaf:Admin:Token", AdminToken);
+            // An empty token is a real configuration, not a missing one: it is
+            // how the admin surface is switched off, and a test that asserts what
+            // the page sees has to be able to ask for it.
+            builder.UseSetting("OpenWaf:Admin:Token", adminToken ?? "");
             builder.UseSetting("OpenWaf:Policy:Mode", mode);
             builder.UseSetting("OpenWaf:Policy:StreakThreshold", threshold.ToString());
             builder.UseSetting("OpenWaf:Policy:StreakWindow", streakWindow);

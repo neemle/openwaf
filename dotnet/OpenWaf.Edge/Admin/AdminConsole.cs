@@ -143,20 +143,26 @@ async function apiRaw(path, opts = {}) {
   if (token) headers['X-Admin-Token'] = token;
   const r = await fetch(path, Object.assign({}, opts, { headers }));
   if (r.status === 401) { note('token rejected', true); throw new Error('401'); }
-  if (r.status === 404) { note('admin api disabled — set OpenWaf__Admin__Token', true); throw new Error('404'); }
   let body = null;
   if (r.status !== 204) {
     try {
       body = await r.json();
     } catch (e) {
-      // An empty 5xx is still an answer, and it used to be an answer the page
-      // swallowed: r.json() threw, the caller's catch said "note() already said
-      // why", and nothing had been said. The status line went quiet exactly
-      // when the edge had the worst news to report.
+      // An empty 4xx/5xx is still an answer, and it used to be an answer the
+      // page swallowed: r.json() threw, the caller's catch said "note() already
+      // said why", and nothing had been said. The status line went quiet
+      // exactly when the edge had the worst news to report.
       body = r.ok ? null : { error: 'the edge answered ' + r.status + ' with no explanation' };
     }
   }
-  return { body, total: r.headers.get('X-Total-Count'), truncated: r.headers.get('X-Truncated') === 'true' };
+  // A 404 used to be read here as "the admin API is switched off" — for every
+  // 404, including the one that means "that row is not there" (another tab
+  // removed it, the list on screen is stale). That sentence sent the operator to
+  // set a token that is already set. Whether the surface is off is not something
+  // this function can know from one response; the edge says it in the body when
+  // it is true, so the body is what gets shown.
+  if (r.status === 404 && body === null) body = { error: 'nothing at ' + path };
+  return { body, status: r.status, total: r.headers.get('X-Total-Count'), truncated: r.headers.get('X-Truncated') === 'true' };
 }
 
 async function api(path, opts = {}) { return (await apiRaw(path, opts)).body; }
@@ -166,6 +172,14 @@ async function api(path, opts = {}) { return (await apiRaw(path, opts)).body; }
 // feedback a click gets, and a green note over an error answer is the page
 // repeating the API's old lie: "deleted 0" when nothing could be deleted.
 let holdNote = false;
+
+// The note for the action the operator just took, held across the refresh that
+// action itself triggers. Without the hold, load() — which every action calls,
+// and which also runs on a 5 s interval — replaced the sentence with
+// "refreshed" inside a second, which is shorter than the time it takes to read
+// it. The next refresh says "refreshed" again, so nothing stays on screen
+// forever.
+function done(text) { note(text, false); holdNote = true; }
 
 function failed(r) {
   if (r.body && r.body.error) { note(r.body.error, true); holdNote = true; return true; }
@@ -190,16 +204,27 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocksRes, obsRes, streaks, countries, rules, allow, alertsRes, geo] = await Promise.all([
-      api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
-      apiRaw('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
-      api('/admin-api/countries/summary'), api('/admin-api/countries'),
-      api('/admin-api/allow'), apiRaw('/admin-api/alerts?limit=25'),
-      api('/admin-api/geo')
+    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, alertsRes, geoRes] = await Promise.all([
+      apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
+      apiRaw('/admin-api/observations?limit=25'), apiRaw('/admin-api/streaks'),
+      apiRaw('/admin-api/countries/summary'), apiRaw('/admin-api/countries'),
+      apiRaw('/admin-api/allow'), apiRaw('/admin-api/alerts?limit=25'),
+      apiRaw('/admin-api/geo')
     ]);
+    // The core read decides whether there is anything to draw. When the admin
+    // surface is switched off the edge says so in the body — "admin api
+    // disabled: set OpenWaf__Admin__Token" — and that sentence is what the
+    // operator needs, not a guess this page makes about a status code.
+    if (stateRes.status !== 200) {
+      note((stateRes.body && stateRes.body.error) || ('the edge answered ' + stateRes.status + ' for /admin-api/state'), true);
+      return;
+    }
+    const state = stateRes.body;
     const blocks = blocksRes.body;
     const obs = obsRes.body;
     const alerts = alertsRes.body;
+    const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
+      allow = allowRes.body, geo = geoRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
@@ -343,7 +368,7 @@ el('addBlock').onclick = async () => {
   if (!ip) { note('an address first', true); return; }
   if (await postJson('/admin-api/blocks', { ip, reason: el('blockReason').value.trim() || 'blocked from the console' })) {
     el('blockIp').value = ''; el('blockReason').value = '';
-    note('blocked ' + ip, false);
+    done('blocked ' + ip);
     load();
   }
 };
@@ -368,7 +393,7 @@ el('addAllow').onclick = async () => {
       note: el('allowNote').value.trim() || 'allowlisted from the console',
       expiresInMinutes: ttl })) {
     el('allowMatch').value = ''; el('allowNote').value = ''; el('allowTtl').value = '';
-    note('allowlisted ' + match, false);
+    done('allowlisted ' + match);
     load();
   }
 };
@@ -385,16 +410,16 @@ document.addEventListener('click', async (e) => {
   try {
     if (b.dataset.act === 'delblock') {
       const r = await apiRaw('/admin-api/blocks?key=' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      if (!failed(r)) note('deleted ' + (r.body && r.body.deleted !== undefined ? r.body.deleted : '?') + ' block(s)', false);
+      if (!failed(r)) done('deleted ' + (r.body && r.body.deleted !== undefined ? r.body.deleted : '?') + ' block(s)');
     } else if (b.dataset.act === 'delallow') {
       const r = await apiRaw('/admin-api/allow/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      if (!failed(r)) note('allow entry removed', false);
+      if (!failed(r)) done('allow entry removed');
     } else if (b.dataset.act === 'country') {
       const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
-      if (!failed(r)) note('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'), false);
+      if (!failed(r)) done('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'));
     } else if (b.dataset.act === 'countrydel') {
       const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      if (!failed(r)) note('country rule ' + b.dataset.k + ' removed', false);
+      if (!failed(r)) done('country rule ' + b.dataset.k + ' removed');
     }
     load();
   } catch (err) { /* note() already said why */ }
@@ -409,11 +434,16 @@ el('setMode').onclick = async () => {
   const wanted = el('mode').value;
   const r = await apiRaw('/admin-api/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode: wanted }) });
-  if (!failed(r)) note('mode → ' + wanted, false);
+  if (!failed(r)) done('mode → ' + wanted);
   load();
 };
 el('clearEngine').onclick = async () => {
-  await api('/admin-api/blocks?source=engine', { method: 'DELETE' });
+  // The most destructive button on the page, and it used to fire the DELETE and
+  // read nothing back: whatever the edge answered — cleared 7, cleared 0, or
+  // "the block list could not be written" — the page reloaded and looked the
+  // same. The count is the only part of this the operator can act on.
+  const r = await apiRaw('/admin-api/blocks?source=engine', { method: 'DELETE' });
+  if (!failed(r)) done('engine bans cleared: ' + (r.body && r.body.deleted !== undefined ? r.body.deleted : '?'));
   load();
 };
 setInterval(load, 5000);

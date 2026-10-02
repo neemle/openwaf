@@ -372,6 +372,43 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     /refusing to delete every block/.test(refusedStatus) && refusedClass === 'warn',
     `${refusedClass}: ${refusedStatus}`);
 
+  // The other half of the same handler: what a 404 means. apiRaw used to read
+  // EVERY 404 as "the admin API is switched off" and throw, so a row that is
+  // simply not there — the stale-tab case, another operator removed it first —
+  // told this operator to go set a token that is already set. The button is
+  // synthetic for the same reason as above: the page only renders a remove
+  // button for a row it has, and the handler is delegated on the document.
+  await page.evaluate(() => {
+    const b = document.createElement('button');
+    b.id = 'c27-refused-allow';
+    b.dataset.act = 'delallow';
+    b.dataset.k = '999999';
+    document.body.appendChild(b);
+  });
+  await page.click('#c27-refused-allow');
+  await page.waitForFunction(
+    () => /allow entry|not found|no allow/i.test(document.getElementById('status').textContent),
+    null, { timeout: 10000 }).catch(() => {});
+  const missingStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+  const missingClass = await page.getAttribute('#status', 'class');
+  await page.evaluate(() => { const b = document.getElementById('c27-refused-allow'); if (b) b.remove(); });
+  check('a missing row is reported as a missing row, not as the admin API being switched off',
+    /no allow entry with id 999999/.test(missingStatus) && missingClass === 'warn',
+    `${missingClass}: ${missingStatus}`);
+
+  // "Clear the automatic bans" is the most destructive button on the page and
+  // used to read nothing back from the DELETE — cleared 7, cleared 0 and a
+  // refused write all looked identical after the reload. The stand has no engine
+  // bans at this point, so the honest answer is a count of 0, and the point of
+  // the assertion is that a count is said at all.
+  await page.click('#clearEngine');
+  await page.waitForFunction(
+    () => /engine bans cleared/.test(document.getElementById('status').textContent),
+    null, { timeout: 10000 }).catch(() => {});
+  const clearedStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+  check('the button that clears automatic bans says what the edge answered',
+    /engine bans cleared: \d+/.test(clearedStatus), clearedStatus);
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

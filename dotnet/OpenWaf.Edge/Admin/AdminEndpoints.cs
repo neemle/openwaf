@@ -161,7 +161,13 @@ internal static class AdminEndpoints
         {
             var n = await db.AllowEntries.Where(a => a.Id == id).ExecuteDeleteAsync(ct);
             await state.InvalidateAsync(ct);
-            return n > 0 ? Results.NoContent() : Results.NotFound();
+            // The country-rule delete names the row it could not find. This one
+            // answered 404 with Content-Length: 0, so the same API explained one
+            // missing row and said nothing about another — and an empty 404 is
+            // exactly the answer a page then has to guess about.
+            return n > 0
+                ? Results.NoContent()
+                : Results.NotFound(new { error = $"no allow entry with id {id}" });
         });
 
         group.MapGet("/policy", (EdgePolicyProvider policy) => Results.Ok(ToDto(policy.Current)));
