@@ -97,7 +97,13 @@ app.MapGet("/readyz", async (OpenWafDbContext db, CancellationToken ct) =>
 {
     try
     {
-        await db.Database.CanConnectAsync(ct);
+        // CanConnectAsync only proves the file opens. Measured on the shipped
+        // image with the block table dropped out from under a running edge:
+        // every block write, delete and listing failed, and /readyz kept
+        // answering 200. "Ready" has to mean the table the operator's commands
+        // touch is actually readable, because this is the surface an operator
+        // or an orchestrator consults to decide whether the edge is healthy.
+        await db.Blocks.AsNoTracking().AnyAsync(ct);
         return Results.Ok(new { status = "ready" });
     }
     catch (Exception ex)

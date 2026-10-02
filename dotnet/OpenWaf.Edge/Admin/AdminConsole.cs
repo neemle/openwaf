@@ -144,11 +144,33 @@ async function apiRaw(path, opts = {}) {
   const r = await fetch(path, Object.assign({}, opts, { headers }));
   if (r.status === 401) { note('token rejected', true); throw new Error('401'); }
   if (r.status === 404) { note('admin api disabled — set OpenWaf__Admin__Token', true); throw new Error('404'); }
-  const body = r.status === 204 ? null : await r.json();
+  let body = null;
+  if (r.status !== 204) {
+    try {
+      body = await r.json();
+    } catch (e) {
+      // An empty 5xx is still an answer, and it used to be an answer the page
+      // swallowed: r.json() threw, the caller's catch said "note() already said
+      // why", and nothing had been said. The status line went quiet exactly
+      // when the edge had the worst news to report.
+      body = r.ok ? null : { error: 'the edge answered ' + r.status + ' with no explanation' };
+    }
+  }
   return { body, total: r.headers.get('X-Total-Count'), truncated: r.headers.get('X-Truncated') === 'true' };
 }
 
 async function api(path, opts = {}) { return (await apiRaw(path, opts)).body; }
+
+// The answer carried a reason this call did not work. Every write on this page
+// has to ask before it says it worked — the note in the status line is the only
+// feedback a click gets, and a green note over an error answer is the page
+// repeating the API's old lie: "deleted 0" when nothing could be deleted.
+let holdNote = false;
+
+function failed(r) {
+  if (r.body && r.body.error) { note(r.body.error, true); holdNote = true; return true; }
+  return false;
+}
 
 function note(text, bad) {
   const s = el('status');
@@ -286,7 +308,17 @@ async function load() {
           ? ' <button data-act="countrydel" data-k="' + esc(c.code) + '">remove rule</button>'
           : '') }
     ])).join('') || row([{ v: 'none' }]);
-    note('refreshed ' + new Date().toLocaleTimeString(), false);
+    // A refresh that worked must not erase the reason the click before it did
+    // not: load() runs after every row action, and its green "refreshed" used to
+    // replace the error line within a second, which is roughly how long an
+    // operator takes to read it.
+    // A refresh that worked must not erase the reason the click before it did
+    // not: every row action ends with load(), and its green "refreshed" used to
+    // replace the error line inside a second — about how long the line takes to
+    // read. Only the refresh that follows the failed action holds the note; the
+    // next one says "refreshed" again, so the page does not stay red forever.
+    if (holdNote) holdNote = false;
+    else note('refreshed ' + new Date().toLocaleTimeString(), false);
   } catch (e) { /* note() already said why */ }
 }
 
@@ -303,8 +335,7 @@ el('save').onclick = () => {
 async function postJson(path, body) {
   const r = await apiRaw(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body) });
-  if (r.body && r.body.error) { note(r.body.error, true); return false; }
-  return true;
+  return !failed(r);
 }
 
 el('addBlock').onclick = async () => {
@@ -349,29 +380,36 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('button[data-act]');
   if (!b) return;
   b.disabled = true;
+  // A new action owns the status line from now on.
+  holdNote = false;
   try {
     if (b.dataset.act === 'delblock') {
-      const r = await api('/admin-api/blocks?key=' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      note('deleted ' + (r && r.deleted !== undefined ? r.deleted : '?') + ' block(s)', false);
+      const r = await apiRaw('/admin-api/blocks?key=' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      if (!failed(r)) note('deleted ' + (r.body && r.body.deleted !== undefined ? r.body.deleted : '?') + ' block(s)', false);
     } else if (b.dataset.act === 'delallow') {
-      await api('/admin-api/allow/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      note('allow entry removed', false);
+      const r = await apiRaw('/admin-api/allow/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      if (!failed(r)) note('allow entry removed', false);
     } else if (b.dataset.act === 'country') {
-      await api('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
-      note('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'), false);
+      const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
+      if (!failed(r)) note('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'), false);
     } else if (b.dataset.act === 'countrydel') {
-      await api('/admin-api/countries/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      note('country rule ' + b.dataset.k + ' removed', false);
+      const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      if (!failed(r)) note('country rule ' + b.dataset.k + ' removed', false);
     }
     load();
   } catch (err) { /* note() already said why */ }
   b.disabled = false;
 });
 
-el('refresh').onclick = load;
+el('refresh').onclick = () => { holdNote = false; load(); };
 el('setMode').onclick = async () => {
-  await api('/admin-api/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: el('mode').value }) });
+  // The mode select is the one control that decides whether this edge bans
+  // anyone at all. It used to fire the PUT, ignore the answer and reload: a
+  // change the storage refused reloaded to the old mode with no explanation.
+  const wanted = el('mode').value;
+  const r = await apiRaw('/admin-api/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: wanted }) });
+  if (!failed(r)) note('mode → ' + wanted, false);
   load();
 };
 el('clearEngine').onclick = async () => {

@@ -121,44 +121,77 @@ public sealed class BlockStore
         }
     }
 
-    public async Task<(bool Ok, string? Error)> AddOperatorAsync(
+    /// <summary>What a write to the block list ended as. The caller has to be
+    /// able to tell "your input was wrong" from "the storage failed", because
+    /// those two arrive at the operator as different answers and different
+    /// next actions — and until now they arrived as the same 400.</summary>
+    public enum AddResult { Ok, InvalidInput, StorageFailure }
+
+    /// <summary>
+    /// Add or refresh an operator block.
+    ///
+    /// Two attempts, deliberately: the read-then-insert below is not atomic and
+    /// the unique index on (source key, provenance) is what makes the loser of
+    /// that race throw. Measured on the shipped image (openwaf:ci, head
+    /// 72d37ad) with six concurrent POSTs for one address: 4 answered 204 and 2
+    /// answered <c>400 {"error":"database error"}</c> — the block was in effect
+    /// either way, so what the operator saw was a 400 blaming their own request
+    /// for a race the API itself caused. That is exactly what a double-click in
+    /// the console looks like. The retry takes the winner's row and updates it,
+    /// which is the same path a sequential repeat already takes.
+    /// </summary>
+    public async Task<(AddResult Result, string? Error)> AddOperatorAsync(
         string sourceKey, string? reason, string? redirectTo, DateTimeOffset now, CancellationToken ct = default)
     {
         if (!SourceKey.TryParse(sourceKey, out _, out var normalized))
-            return (false, $"not an IP address: {sourceKey}");
+            return (AddResult.InvalidInput, $"not an IP address: {sourceKey}");
 
         var key = SourceKey.For(normalized.ToString(), _policy.Current);
 
-        try
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-            var row = await db.Blocks.FirstOrDefaultAsync(b => b.SourceKey == key && b.Source == BlockSource.Operator, ct);
-            if (row is null)
+            try
             {
-                db.Blocks.Add(new BlockEntry
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+                var row = await db.Blocks.FirstOrDefaultAsync(b => b.SourceKey == key && b.Source == BlockSource.Operator, ct);
+                if (row is null)
                 {
-                    SourceKey = key,
-                    Source = BlockSource.Operator,
-                    CreatedAt = now,
-                    Reason = reason,
-                    RedirectTo = redirectTo
-                });
+                    db.Blocks.Add(new BlockEntry
+                    {
+                        SourceKey = key,
+                        Source = BlockSource.Operator,
+                        CreatedAt = now,
+                        Reason = reason,
+                        RedirectTo = redirectTo
+                    });
+                }
+                else
+                {
+                    row.Reason = reason ?? row.Reason;
+                    row.RedirectTo = redirectTo ?? row.RedirectTo;
+                }
+                await db.SaveChangesAsync(ct);
+                await _state.InvalidateAsync(ct);
+                return (AddResult.Ok, null);
             }
-            else
+            catch (DbUpdateException ex) when (attempt == 0)
             {
-                row.Reason = reason ?? row.Reason;
-                row.RedirectTo = redirectTo ?? row.RedirectTo;
+                _log.LogWarning(ex, "BlockStore: concurrent add on {Key}; retrying against the winner's row.", key);
             }
-            await db.SaveChangesAsync(ct);
-            await _state.InvalidateAsync(ct);
-            return (true, null);
+            catch (Exception ex)
+            {
+                // Not the caller's fault, and not a success either. The old
+                // answer was a 400 whose only content was "database error",
+                // which reads like a rejected request: an operator who retried
+                // got the same 400 and moved on, while the block they typed was
+                // never in effect.
+                _log.LogWarning(ex, "BlockStore: add operator block failed for {Key}.", key);
+                return (AddResult.StorageFailure, "the block list could not be written: the block is NOT in effect");
+            }
         }
-        catch (Exception ex)
-        {
-            _log.LogWarning(ex, "BlockStore: add operator block failed for {Key}.", key);
-            return (false, "database error");
-        }
+
+        return (AddResult.StorageFailure, "the block list could not be written: the block is NOT in effect");
     }
 
     /// <summary>
@@ -166,7 +199,21 @@ public sealed class BlockStore
     /// filter is not cosmetic: "clear the automatic bans" must never be able to
     /// erase what an operator typed by hand, which is exactly what R1 forbids.
     /// </summary>
-    public async Task<int> DeleteAsync(BlockSource? source, string? sourceKey, CancellationToken ct = default)
+    public enum DeleteResult { Ok, StorageFailure }
+
+    /// <summary>
+    /// Delete blocks, optionally restricted to one provenance. The provenance
+    /// filter is not cosmetic: "clear the automatic bans" must never be able to
+    /// erase what an operator typed by hand, which is exactly what R1 forbids.
+    ///
+    /// The count is only meaningful when the result is Ok. Returning 0 from the
+    /// catch was the bug: measured on the shipped image with the block table
+    /// dropped out from under a running edge that held two operator blocks,
+    /// <c>DELETE ?source=operator</c> answered <c>200 {"deleted":0}</c> — the
+    /// same bytes the operator gets when the list really is empty. A destructive
+    /// command that cannot run has to say it did not run.
+    /// </summary>
+    public async Task<(DeleteResult Result, int Deleted)> DeleteAsync(BlockSource? source, string? sourceKey, CancellationToken ct = default)
     {
         try
         {
@@ -177,12 +224,12 @@ public sealed class BlockStore
             if (!string.IsNullOrWhiteSpace(sourceKey)) q = q.Where(b => b.SourceKey == sourceKey);
             var n = await q.ExecuteDeleteAsync(ct);
             await _state.InvalidateAsync(ct);
-            return n;
+            return (DeleteResult.Ok, n);
         }
         catch (Exception ex)
         {
             _log.LogWarning(ex, "BlockStore: delete failed.");
-            return 0;
+            return (DeleteResult.StorageFailure, 0);
         }
     }
 

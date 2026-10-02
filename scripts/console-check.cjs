@@ -344,6 +344,34 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     afterRemove === '—' && !(await hasRemove()),
     `rule cell after remove: ${afterRemove}, remove button gone: ${!(await hasRemove())}`);
 
+  // Every destructive row button shares this one handler, and until now the
+  // handler wrote its green note whatever came back: a 400 whose body said
+  // "refusing to delete every block" still produced "deleted ? block(s)" in the
+  // success colour. The button is synthetic because the page only ever renders a
+  // remove button for a row that exists; the handler is delegated on the
+  // document, so this is the same code a real click runs. An empty key is the
+  // refused call — DELETE /admin-api/blocks?key= is the one destructive row
+  // request the API answers with a 400 and a reason. (A 404 would not do: the
+  // page reads every 404 as "the admin API is switched off", which is its own
+  // story and is recorded separately.)
+  await page.evaluate(() => {
+    const b = document.createElement('button');
+    b.id = 'c26-refused-remove';
+    b.dataset.act = 'delblock';
+    b.dataset.k = '';
+    document.body.appendChild(b);
+  });
+  await page.click('#c26-refused-remove');
+  await page.waitForFunction(
+    () => /refusing to delete every block/.test(document.getElementById('status').textContent),
+    null, { timeout: 10000 }).catch(() => {});
+  const refusedStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+  const refusedClass = await page.getAttribute('#status', 'class');
+  await page.evaluate(() => { const b = document.getElementById('c26-refused-remove'); if (b) b.remove(); });
+  check('a row action does not write a success note over an answer that said it failed',
+    /refusing to delete every block/.test(refusedStatus) && refusedClass === 'warn',
+    `${refusedClass}: ${refusedStatus}`);
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

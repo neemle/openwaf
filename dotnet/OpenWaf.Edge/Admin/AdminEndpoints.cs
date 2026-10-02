@@ -96,8 +96,18 @@ internal static class AdminEndpoints
             // come back as 500 with no body — the block itself broke.
             if (req.RedirectTo is not null && !RedirectTarget.IsSendable(req.RedirectTo))
                 return Results.BadRequest(new { error = $"redirectTo must be an absolute http(s) URL with no spaces or control characters; got \"{req.RedirectTo}\"" });
-            var (ok, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo, DateTimeOffset.UtcNow, ct);
-            return ok ? Results.NoContent() : Results.BadRequest(new { error });
+            var (added, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo, DateTimeOffset.UtcNow, ct);
+            // Two different failures used to arrive as the same 400. A rejected
+            // input and a storage failure are not the same event: one is fixed
+            // by editing the request, the other by fixing the database, and a
+            // 400 tells the operator to do the first while the block they asked
+            // for is not in effect.
+            return added switch
+            {
+                BlockStore.AddResult.Ok => Results.NoContent(),
+                BlockStore.AddResult.InvalidInput => Results.BadRequest(new { error }),
+                _ => StorageUnavailable(error!)
+            };
         });
 
         // Provenance is part of the delete, not an afterthought: "clear the
@@ -107,7 +117,14 @@ internal static class AdminEndpoints
             if (!TryParseSource(source, out var parsed)) return BadSource(source);
             if (parsed is null && string.IsNullOrWhiteSpace(key))
                 return Results.BadRequest(new { error = "refusing to delete every block: pass source=operator|engine or key=..." });
-            var n = await store.DeleteAsync(parsed, key, ct);
+            var (result, n) = await store.DeleteAsync(parsed, key, ct);
+            // {"deleted":0} is a fact about the list, so it may only be said
+            // when the delete actually ran. Measured on the shipped image with
+            // the block table gone: 200 {"deleted":0} for a list that held two
+            // operator blocks — indistinguishable from "there was nothing to
+            // remove", which is how an operator stops trusting the count.
+            if (result == BlockStore.DeleteResult.StorageFailure)
+                return StorageUnavailable("the block list could not be read or written: NOTHING was deleted");
             return Results.Ok(new { deleted = n });
         });
 
@@ -190,7 +207,14 @@ internal static class AdminEndpoints
             // The toggle is a policy change, never a data change: switching
             // automatic banning off must leave every row — manual or engine —
             // exactly where it was.
-            await policy.SaveAsync(overrides, ct);
+            // SaveAsync says whether the row landed. Its answer used to be
+            // thrown away and the endpoint answered 200 with the policy body
+            // regardless, so a policy change the storage refused — the mode
+            // toggle, a threshold, the geo lists — read as done. The body even
+            // showed the old values, which an operator could only notice by
+            // reading the answer they had just asked for.
+            if (!await policy.SaveAsync(overrides, ct))
+                return StorageUnavailable("the policy could not be written: the change is NOT in effect");
             // The policy lives inside the snapshot the guard reads, so saving
             // it without refreshing the snapshot would leave the toggle
             // appearing to work in the API and not on the wire.
@@ -474,6 +498,15 @@ internal static class AdminEndpoints
 
     private static IResult BadSource(string? source)
         => Results.BadRequest(new { error = $"source must be operator|engine|all; got \"{source}\"" });
+
+    /// <summary>
+    /// The answer for "the storage could not do this". 503, not 400: the
+    /// request was fine. 503, not 200: nothing happened. The body keeps the
+    /// <c>error</c> shape the console already renders, so the operator sees the
+    /// sentence rather than an empty 5xx.
+    /// </summary>
+    private static IResult StorageUnavailable(string error)
+        => Results.Json(new { error }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static bool FixedTimeEquals(string a, string b)
     {
