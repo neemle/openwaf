@@ -29,7 +29,17 @@ internal sealed record StreakDto(
     string? LastCountryCode,
     DateTimeOffset LastSeenAt);
 
-internal sealed record AllowDto(long Id, string Match, string? Note, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt);
+internal sealed record AllowDto(
+    long Id,
+    string Match,
+    string? Note,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? ExpiresAt,
+    /// <summary>What the engine will answer for this match right now. The
+    /// expiry is a column; this is the decision made from it, and the two
+    /// disagree the moment a row ages — which is the whole reason the row is
+    /// not the answer.</summary>
+    bool Live);
 
 internal sealed record NewAllowRequest(string Match, string? Note, int? ExpiresInMinutes);
 

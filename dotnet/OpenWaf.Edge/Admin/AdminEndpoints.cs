@@ -128,8 +128,41 @@ internal static class AdminEndpoints
             return Results.Ok(new { deleted = n });
         });
 
-        group.MapGet("/allow", async (OpenWafDbContext db, CancellationToken ct) =>
-            Results.Ok(await db.AllowEntries.AsNoTracking().OrderBy(a => a.Match).ToListAsync(ct)));
+        // The exemption listing, with the two things the shipped image left out.
+        // Measured there (openwaf:c28, the head tree): one entry added for one
+        // minute against an operator block let its address through at 03:58:20
+        // (502 from the upstream) and was obeyed no more at 03:59:38 (301, the
+        // block back) — yet at 03:59:39 GET /admin-api/allow still listed the
+        // row with no liveness field and /admin-api/state still counted it. The
+        // operator's table said "exempted" a minute after the edge stopped
+        // honouring it. And with 1101 rows the listing answered 130,386 bytes
+        // with no X-Total-Count and no X-Truncated, ignoring ?limit=10,
+        // ?offset=1000, ?limit=0 and ?limit=100000 alike. Expired rows are
+        // never pruned — retention ages out observations, engine bans and
+        // alerts, and an operator's own rows are not the machine's to delete —
+        // so the dead ones are only ever removable if they can be seen.
+        group.MapGet("/allow", async (bool? live, int? limit, int? offset,
+            OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryPaging(limit, offset, AllowListDefaultLimit, AllowListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var now = DateTimeOffset.UtcNow;
+            // Same shape as the block listing: live by default, live=false means
+            // "do not filter", because "who is exempt" and "what rows exist"
+            // are different questions and the page has to be able to ask both.
+            var liveOnly = live ?? true;
+            var rows = await FilterAllow(db.AllowEntries.AsNoTracking(), liveOnly, now)
+                .OrderBy(a => a.Match).ThenBy(a => a.Id)
+                .Skip(skip).Take(take)
+                .Select(a => new AllowDto(a.Id, a.Match, a.Note, a.CreatedAt, a.ExpiresAt,
+                    a.ExpiresAt == null || a.ExpiresAt > now))
+                .ToListAsync(ct);
+            var total = await FilterAllow(db.AllowEntries.AsNoTracking(), liveOnly, now).CountAsync(ct);
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            return Results.Ok(rows);
+        });
 
         group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
         {
@@ -358,7 +391,12 @@ internal static class AdminEndpoints
             supportsCity = geo.Info?.SupportsCity ?? false
         }));
 
-        group.MapGet("/state", (EdgeStateStore state, StreakTracker tracker) => Results.Ok(new
+        group.MapGet("/state", (EdgeStateStore state, StreakTracker tracker) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var allowLive = state.Current.AllowEntries.Count(a => a.IsLive(now));
+            var allowExpired = state.Current.AllowEntries.Count - allowLive;
+            return Results.Ok(new
         {
             snapshotAgeSeconds = Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
             // The age without the TTL it is measured against is half a number. On
@@ -370,13 +408,23 @@ internal static class AdminEndpoints
             trackedSources = tracker.TrackedCount,
             operatorBlocks = state.Current.OperatorBlocks.Count,
             engineBans = state.Current.EngineBans.Count,
-            allowEntries = state.Current.AllowEntries.Count,
+            // The count of exemptions the engine is honouring, not the count of
+            // rows. Measured on the shipped image: one minute after the edge
+            // stopped obeying an allow entry (the request went from 502 back to
+            // 301), this number still said 1 and the listing still showed the
+            // row. Expired rows are kept on purpose — they are the operator's
+            // own writes — so they are counted separately rather than hidden.
+            allowEntries = allowLive,
+            allowEntriesExpired = allowExpired,
             mode = state.Current.Policy.Mode.ToString()
-        }));
+            });
+        });
 
         return app;
     }
 
+    private const int AllowListDefaultLimit = 500;
+    private const int AllowListMaxLimit = 2000;
     private const int ReadListDefaultLimit = 100;
     private const int ReadListMaxLimit = 1000;
     private const int StreakListDefaultLimit = 50;
@@ -409,6 +457,16 @@ internal static class AdminEndpoints
         error = $"code must be a two-letter ISO country code; got \"{raw}\"";
         return false;
     }
+
+    /// <summary>
+    /// The one predicate that says whether an allow row is in force, written once
+    /// so the listing, the count behind X-Total-Count and the number in /state
+    /// cannot drift apart. AllowEntry.IsLive is the engine's own answer; this is
+    /// the same rule in the form EF can translate.
+    /// </summary>
+    private static IQueryable<OpenWaf.Domain.Security.AllowEntry> FilterAllow(
+        IQueryable<OpenWaf.Domain.Security.AllowEntry> query, bool liveOnly, DateTimeOffset now)
+        => liveOnly ? query.Where(a => a.ExpiresAt == null || a.ExpiresAt > now) : query;
 
     private static bool TryPaging(int? limit, int? offset, int defaultLimit, int maxLimit,
         out int take, out int skip, out string? error)

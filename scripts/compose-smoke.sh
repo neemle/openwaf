@@ -166,6 +166,21 @@ check 'operator block survives the clear' '301' "$(code -H "$(xff "$OFFICE")" "$
 echo '- allowlist outranks the operator block'
 admin -X POST -H 'Content-Type: application/json' -d "{\"match\":\"$OFFICE\",\"note\":\"smoke\"}" "$EDGE/admin-api/allow" >/dev/null
 check 'allowlisted source gets through' '404' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"
+# The exemption listing was the one listing with no ceiling and no liveness.
+# Measured on the shipped image: 1101 rows came back in 130,386 bytes with no
+# X-Total-Count and no X-Truncated, ?limit=10 / ?offset=1000 / ?limit=0 /
+# ?limit=100000 each returned all 1101, and a row whose minute had passed was
+# printed as an exemption the edge still honoured (it was not — that address had
+# gone back to 301 a minute earlier). The row is not the answer, so the answer
+# now travels with it.
+check 'the allow listing says how many rows there are' 'yes' \
+  "$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/allow" | grep -qi '^x-total-count:' && echo yes || echo no)"
+check 'the allow listing marks the entry live' '1' \
+  "$(admin "$EDGE/admin-api/allow" | jcount "b['match']=='$OFFICE' and b['live']")"
+check 'the allow listing refuses a limit nobody meant' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/allow?limit=0")"
+check 'and names the parameter it is refusing' 'limit must be 1..2000; got 0' \
+  "$(admin "$EDGE/admin-api/allow?limit=0" | jval error)"
 ALLOW_ID=$(admin "$EDGE/admin-api/allow" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)
 admin -X DELETE "$EDGE/admin-api/allow/$ALLOW_ID" >/dev/null
 check 'block returns when the allow entry goes' '301' "$(code -H "$(xff "$OFFICE")" "$EDGE/any/path")"

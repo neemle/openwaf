@@ -208,7 +208,7 @@ async function load() {
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       apiRaw('/admin-api/observations?limit=25'), apiRaw('/admin-api/streaks'),
       apiRaw('/admin-api/countries/summary'), apiRaw('/admin-api/countries'),
-      apiRaw('/admin-api/allow'), apiRaw('/admin-api/alerts?limit=25'),
+      apiRaw('/admin-api/allow?live=false&limit=500'), apiRaw('/admin-api/alerts?limit=25'),
       apiRaw('/admin-api/geo')
     ]);
     // The core read decides whether there is anything to draw. When the admin
@@ -245,7 +245,12 @@ async function load() {
       '<span class="pill">tracked ' + esc(state.trackedSources) + '</span> ' +
       '<span class="pill">engine bans ' + esc(state.engineBans) + '</span> ' +
       '<span class="pill">operator blocks ' + esc(state.operatorBlocks) + '</span> ' +
-      '<span class="pill">allow entries ' + esc(state.allowEntries) + '</span>' +
+      // Live exemptions, not rows: the pill used to count rows, which is how a
+      // page could say "allow entries 1" about an exemption the edge had
+      // already stopped honouring.
+      '<span class="pill">allow entries ' + esc(state.allowEntries)
+        + (Number(state.allowEntriesExpired) > 0 ? ' live · ' + esc(state.allowEntriesExpired) + ' expired' : '')
+        + '</span>' +
       // Which geo database this edge is actually enforcing on, and how old it is.
       // The pin ages with the image and a named volume is seeded once, so "which
       // one am I running" is a question an operator can only answer from here.
@@ -263,13 +268,24 @@ async function load() {
       { v: (b.lastStatusCode || '') + ' ' + (b.lastPath || ''), n: true },
       { h: '<button data-act="delblock" data-k="' + esc(b.sourceKey) + '">delete</button>' }
     ])).join('') || row([{ v: 'none' }]);
+    // The row is not the answer. An allow entry with an expiry stops being
+    // obeyed the moment it ages — measured on the shipped image: the exempted
+    // address went 502 (through) at 03:58:20 and back to 301 (blocked) at
+    // 03:59:38 — while this table kept printing the row as if it still meant
+    // something, and nothing prunes those rows. So the cell carries the
+    // engine's verdict, not just the column.
+    const allowExpired = (allow || []).filter((a) => a.live === false).length;
     el('allow').tBodies[0].innerHTML = (allow || []).map((a) => row([
       { v: a.match }, { v: a.note },
-      { v: (a.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
+      { v: a.live === false
+        ? (a.expiresAt || '').replace('T', ' ').slice(0, 19) + ' — EXPIRED, the edge no longer honours it'
+        : (a.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
       { h: '<button data-act="delallow" data-k="' + esc(a.id) + '">remove</button>' }
     ])).join('') || row([{ v: 'none — everything not blocked is allowed' }]);
     el('allownote').textContent = (allow || []).length
       ? 'an allow entry outranks every ban, engine or operator — it is the "my customer is locked out" control'
+        + (allowRes.truncated ? ' · showing ' + allow.length + ' of ' + allowRes.total + ' rows' : '')
+        + (allowExpired ? ' · ' + allowExpired + ' EXPIRED: those rows no longer exempt anyone' : '')
       : 'nothing allowlisted';
     el('obs').tBodies[0].innerHTML = (obs || []).map((o) => row([
       { v: o.sourceKey }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },

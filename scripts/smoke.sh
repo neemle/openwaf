@@ -104,6 +104,18 @@ check 'the blocked office address gets through' 404 \
   "$(code -H "X-Forwarded-For: $OFFICER" "$(from anything)")"
 check 'the scanner outside that range stays banned' 403 \
   "$(code -H "X-Forwarded-For: $SCANNER" "$(from anything)")"
+# The exemption listing used to be the only listing with no ceiling: every paging
+# parameter was ignored and the response said nothing about how many rows there
+# were. Measured on the shipped image: 1101 rows, 130,386 bytes, no X-Total-Count,
+# and ?limit=10 answered all 1101.
+check 'the allow listing says how many rows there are' yes \
+  "$(curl -s -D- -o /dev/null -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/allow" | grep -qi '^x-total-count:' && echo yes || echo no)"
+check 'the allow listing refuses a limit nobody meant' 400 \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?limit=0")"
+check 'a page of one is a page of one' 1 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/allow?limit=1" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
 
 echo '- expiry and clearing'
 sleep 7

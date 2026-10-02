@@ -22,6 +22,9 @@ const SEED_ERROR = process.env.SEED_ERROR || '';
 // person reading this page.
 const SEED_MARKUP_PATH = process.env.SEED_MARKUP_PATH || '';
 const SEED_MARKUP_BLOCK = process.env.SEED_MARKUP_BLOCK || '';
+// An allow entry the seed wrote a minute ago, with a one-minute TTL. The edge
+// stopped honouring it; the row is still in the table.
+const SEED_EXPIRED_CIDR = process.env.SEED_EXPIRED_CIDR || '';
 
 let chromium;
 try {
@@ -74,6 +77,20 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
 
   const summary = (await page.textContent('#summary')).replace(/\s+/g, ' ').trim();
   const cells = (sel) => page.$$eval(sel, (rows) => rows.map((tr) => [...tr.children].map((td) => td.textContent)));
+  // The allow table can hold several rows at once, so a delete has to be aimed at
+  // one of them: "click the first remove button" deletes whatever the server
+  // happened to sort first, which is not the row this assertion is about.
+  const removeAllow = async (match) => {
+    await page.evaluate((m) => {
+      const tr = [...document.querySelectorAll('#allow tbody tr')]
+        .find((r) => r.children[0].textContent === m);
+      const b = tr && tr.querySelector('button[data-act="delallow"]');
+      if (b) b.click();
+    }, match);
+    await page.waitForFunction(
+      (m) => ![...document.querySelectorAll('#allow tbody tr')].some((r) => r.children[0].textContent === m),
+      match, { timeout: 15000 }).catch(() => {});
+  };
   const streakRows = await cells('#streaks tbody tr');
   const blockRows = await cells('#blocks tbody tr');
   const obsRows = await page.$$eval('#obs tbody tr', (r) => r.length);
@@ -244,10 +261,7 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     allowRows.some((r) => r[0] === WRITE_CIDR && /console gate/.test(r[1] || '') && /\d{4}-\d{2}-\d{2}/.test(r[2] || '')),
     JSON.stringify(allowRows.map((r) => [r[0], r[2]])));
 
-  await page.click(`#allow tbody button[data-act="delallow"]`);
-  await page.waitForFunction(
-    (cidr) => ![...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
-    WRITE_CIDR, { timeout: 15000 }).catch(() => {});
+  await removeAllow(WRITE_CIDR);
   check('the allow entry can be removed from the page too',
     (await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))).indexOf(WRITE_CIDR) === -1,
     JSON.stringify(await page.$$eval('#allow tbody tr', (r) => r.map((tr) => tr.children[0].textContent))));
@@ -278,10 +292,35 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('leaving the TTL empty is still the way to ask for never',
     neverRows.some((r) => r[0] === WRITE_CIDR && /never/.test(r[2] || '')),
     JSON.stringify(neverRows.map((r) => [r[0], r[2]])));
-  await page.click('#allow tbody button[data-act="delallow"]');
+  await removeAllow(WRITE_CIDR);
+
+  // The state the page used to get wrong: an allow entry with an expiry stops
+  // being obeyed the moment it ages, and the row outlives it — nothing prunes an
+  // operator's own rows, and the API cannot be asked for an expiry in the past.
+  // Measured on the shipped image: the exempted address answered 502 (through)
+  // at 03:58:20 and 301 (blocked again) at 03:59:38, while GET /admin-api/allow
+  // at 03:59:39 still printed the row with no liveness field and /admin-api/state
+  // still counted it. So the table said "exempted" a minute after the edge
+  // stopped honouring it. The seed wrote SEED_EXPIRED_CIDR a minute ago.
+  await page.fill('#allowMatch', WRITE_CIDR);
+  await page.fill('#allowNote', 'console gate: still live');
+  await page.fill('#allowTtl', '60');
+  await page.click('#addAllow');
   await page.waitForFunction(
-    (cidr) => ![...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
+    (cidr) => [...document.querySelectorAll('#allow tbody tr')].some((tr) => tr.children[0].textContent === cidr),
     WRITE_CIDR, { timeout: 15000 }).catch(() => {});
+  const liveAndDead = await cells('#allow tbody tr');
+  check('a live allow entry is listed with no expired marker',
+    liveAndDead.some((r) => r[0] === WRITE_CIDR && !/EXPIRED/i.test(r[2] || '')),
+    JSON.stringify(liveAndDead.map((r) => [r[0], r[2]])));
+  check('an expired allow entry is still listed, and says the edge no longer honours it',
+    liveAndDead.some((r) => r[0] === SEED_EXPIRED_CIDR && /EXPIRED/.test(r[2] || '')),
+    JSON.stringify(liveAndDead.map((r) => [r[0], r[2]])));
+  const allowNote = (await page.textContent('#allownote')).replace(/\s+/g, ' ').trim();
+  check('and the line under the table counts the dead rows rather than hiding them',
+    /EXPIRED/.test(allowNote), JSON.stringify(allowNote));
+  await removeAllow(SEED_EXPIRED_CIDR);
+  await removeAllow(WRITE_CIDR);
 
   // The failure mode worth asserting on a write form is the quiet one: the
   // operator believes they blocked an address and did not. A typo in the field

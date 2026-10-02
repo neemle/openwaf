@@ -22,7 +22,13 @@ SEED_BLOCK=203.0.113.77
 # `compose down`, so a fixed address here would let last week's alert satisfy the
 # assertion. A fresh one makes the check about this run.
 SEED_ERROR="203.0.113.$(( 140 + RANDOM % 60 ))"
-export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR SEED_MARKUP_PATH SEED_MARKUP_BLOCK
+# An allow entry whose minute has passed by the time the page is driven. Seeded
+# before the two waits this script already pays, so it costs no extra second and
+# produces the state the shipped image printed as a live exemption: the row is
+# still in the table, the edge stopped honouring it a minute ago. Chosen per run,
+# so a leftover row in the data volume cannot satisfy the assertion.
+SEED_EXPIRED_CIDR="203.0.113.$(( 240 + RANDOM % 10 ))/32"
+export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR SEED_MARKUP_PATH SEED_MARKUP_BLOCK SEED_EXPIRED_CIDR
 
 admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
 
@@ -33,7 +39,9 @@ cleanup() {
   # The page can write allow entries. The gate removes the one it added, but if
   # it failed before that step the entry would outlive the run inside the data
   # volume and quietly change the next run — so clear them here too.
-  for id in $(admin "$EDGE/admin-api/allow" | tr ',' '\n' | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); do
+  # live=false: the default listing hides the expired rows, and an expired row
+  # left in the volume quietly changes what the next run's table shows.
+  for id in $(admin "$EDGE/admin-api/allow?live=false&limit=2000" | tr ',' '\n' | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); do
     admin -X DELETE "$EDGE/admin-api/allow/$id" >/dev/null 2>&1
   done
   # The gate sets a US country rule and removes it again. PUT allowed=true would
@@ -58,6 +66,13 @@ done
 # the same TTL the multi-instance measurement is about.
 admin -X PUT -H 'Content-Type: application/json' \
   -d '{"mode":"Enforce","geo":"Off","streakThreshold":3,"trustProxyHeaders":true}' "$EDGE/admin-api/policy" >/dev/null
+# The expiring exemption is seeded here, ahead of the waits below, so it has aged
+# out by the time the page is driven without adding a second to the gate. The API
+# cannot be asked for an expiry in the past — expiresInMinutes is 1..5,256,000 —
+# so waiting is the only honest way to produce this state.
+admin -X POST -H 'Content-Type: application/json' \
+  -d "{\"match\":\"$SEED_EXPIRED_CIDR\",\"note\":\"console gate: expired exemption\",\"expiresInMinutes\":1}" \
+  "$EDGE/admin-api/allow" >/dev/null
 sleep 31
 
 echo '- seeding what the page must show'
@@ -102,8 +117,8 @@ if [ "${SEED_ONLY:-0}" = 1 ]; then
   # page in a browser image), so it cannot inherit these values. Writing them out
   # is what keeps the alert assertion honest: SEED_ERROR is chosen per run, and an
   # empty one on the driver side would silently weaken the check to "any alert".
-  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\nSEED_MARKUP_PATH=%s\nSEED_MARKUP_BLOCK=%s\n' \
-    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" "$SEED_MARKUP_PATH" "$SEED_MARKUP_BLOCK" > "${SEED_FILE:-console-seed.env}"
+  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\nSEED_MARKUP_PATH=%s\nSEED_MARKUP_BLOCK=%s\nSEED_EXPIRED_CIDR=%s\n' \
+    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" "$SEED_MARKUP_PATH" "$SEED_MARKUP_BLOCK" "$SEED_EXPIRED_CIDR" > "${SEED_FILE:-console-seed.env}"
   echo "- SEED_ONLY=1: stack is up and seeded at $EDGE; seed values in ${SEED_FILE:-console-seed.env}"
   trap - EXIT
   exit 0
