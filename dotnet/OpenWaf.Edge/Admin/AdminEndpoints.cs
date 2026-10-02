@@ -71,7 +71,7 @@ internal static class AdminEndpoints
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source", "live")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
             if (!TryParseSource(source, out var wanted)) return BadSource(source);
             if (!TryPaging(limit, offset, BlockStore.ListDefaultLimit, BlockStore.ListMaxLimit,
                     out var take, out var skip, out var pagingError))
@@ -86,8 +86,9 @@ internal static class AdminEndpoints
             return Results.Ok(rows.Select(r => r.ToDto(now)));
         });
 
-        group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, CancellationToken ct) =>
+        group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new { error = "ip is required" });
             if (!EntryLimits.NoteOk(req.Reason))
                 return Results.BadRequest(new { error = $"reason must be at most {EntryLimits.NoteMaxLength} characters; got {req.Reason!.Length}" });
@@ -113,8 +114,9 @@ internal static class AdminEndpoints
 
         // Provenance is part of the delete, not an afterthought: "clear the
         // automatic bans" must never be able to erase an operator's list.
-        group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, CancellationToken ct) =>
+        group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown, "source", "key")) return Results.BadRequest(new { error = unknown });
             if (!TryParseSource(source, out var parsed)) return BadSource(source);
             if (parsed is null && string.IsNullOrWhiteSpace(key))
                 return Results.BadRequest(new { error = "refusing to delete every block: pass source=operator|engine or key=..." });
@@ -145,7 +147,7 @@ internal static class AdminEndpoints
         group.MapGet("/allow", async (bool? live, int? limit, int? offset,
             OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "live")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
             if (!TryPaging(limit, offset, AllowListDefaultLimit, AllowListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
@@ -166,8 +168,9 @@ internal static class AdminEndpoints
             return Results.Ok(rows);
         });
 
-        group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (string.IsNullOrWhiteSpace(req.Match) || !IsValidMatch(req.Match))
                 return Results.BadRequest(new { error = "match must be an address or CIDR" });
 
@@ -192,8 +195,9 @@ internal static class AdminEndpoints
             return Results.NoContent();
         });
 
-        group.MapDelete("/allow/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        group.MapDelete("/allow/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var n = await db.AllowEntries.Where(a => a.Id == id).ExecuteDeleteAsync(ct);
             await state.InvalidateAsync(ct);
             // The country-rule delete names the row it could not find. This one
@@ -213,14 +217,16 @@ internal static class AdminEndpoints
         // the first look like the second for the whole life of the process.
         group.MapGet("/policy", (EdgePolicyProvider policy, HttpContext ctx) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             ctx.Response.Headers["X-Policy-Reload-Failures"] = policy.ReloadFailures.ToString();
             ctx.Response.Headers["X-Policy-Last-Read"] =
                 policy.LastReloadSuccessAt?.ToString("O") ?? "never";
             return Results.Ok(ToDto(policy.Current));
         });
 
-        group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state, CancellationToken ct) =>
+        group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var overrides = new Dictionary<string, string?>();
             if (req.Mode is not null)
             {
@@ -278,7 +284,7 @@ internal static class AdminEndpoints
         group.MapGet("/observations", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "limit", "offset")) return Results.BadRequest(new { error = unknown });
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
@@ -315,7 +321,7 @@ internal static class AdminEndpoints
         // threshold of 3 produced no ban at all.
         group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset")) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
             var policy = policyProvider.Current;
             if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
@@ -347,7 +353,7 @@ internal static class AdminEndpoints
         group.MapGet("/alerts", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "limit", "offset")) return Results.BadRequest(new { error = unknown });
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
@@ -369,11 +375,19 @@ internal static class AdminEndpoints
             return Results.Ok(rows);
         });
 
-        group.MapGet("/countries", async (OpenWafDbContext db, CancellationToken ct) =>
-            Results.Ok(await db.CountryRules.AsNoTracking().OrderBy(c => c.Code).ToListAsync(ct)));
-
-        group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        group.MapGet("/countries", async (OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
+            // This listing has no paging, and used to answer 200 with every row
+            // while pretending not to see ?limit=. Refusing the parameter is the
+            // honest half: the table is bounded by the number of countries an
+            // operator can write, so paging is not the fix — saying so is.
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            return Results.Ok(await db.CountryRules.AsNoTracking().OrderBy(c => c.Code).ToListAsync(ct));
+        });
+
+        group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "allowed")) return Results.BadRequest(new { error = unknown });
             if (!TryCountryCode(code, out var normalized, out var codeError))
                 return Results.BadRequest(new { error = codeError });
             var row = await db.CountryRules.FindAsync([normalized], ct);
@@ -389,8 +403,9 @@ internal static class AdminEndpoints
         // remove one at all, which is what made a mistyped code permanent — the
         // console gate's own comment used to read "a country rule cannot be
         // deleted, only overwritten".
-        group.MapDelete("/countries/{code}", async (string code, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        group.MapDelete("/countries/{code}", async (string code, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (!TryCountryCode(code, out var normalized, out var codeError))
                 return Results.BadRequest(new { error = codeError });
             var row = await db.CountryRules.FindAsync([normalized], ct);
@@ -404,8 +419,9 @@ internal static class AdminEndpoints
         // What the console's country table reads: the sources the edge has
         // actually seen, counted from the observation aggregates rather than from
         // a request log (there isn't one). A read, not new decision logic.
-        group.MapGet("/countries/summary", async (OpenWafDbContext db, CancellationToken ct) =>
+        group.MapGet("/countries/summary", async (OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             // Anonymous projection, and the sort happens after translation: the
             // record-constructor form compiles and then fails at query time with
             // "could not be translated" (found by a test).
@@ -417,17 +433,22 @@ internal static class AdminEndpoints
             return Results.Ok(rows.OrderByDescending(r => r.Sources));
         });
 
-        group.MapGet("/geo", (IGeoIpLookup geo) => Results.Ok(new
+        group.MapGet("/geo", (IGeoIpLookup geo, HttpContext ctx) =>
         {
-            loaded = geo.IsLoaded,
-            database = geo.Info?.DatabaseType,
-            builtAt = geo.Info?.BuildDate,
-            ageDays = geo.Info?.Age is { } age ? Math.Round(age.TotalDays, 1) : (double?)null,
-            supportsCity = geo.Info?.SupportsCity ?? false
-        }));
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            return Results.Ok(new
+            {
+                loaded = geo.IsLoaded,
+                database = geo.Info?.DatabaseType,
+                builtAt = geo.Info?.BuildDate,
+                ageDays = geo.Info?.Age is { } age ? Math.Round(age.TotalDays, 1) : (double?)null,
+                supportsCity = geo.Info?.SupportsCity ?? false
+            });
+        });
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker, DurabilityHealth durability, BlockStore blockStore) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker, DurabilityHealth durability, BlockStore blockStore, HttpContext ctx) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
             var allowLive = state.Current.AllowEntries.Count(a => a.IsLive(now));
             var allowExpired = state.Current.AllowEntries.Count - allowLive;
@@ -571,9 +592,25 @@ internal static class AdminEndpoints
     /// the same shape as the bug OPEN-23 found one level up, where an unknown
     /// `?source=` VALUE meant "operator".
     ///
-    /// `allowed` names the extra parameters beyond limit/offset that this
-    /// endpoint understands; the caller passes them so the refusal can list the
-    /// truth for that endpoint rather than a project-wide guess.
+    /// The write endpoints are the half that mattered. Measured on the shipped
+    /// image right after the GET guard landed: POST /blocks?zzz=1 answered 204
+    /// and wrote the ban, PUT /policy?zzz=1 answered 200 and changed the policy,
+    /// PUT /countries/DE?allowed=true&zzz=1 answered 204, DELETE
+    /// /blocks?key=…&zzz=1 answered 200 {"deleted":1}, and GET /countries?limit=2
+    /// returned every row. Same request shape, two answers depending on the
+    /// verb — and the silent half was the one that changes state, where a
+    /// misspelled scoping parameter acts with a wider scope than the caller
+    /// meant. The refusal also runs before any state change, so a rejected write
+    /// cannot half-happen.
+    ///
+    /// `allowed` is the whole parameter surface of THAT endpoint, written out by
+    /// the caller, and the base set is only `token`. Assuming limit/offset for
+    /// every endpoint is the same bug one level down: measured on the image that
+    /// already carried the GET guard, `GET /admin-api/countries?limit=2` answered
+    /// 200 with all 3 rows, because that listing has no paging to honour and a
+    /// guard that guesses the surface accepts a parameter the endpoint never
+    /// implemented. A refusal that lists the truth for the endpoint is only true
+    /// if the guard knows the truth for the endpoint.
     /// </summary>
     private static bool TryKnownQuery(HttpContext ctx, out string? error, params string[] allowed)
     {
@@ -583,7 +620,7 @@ internal static class AdminEndpoints
         // know the whole surface refuses a request that works, which is a worse
         // bug than the one it prevents: three existing integration tests call
         // /admin-api/blocks?token=… and were right to.
-        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "limit", "offset", "token" };
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "token" };
         foreach (var extra in allowed) known.Add(extra);
         error = null;
         foreach (var key in ctx.Request.Query.Keys)

@@ -357,6 +357,44 @@ check 'the alert listing refuses it the same way' 'yes' \
 check 'while the parameters the endpoint really does honour still work' '200' \
   "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/blocks?live=false&source=engine&limit=500")"
 
+echo '- a write refuses a parameter it never implemented, before it changes anything'
+# The query guard landed on the read endpoints first, and the image that carried
+# it then answered the same request two ways depending on the verb. Measured on
+# that image: POST /admin-api/blocks?zzz=1 answered 204 and wrote the ban, PUT
+# /admin-api/policy?zzz=1 answered 200 and changed the policy, DELETE
+# /admin-api/blocks?key=...&zzz=1 answered 200 {"deleted":1}, and GET
+# /admin-api/countries?limit=2 answered 200 with every row. That last one is the
+# same bug one level down: the guard assumed limit/offset were always legal, and
+# this listing has no paging to honour, so the parameter was accepted, dropped
+# and answered with the whole table. The silent half was the half that changes
+# state — a mistyped scoping parameter on a write acts with a wider scope than
+# the caller meant.
+WRITE_SRC=203.0.113.251
+POLICY_BEFORE=$(admin "$EDGE/admin-api/policy" | jval streakThreshold)
+printf '  info the policy this edge is enforcing before the refused write: streakThreshold=%s\n' "$POLICY_BEFORE"
+check 'a write refuses a query parameter it never implemented' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X POST -H 'Content-Type: application/json' \
+      -d "{\"ip\":\"$WRITE_SRC\"}" "$EDGE/admin-api/blocks?zzz=1")"
+check 'and the ban it refused was never written' '0' \
+  "$(admin "$EDGE/admin-api/blocks?source=operator" | jcount "b['sourceKey']=='$WRITE_SRC'")"
+check 'the same write with no unknown parameter is served' '204' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X POST -H 'Content-Type: application/json' \
+      -d "{\"ip\":\"$WRITE_SRC\"}" "$EDGE/admin-api/blocks")"
+check 'a delete whose scope is misspelled is refused, not run' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X DELETE \
+      "$EDGE/admin-api/blocks?key=$WRITE_SRC&src=operator")"
+check 'and the row it was asked to remove is still there' '1' \
+  "$(admin "$EDGE/admin-api/blocks?source=operator" | jcount "b['sourceKey']=='$WRITE_SRC'")"
+code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X PUT -H 'Content-Type: application/json' \
+  -d '{"streakThreshold":7}' "$EDGE/admin-api/policy?zzz=1" >/dev/null
+POLICY_AFTER=$(admin "$EDGE/admin-api/policy" | jval streakThreshold)
+check 'a policy write with an unknown parameter changes nothing' "$POLICY_BEFORE" "$POLICY_AFTER"
+check 'a listing with no paging refuses the paging it never implemented' 'yes' \
+  "$(admin "$EDGE/admin-api/countries?limit=2" | grep -qi "unknown query parameter 'limit'" && echo yes || echo no)"
+check 'the curl-friendly ?token= still works on a write' '200' \
+  "$(code "$EDGE/admin-api/blocks?token=$OPENWAF_ADMIN_TOKEN&source=operator")"
+admin -X DELETE "$EDGE/admin-api/blocks?source=operator" >/dev/null
+
 echo '- a pillar that stops reading its table says so'
 # Measured on the shipped image before this was fixed: with policy_settings
 # dropped out from under a running edge, GET /admin-api/policy kept answering the
