@@ -33,7 +33,10 @@
 # rehearsal); later rehearsals were not re-timed, so that number is quoted as
 # measured once, not as current. So every gate this file runs has a Linux
 # number. What it does not have is a runner: the repository has no remote, so
-# this file has never executed on GitHub.
+# this file has never executed on GitHub. And the Linux numbers are as of
+# 8fba844: the rehearsal has not been re-run since, so a suite count quoted
+# above (126/73/39) is one behind the tree at the head of this file, where the
+# host run measured 128 unit, 89 integration and 42 console assertions.
 
 name: ci
 
