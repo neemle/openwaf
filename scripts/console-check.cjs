@@ -173,6 +173,15 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   // whatever a visitor asked for and the reason on a block is a form field, so
   // the assertion is not "the page looks fine" — it is "nothing from the API
   // became an element, and the markup is still visible as text".
+  // A seed the driver was never given is not a pass — it is an assertion that did
+  // not run. Measured on this head: with SEED_MARKUP_PATH and SEED_MARKUP_BLOCK
+  // unset the driver prints 65 ok lines instead of 69, zero failures, and "all
+  // assertions passed". The escaping invariant this gate exists for is simply
+  // gone, and the summary line cannot tell that from a gate that ran. So the
+  // absence is named, and the count moves: 69 -> 70.
+  check('the markup seeds the escaping invariant needs were given to the driver',
+    SEED_MARKUP_PATH !== '' && SEED_MARKUP_BLOCK !== '',
+    `SEED_MARKUP_PATH=${JSON.stringify(SEED_MARKUP_PATH)} SEED_MARKUP_BLOCK=${JSON.stringify(SEED_MARKUP_BLOCK)}`);
   if (SEED_MARKUP_PATH) {
     const decoded = decodeURIComponent(SEED_MARKUP_PATH);
     const title = await page.title();

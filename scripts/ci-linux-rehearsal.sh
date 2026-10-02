@@ -179,6 +179,13 @@ if [ "$STAGE" = all ] || [ "$STAGE" = console ]; then
       # Empty here would make the expired-exemption assertion look at '' and fail,
       # which is the right outcome but the wrong reason, so it is named instead.
       [ -n "$SEED_EXPIRED_CIDR" ] || { echo 'console stage: no SEED_EXPIRED_CIDR in console-seed.env' >&2; console_status=1; }
+      # The escaping invariant is guarded inside the driver by these two values.
+      # Measured: unset, the driver prints 65 ok lines instead of 69, zero
+      # failures and "all assertions passed" — the invariant is gone and the
+      # summary line cannot tell. The driver now names it; the harness names it
+      # too, because a stage that silently drops four assertions is not a pass.
+      [ -n "$SEED_MARKUP_PATH" ]  || { echo 'console stage: no SEED_MARKUP_PATH in console-seed.env' >&2; console_status=1; }
+      [ -n "$SEED_MARKUP_BLOCK" ] || { echo 'console stage: no SEED_MARKUP_BLOCK in console-seed.env' >&2; console_status=1; }
     fi
 
     if [ "$console_status" -eq 0 ]; then
