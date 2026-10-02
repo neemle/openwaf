@@ -25,18 +25,18 @@
 # scripts/ci-linux-rehearsal.sh runs the gates in containers. Source gates
 # (restore, build, unit, integration, smoke) in mcr.microsoft.com/dotnet/sdk:10.0
 # - Ubuntu 24.04.5, SDK 10.0.401 resolving the pinned global.json: unit 128/128,
-# integration 99/99, smoke 19/19, first try (at fc90f50). Compose gate in docker:cli against
-# the host daemon: 43/43 on Linux. Console gate in
+# integration 113/113, smoke 22/22, first try (at c97c7a1). Compose gate in docker:cli against
+# the host daemon: 47/47 on Linux. Console gate in
 # mcr.microsoft.com/playwright:v1.63.0-noble - the stack seeded by docker:cli,
-# the same console-check.cjs driving it in a real Linux Chromium: 44/44. The
+# the same console-check.cjs driving it in a real Linux Chromium: 50/50. The
 # only wall clock ever measured for the source job is 1:02.81 cold (first
 # rehearsal); later rehearsals were not re-timed, so that number is quoted as
 # measured once, not as current. So every gate this file runs has a Linux
 # number. What it does not have is a runner: the repository has no remote, so
 # this file has never executed on GitHub. It has been executed by a local
 # Actions-compatible runner (nektos/act 0.2.89, catthehacker/ubuntu:act-latest)
-# at fc90f50: 5 jobs succeeded, 0 failed - lint, source (128/128, 99/99, smoke
-# 19/0), image (261 MB, compose smoke 43/0), console (44 assertions, screenshot
+# at c97c7a1: 5 jobs succeeded, 0 failed - lint, source (128/128, 113/113, smoke
+# 22/0), image (261 MB, compose smoke 47/0), console (50 assertions, screenshot
 # artifact) and freshness (pin 2026-10 = newest 2026-10).
 
 name: ci
