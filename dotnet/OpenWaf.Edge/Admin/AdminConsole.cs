@@ -279,7 +279,12 @@ async function load() {
       { v: allowed.has(c.code) ? (allowed.get(c.code) ? 'allowed' : 'denied') : '—' },
       { h: '<button data-act="country" data-k="' + esc(c.code) + '" data-allowed="'
         + (allowed.has(c.code) && allowed.get(c.code) ? 'false' : 'true') + '">'
-        + (allowed.has(c.code) && allowed.get(c.code) ? 'deny' : 'allow') + '</button>' }
+        + (allowed.has(c.code) && allowed.get(c.code) ? 'deny' : 'allow') + '</button>'
+        // Flipping a rule to "allowed" leaves the row behind; removing it is the
+        // only way the table stops claiming a country has a rule at all.
+        + (allowed.has(c.code)
+          ? ' <button data-act="countrydel" data-k="' + esc(c.code) + '">remove rule</button>'
+          : '') }
     ])).join('') || row([{ v: 'none' }]);
     note('refreshed ' + new Date().toLocaleTimeString(), false);
   } catch (e) { /* note() already said why */ }
@@ -354,6 +359,9 @@ document.addEventListener('click', async (e) => {
     } else if (b.dataset.act === 'country') {
       await api('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
       note('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'), false);
+    } else if (b.dataset.act === 'countrydel') {
+      await api('/admin-api/countries/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      note('country rule ' + b.dataset.k + ' removed', false);
     }
     load();
   } catch (err) { /* note() already said why */ }

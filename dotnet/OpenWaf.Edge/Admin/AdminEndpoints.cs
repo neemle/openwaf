@@ -276,11 +276,28 @@ internal static class AdminEndpoints
 
         group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
         {
-            code = code.Trim().ToUpperInvariant();
-            if (code.Length != 2) return Results.BadRequest(new { error = "code must be a two-letter ISO country code" });
-            var row = await db.CountryRules.FindAsync([code], ct);
-            if (row is null) db.CountryRules.Add(new CountryRule { Code = code, IsAllowed = allowed, UpdatedAt = DateTimeOffset.UtcNow });
+            if (!TryCountryCode(code, out var normalized, out var codeError))
+                return Results.BadRequest(new { error = codeError });
+            var row = await db.CountryRules.FindAsync([normalized], ct);
+            if (row is null) db.CountryRules.Add(new CountryRule { Code = normalized, IsAllowed = allowed, UpdatedAt = DateTimeOffset.UtcNow });
             else { row.IsAllowed = allowed; row.UpdatedAt = DateTimeOffset.UtcNow; }
+            await db.SaveChangesAsync(ct);
+            await state.InvalidateAsync(ct);
+            return Results.NoContent();
+        });
+
+        // A country rule cannot be un-set by writing the other way: the only way
+        // to stop enforcing one is to remove it. Until now there was no way to
+        // remove one at all, which is what made a mistyped code permanent — the
+        // console gate's own comment used to read "a country rule cannot be
+        // deleted, only overwritten".
+        group.MapDelete("/countries/{code}", async (string code, OpenWafDbContext db, EdgeStateStore state, CancellationToken ct) =>
+        {
+            if (!TryCountryCode(code, out var normalized, out var codeError))
+                return Results.BadRequest(new { error = codeError });
+            var row = await db.CountryRules.FindAsync([normalized], ct);
+            if (row is null) return Results.NotFound(new { error = $"no country rule for \"{normalized}\"" });
+            db.CountryRules.Remove(row);
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
             return Results.NoContent();
@@ -345,6 +362,24 @@ internal static class AdminEndpoints
     /// refused by name, and every capped listing now carries X-Total-Count and
     /// X-Truncated plus an offset that reaches the rest.
     /// </summary>
+    /// <summary>
+    /// A country rule is matched against the two-letter code the geo database
+    /// returns, so a code made of any other two characters can never match
+    /// anything. The shipped image only checked the length: PUT
+    /// /admin-api/countries/12?allowed=false answered 204, GET /countries listed
+    /// "12: denied", and a source from the busiest country still got through —
+    /// the operator's table said a country was denied while the engine enforced
+    /// nothing. And there was no DELETE, so the row was permanent.
+    /// </summary>
+    private static bool TryCountryCode(string? raw, out string code, out string? error)
+    {
+        code = (raw ?? string.Empty).Trim().ToUpperInvariant();
+        error = null;
+        if (code.Length == 2 && char.IsAsciiLetter(code[0]) && char.IsAsciiLetter(code[1])) return true;
+        error = $"code must be a two-letter ISO country code; got \"{raw}\"";
+        return false;
+    }
+
     private static bool TryPaging(int? limit, int? offset, int defaultLimit, int maxLimit,
         out int take, out int skip, out string? error)
     {

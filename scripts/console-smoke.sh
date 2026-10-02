@@ -36,11 +36,11 @@ cleanup() {
   for id in $(admin "$EDGE/admin-api/allow" | tr ',' '\n' | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); do
     admin -X DELETE "$EDGE/admin-api/allow/$id" >/dev/null 2>&1
   done
-  # A country rule set by the gate cannot be deleted, only overwritten: the API
-  # has PUT /countries/{code}?allowed= and no DELETE. The gate puts US back to
-  # allowed=true, so the residue is a row that means "not denied", not a policy
-  # change — but it is residue, and the row outlives `compose down` because it
-  # lives in the data volume.
+  # The gate sets a US country rule and removes it again. PUT allowed=true would
+  # leave a row behind that only says "not denied"; DELETE /countries/{code} takes
+  # the rule out, which matters because the row lives in the data volume and
+  # outlives `compose down`.
+  admin -X DELETE "$EDGE/admin-api/countries/US" >/dev/null 2>&1
   [ "${KEEP_UP:-0}" = 1 ] || docker compose down >/dev/null 2>&1
 }
 trap cleanup EXIT

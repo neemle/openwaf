@@ -300,21 +300,49 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     !rowsAfterBad.some((r) => r[0] === 'not-an-ip'), JSON.stringify(rowsAfterBad.map((r) => r[0])));
 
   // The country rule toggle is the one control here that changes policy for
-  // everyone, so the gate turns it and turns it back. There is no DELETE for a
-  // country rule — PUT allowed=true is as close to "back to how it was" as the
-  // API gets, and the row stays behind; worth knowing when reading the table.
+  // everyone, so the gate turns it and turns it back, and then removes it: PUT
+  // allowed=true leaves a row behind, and only DELETE takes the rule out.
   const ruleOf = async (code) => page.$$eval('#countries tbody tr',
-    (rows, c) => { const r = rows.find((tr) => tr.children[0].textContent === c); return r ? r.children[4].textContent : 'no row'; }, 'US');
+    (rows, c) => { const r = rows.find((tr) => tr.children[0].textContent === c); return r ? r.children[4].textContent : 'no row'; }, code);
+  const waitRule = (code, want) => page.waitForFunction((a) => {
+    const rows = document.querySelectorAll('#countries tbody tr');
+    for (const tr of rows) {
+      if (tr.children[0].textContent === a.c) return tr.children[4].textContent === a.w;
+    }
+    return a.w === '—';
+  }, { c: code, w: want }, { timeout: 15000 }).catch(() => {});
+  const REMOVE_SEL = '#countries tbody button[data-act="countrydel"][data-k="US"]';
+  const hasRemove = () => page.$(REMOVE_SEL).then((h) => h !== null);
+
+  // Start from no rule at all. The gate used to depend on whatever a previous
+  // run left in the data volume: with a US rule already present the first click
+  // denied the country, and with a fresh volume it allowed it, so the old
+  // assertion only ever passed on residue.
+  if (await hasRemove()) {
+    await page.click(REMOVE_SEL);
+    await waitRule('US', '—');
+  }
   const before = await ruleOf('US');
   await page.click('#countries tbody button[data-act="country"][data-k="US"]');
-  await page.waitForFunction(() => /denied/.test(document.querySelector('#countries tbody') ? document.querySelector('#countries tbody').textContent : ''), null, { timeout: 15000 }).catch(() => {});
-  const denied = await ruleOf('US');
+  await waitRule('US', 'allowed');
+  const first = await ruleOf('US');
   await page.click('#countries tbody button[data-act="country"][data-k="US"]');
-  await page.waitForFunction(() => /allowed/.test(document.querySelector('#countries tbody') ? document.querySelector('#countries tbody').textContent : ''), null, { timeout: 15000 }).catch(() => {});
-  const restored = await ruleOf('US');
-  check('a country rule can be set from the page and put back',
-    denied === 'denied' && restored === 'allowed' && before !== 'denied',
-    `before ${before} → ${denied} → ${restored}`);
+  await waitRule('US', 'denied');
+  const second = await ruleOf('US');
+  check('a country rule can be written from the page and toggled both ways',
+    before === '—' && first === 'allowed' && second === 'denied',
+    `before ${before} → ${first} → ${second}`);
+
+  // Setting a rule back to "allowed" is not the same as having no rule: the row
+  // stays in the table and claims a policy that does nothing. The page has to be
+  // able to take it out.
+  check('a rule row offers removal only when a rule actually exists', await hasRemove(), REMOVE_SEL);
+  await page.click(REMOVE_SEL);
+  await waitRule('US', '—');
+  const afterRemove = await ruleOf('US');
+  check('a country rule can be removed from the page, not only flipped to allowed',
+    afterRemove === '—' && !(await hasRemove()),
+    `rule cell after remove: ${afterRemove}, remove button gone: ${!(await hasRemove())}`);
 
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
