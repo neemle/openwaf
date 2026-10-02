@@ -71,6 +71,7 @@ internal static class AdminEndpoints
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown, "source", "live")) return Results.BadRequest(new { error = unknown });
             if (!TryParseSource(source, out var wanted)) return BadSource(source);
             if (!TryPaging(limit, offset, BlockStore.ListDefaultLimit, BlockStore.ListMaxLimit,
                     out var take, out var skip, out var pagingError))
@@ -144,6 +145,7 @@ internal static class AdminEndpoints
         group.MapGet("/allow", async (bool? live, int? limit, int? offset,
             OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown, "live")) return Results.BadRequest(new { error = unknown });
             if (!TryPaging(limit, offset, AllowListDefaultLimit, AllowListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
@@ -273,13 +275,25 @@ internal static class AdminEndpoints
             return Results.Ok(ToDto(policy.Current));
         });
 
-        group.MapGet("/observations", async (OpenWafDbContext db, int? limit, int? offset,
+        group.MapGet("/observations", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new { error = unknown });
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
-            var rows = await db.Observations.AsNoTracking()
+            // ?source= is the operator's "tell me about this one address" question,
+            // and the total has to answer the same question. Counting the whole
+            // table while showing one source's rows would put a 16 next to a
+            // single row and make X-Truncated claim a cut that never happened.
+            var query = db.Observations.AsNoTracking();
+            if (source is not null)
+            {
+                if (string.IsNullOrWhiteSpace(source))
+                    return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+                query = query.Where(o => o.SourceKey == source);
+            }
+            var rows = await query
                 .OrderByDescending(o => o.LastSeenAt)
                 .Skip(skip)
                 .Take(take)
@@ -287,7 +301,7 @@ internal static class AdminEndpoints
                     o.TotalRefusals, o.TotalServerErrorStreak, o.LastStatusCode, o.LastPath,
                     o.LastCountryCode, o.LastCity))
                 .ToListAsync(ct);
-            var total = await db.Observations.CountAsync(ct);
+            var total = await query.CountAsync(ct);
             ctx.Response.Headers["X-Total-Count"] = total.ToString();
             ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
             return Results.Ok(rows);
@@ -301,6 +315,7 @@ internal static class AdminEndpoints
         // threshold of 3 produced no ban at all.
         group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
             var policy = policyProvider.Current;
             if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
@@ -329,18 +344,26 @@ internal static class AdminEndpoints
             });
         });
 
-        group.MapGet("/alerts", async (OpenWafDbContext db, int? limit, int? offset,
+        group.MapGet("/alerts", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
+            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new { error = unknown });
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
-            var rows = await db.Alerts.AsNoTracking()
+            var query = db.Alerts.AsNoTracking();
+            if (source is not null)
+            {
+                if (string.IsNullOrWhiteSpace(source))
+                    return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+                query = query.Where(a => a.SourceKey == source);
+            }
+            var rows = await query
                 .OrderByDescending(a => a.CreatedAt)
                 .Skip(skip)
                 .Take(take)
                 .ToListAsync(ct);
-            var total = await db.Alerts.CountAsync(ct);
+            var total = await query.CountAsync(ct);
             ctx.Response.Headers["X-Total-Count"] = total.ToString();
             ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
             return Results.Ok(rows);
@@ -526,6 +549,48 @@ internal static class AdminEndpoints
     private static IQueryable<OpenWaf.Domain.Security.AllowEntry> FilterAllow(
         IQueryable<OpenWaf.Domain.Security.AllowEntry> query, bool liveOnly, DateTimeOffset now)
         => liveOnly ? query.Where(a => a.ExpiresAt == null || a.ExpiresAt > now) : query;
+
+    /// <summary>
+    /// Does this endpoint know the query parameters it was sent?
+    ///
+    /// Measured on the shipped image before this existed: `GET
+    /// /admin-api/observations?source=203.0.113.11` answered 200 with every row
+    /// in the table and `X-Total-Count: 16` — the filter was not applied, not
+    /// refused, just absent, so an operator investigating one address was shown
+    /// fifteen other addresses and a total that matched them. The same held for
+    /// `?src=`, `?zzz=` and any other spelling on every list endpoint: minimal
+    /// APIs bind the parameters they know and drop the rest without a trace.
+    /// A parameter this endpoint has never heard of is now an answer that says
+    /// so and names what it does accept, because a silently dropped filter is
+    /// the same shape as the bug OPEN-23 found one level up, where an unknown
+    /// `?source=` VALUE meant "operator".
+    ///
+    /// `allowed` names the extra parameters beyond limit/offset that this
+    /// endpoint understands; the caller passes them so the refusal can list the
+    /// truth for that endpoint rather than a project-wide guess.
+    /// </summary>
+    private static bool TryKnownQuery(HttpContext ctx, out string? error, params string[] allowed)
+    {
+        // `token` is not a handler parameter — the admin auth layer reads it out
+        // of the query string, and OPEN-16 ruled that the curl-friendly form
+        // stays supported while the console never uses it. A guard that does not
+        // know the whole surface refuses a request that works, which is a worse
+        // bug than the one it prevents: three existing integration tests call
+        // /admin-api/blocks?token=… and were right to.
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "limit", "offset", "token" };
+        foreach (var extra in allowed) known.Add(extra);
+        error = null;
+        foreach (var key in ctx.Request.Query.Keys)
+        {
+            if (!known.Contains(key))
+            {
+                var accepts = string.Join(", ", known.OrderBy(k => k, StringComparer.Ordinal));
+                error = $"unknown query parameter '{key}'; this endpoint accepts {accepts}";
+                return false;
+            }
+        }
+        return true;
+    }
 
     private static bool TryPaging(int? limit, int? offset, int defaultLimit, int maxLimit,
         out int take, out int skip, out string? error)

@@ -322,6 +322,41 @@ else
   FAIL=$((FAIL+1)); printf '  FAIL %-54s no country resolved for %s\n' 'geo pillar' "$GEO_IP"
 fi
 
+echo '- a filter nobody implemented is refused, and the one that is filters'
+# Measured on the shipped image before this scene existed: with 16 recorded
+# sources, GET /admin-api/observations?source=203.0.113.11 answered 200 with all
+# 16 rows over 16 different addresses and X-Total-Count: 16. The filter was not
+# applied and not refused — it was absent, because minimal APIs bind the
+# parameters a handler declares and drop the rest. ?src= did the same. An
+# operator investigating one address was handed fifteen other addresses and a
+# total that matched those fifteen.
+code -H "$(xff 203.0.113.250)" "$EDGE/filter-me" >/dev/null
+FILTER_ROWS=0
+for _ in $(seq 1 12); do
+  FILTER_ROWS=$(admin "$EDGE/admin-api/observations?limit=1000&source=203.0.113.250" \
+    | jcount "b['sourceKey']=='203.0.113.250'")
+  [ "${FILTER_ROWS:-0}" != "0" ] && break
+  sleep 3
+done
+printf '  info rows the source filter returns for a source this run just created: %s\n' "$FILTER_ROWS"
+check 'the source filter returns the source it was asked for' '1' "$FILTER_ROWS"
+check 'and no other source' '0' \
+  "$(admin "$EDGE/admin-api/observations?limit=1000&source=203.0.113.250" | jcount "b['sourceKey']!='203.0.113.250'")"
+check 'the total counts the filtered set, not the table' 'X-Total-Count: 1' \
+  "$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/observations?limit=1000&source=203.0.113.250" \
+    | grep -i '^x-total-count:' | tr -d '\r')"
+check 'a parameter this endpoint has never heard of is refused, by name' 'yes' \
+  "$(admin "$EDGE/admin-api/observations?limit=1000&zzz=1" | grep -qi "unknown query parameter 'zzz'" && echo yes || echo no)"
+check 'and so is a near miss of the parameter that does work' 'yes' \
+  "$(admin "$EDGE/admin-api/observations?limit=1000&src=203.0.113.250" | grep -qi "unknown query parameter 'src'" && echo yes || echo no)"
+check 'the alert listing refuses it the same way' 'yes' \
+  "$(admin "$EDGE/admin-api/alerts?limit=1000&zzz=1" | grep -qi "unknown query parameter 'zzz'" && echo yes || echo no)"
+# The guard is only worth having if it never fires on a parameter the endpoint
+# really does honour — the console calls this one with live/source/limit every
+# page load, and a refusal there would be a worse bug than the one prevented.
+check 'while the parameters the endpoint really does honour still work' '200' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/blocks?live=false&source=engine&limit=500")"
+
 echo '- a pillar that stops reading its table says so'
 # Measured on the shipped image before this was fixed: with policy_settings
 # dropped out from under a running edge, GET /admin-api/policy kept answering the
