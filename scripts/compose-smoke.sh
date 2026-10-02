@@ -393,9 +393,15 @@ TOTAL_AFTER=$(hdr -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/obse
   | grep -i '^x-total-count:' | tr -d '\r' | awk '{print $2}')
 printf '  info X-Total-Count across the break: %s -> %s (three new sources saw, none stored)\n' "$TOTAL_BEFORE" "$TOTAL_AFTER"
 check 'the listing still answers with the count it had before the break' "$TOTAL_BEFORE" "$TOTAL_AFTER"
-check 'readiness names the write pillar that is failing' '503' "$(code "$EDGE/readyz")"
-check 'the failure it names is the real reason, not an EF wrapper' 'yes' \
+check 'the failure it reports is the real reason, not an EF wrapper' 'yes' \
   "$(admin "$EDGE/admin-api/state" | jval observationLastWriteError | grep -qi 'durable write blocked' && echo yes || echo no)"
+# Reporting-path failures are stated, not gated. The first version of this gate
+# asserted 503 here, and the boundary moved after measuring what that cost: one
+# lost alert left /readyz at 503 for two idle minutes with the write path already
+# healthy, because an alert pillar only writes when an alert happens to be
+# raised. An orchestrator would have pulled a working edge out of rotation over a
+# reporting side-channel. The enforcement-path failure below is the one that gates.
+check 'a reporting-path write failure does not make the edge unready' '200' "$(code "$EDGE/readyz")"
 sidecar <<'PYSQL'
 import sqlite3
 c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
@@ -412,22 +418,70 @@ for _ in $(seq 1 12); do
 done
 check 'the observation pillar heals on its next successful write' '0' \
   "$(admin "$EDGE/admin-api/state" | jval observationWriteFailures)"
-# Readiness does not come back yet, and that is the semantics being asserted: a
-# counter clears only on a successful write of its own pillar, so the alert
-# pillar — which has had nothing to write since the break — keeps the edge
-# unready. A gauge that reset on any write would have said "ready" here while
-# the alerting pillar had still not produced a single row.
-check 'readiness still refuses until the alert pillar writes again' '503' "$(code "$EDGE/readyz")"
+# The alert pillar has still written nothing since the break, so its counter
+# stays exactly where it was: a counter clears on evidence, not on the clock. It
+# is reported for as long as it is unproven, and it does not gate.
+check 'an unproven alert pillar stays reported without gating readiness' '200' "$(code "$EDGE/readyz")"
 # Twelve 502s from a fresh source: the alerting threshold this run set is 3,
 # and the escalation alerts at 3 and 6, so this is enough to raise one for sure.
 for i in $(seq 1 12); do code -H "$(xff 203.0.113.230)" "$EDGE/boom" >/dev/null; done
-for _ in $(seq 1 12); do
+check 'the alert counter clears once an alert is actually written' '0' \
+  "$(admin "$EDGE/admin-api/state" | jval alertWriteFailures)"
+
+echo '- a ban that cannot be written is not enforced, and says so'
+# The one durable write on the enforcement path. Measured on the shipped image
+# with writes to block_entries aborted and reads left working: five refusals from
+# one source at a threshold of 3 answered 404 five times, no ban reached storage
+# or /state, /readyz said ready, and the log said "concurrent ban on
+# 203.0.113.12; keeping the winner" four times over an inner "SQLite Error 19:
+# 'gate: ban write blocked'". Nothing was in force, and the only sentence about
+# it in the log said the opposite.
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+for op in ("INSERT", "UPDATE"):
+    c.execute(f'CREATE TRIGGER "gate_block_entries_{op}" BEFORE {op} ON "block_entries" '
+              "BEGIN SELECT RAISE(ABORT, 'gate: ban write blocked'); END")
+print("triggers:", [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")])
+PYSQL
+BAN_SRC=203.0.113.241
+# Counted before and after, not in total: an earlier scene in this same run may
+# legitimately have produced a race line, and a total would blame this scene for
+# it.
+RACES_BEFORE=$(docker compose logs edge 2>/dev/null | grep -c 'concurrent ban on')
+BAN_CODES=""
+for i in $(seq 1 5); do BAN_CODES="$BAN_CODES $(code -H "$(xff "$BAN_SRC")" "$EDGE/unbanned-$i")"; done
+printf '  info answers from a scanner at threshold 3 while ban writes are blocked:%s\n' "$BAN_CODES"
+check 'the scanner is never banned while the ban write fails' '404 404 404 404 404' "${BAN_CODES# }"
+check 'and no engine ban for it reached storage' 'yes' \
+  "$(admin "$EDGE/admin-api/blocks?source=engine" | jcount "b['sourceKey']=='$BAN_SRC'" | awk '{exit ($1+0==0)?0:1}' && echo yes || echo no)"
+check 'the state counts the ban write that failed' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | jval banWriteFailures | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
+check 'and says how many bans were never written' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | jval bansNotWritten | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
+check 'readiness names the ban writes, because this is the enforcement path' '503' "$(code "$EDGE/readyz")"
+check 'the reason it quotes is the storage error, not a concurrency race' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | jval banLastWriteError | grep -qi 'ban write blocked' && echo yes || echo no)"
+RACES_AFTER=$(docker compose logs edge 2>/dev/null | grep -c 'concurrent ban on')
+printf '  info lines calling a ban write a race, before/after this scene: %s/%s\n' "$RACES_BEFORE" "$RACES_AFTER"
+check 'the log no longer calls a storage failure a race' "$RACES_BEFORE" "$RACES_AFTER"
+check 'and the log says what actually happened' 'yes' \
+  "$(docker compose logs edge 2>/dev/null | grep -qi 'could not persist a ban for' && echo yes || echo no)"
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+for r in list(c.execute("SELECT name FROM sqlite_master WHERE type='trigger'")):
+    c.execute(f'DROP TRIGGER "{r[0]}"')
+print("triggers after cleanup:", c.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0])
+PYSQL
+for i in $(seq 1 3); do code -H "$(xff "$BAN_SRC")" "$EDGE/retried-$i" >/dev/null; done
+for _ in $(seq 1 10); do
   [ "$(code "$EDGE/readyz")" = "200" ] && break
   sleep 3
 done
-check 'and readiness returns once every failing pillar has written again' '200' "$(code "$EDGE/readyz")"
-check 'the rows the edge sees now land again' 'yes' \
-  "$([ "$(admin "$EDGE/admin-api/state" | jval alertWriteFailures)" = "0" ] && echo yes || echo no)"
+check 'the ban lands on a later refusal once the write path heals' 'yes' \
+  "$(admin "$EDGE/admin-api/blocks?source=engine" | jcount "b['sourceKey']=='$BAN_SRC'" | awk '{exit ($1+0>=1)?0:1}' && echo yes || echo no)"
+check 'and readiness returns on that write, not on a timer' '200' "$(code "$EDGE/readyz")"
 
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"

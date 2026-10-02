@@ -115,10 +115,12 @@ public sealed class WriteFailureVisibilityTests
             $"/state did not say how many rows were lost: {state}");
         Assert.Contains("gate: durable write blocked", state.GetProperty("observationLastWriteError").GetString());
 
-        var (status, text) = await ReadyzAsync(f);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
-        Assert.Contains("streak history is not being persisted", text);
-        Assert.Contains("rows lost", text);
+        // Reported, not gating. The first version of this code made a failed
+        // observation write an unready edge; that was the wrong boundary, and the
+        // measurement that moved it is in BanWriteFailureTests and in Program.cs:
+        // the enforcement path gates, the reporting path is stated in numbers.
+        var (status, _) = await ReadyzAsync(f);
+        Assert.Equal(HttpStatusCode.OK, status);
     }
 
     [Fact]
@@ -167,9 +169,14 @@ public sealed class WriteFailureVisibilityTests
             $"/state did not count the lost alert: {state}");
         Assert.True(state.GetProperty("alertsLost").GetInt64() >= 1, $"/state: {state}");
 
-        var (status, text) = await ReadyzAsync(f);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
-        Assert.Contains("alerts are not being persisted", text);
+        // A lost alert is an operator-facing hole in the reporting path, not a
+        // reason to stop serving traffic: an alert pillar writes only when an
+        // alert happens to be raised, so gating on it turns one transient failure
+        // into an edge that is unready until the next alert. Measured: with the
+        // gate in place, one lost alert left /readyz at 503 for two idle minutes
+        // after the write path was already healthy again.
+        var (status, _) = await ReadyzAsync(f);
+        Assert.Equal(HttpStatusCode.OK, status);
 
         // And the alert listing itself still looks fine — that is the whole
         // reason the counter has to exist.
@@ -181,23 +188,24 @@ public sealed class WriteFailureVisibilityTests
     }
 
     [Fact]
-    public async Task A_write_that_succeeds_clears_the_counters_and_readiness_comes_back()
+    public async Task A_write_that_succeeds_clears_the_counters_that_report_the_loss()
     {
         await using var f = new EdgeFixture();
         await f.SendAsync(f.Client, "/heal", "203.0.113.31");
         await BlockWrites(f, "source_observations");
         Assert.Equal(0, await Flush(f));
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await ReadyzAsync(f)).Status);
+        // The reporting pillar is counted and does not gate; the gate belongs to
+        // the enforcement path (BanWriteFailureTests).
+        Assert.Equal(HttpStatusCode.OK, (await ReadyzAsync(f)).Status);
+        Assert.True((await StateAsync(f)).GetProperty("observationWriteFailures").GetInt32() >= 1);
 
         await UnblockWrites(f);
-        // A fresh source, not the same one: the writer stamps its
-        // last-written-at before it attempts the write, so the row it lost is
-        // not retried until that source is due again a write interval later
-        // (ObservationWriteInterval, 30 s by default). That is the write
-        // amplification bound doing its job, and it is why EntriesLost is
-        // cumulative rather than a gauge.
-        await f.SendAsync(f.Client, "/healed", "203.0.113.32");
-        Assert.True(await Flush(f) >= 1, "the recovery flush wrote nothing");
+        // No new source: while the pillar has an outstanding failure every flush
+        // re-attempts every tracked source, so the row the failed flush was
+        // carrying lands on the next one. The write-amplification bound protects
+        // against load, not against retries — the flush rate is unchanged and the
+        // source count is already capped by the LRU bound on the map.
+        Assert.True(await Flush(f) >= 1, "the recovery flush did not retry the source it had lost");
 
         var state = await StateAsync(f);
         Assert.Equal(0, state.GetProperty("observationWriteFailures").GetInt32());

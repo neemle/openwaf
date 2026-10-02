@@ -516,6 +516,9 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
         snapshotAgeSeconds: 0.4, snapshotTtlSeconds: 30, snapshotStale: false,
         snapshotRefreshFailures: 0, snapshotLastRefreshError: null,
         policyReloadFailures: 0, policyLastReadAt: '2026-10-02T05:12:07.0000000+00:00',
+        banWriteFailures: 2, bansNotWritten: 2,
+        banLastWriteError: 'gate: ban write blocked',
+        banLastWriteAt: '2026-10-02T05:11:40.0000000+00:00',
         observationWriteFailures: 3, observationsLost: 4,
         observationLastWriteError: 'gate: durable write blocked',
         observationLastWriteAt: '2026-10-02T05:11:52.0000000+00:00',
@@ -546,6 +549,12 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       !!writePill && /observations not persisted/.test(writePill.text)
         && /4 rows lost/.test(writePill.text) && /alerts not persisted/.test(writePill.text)
         && /warn/.test(writePill.cls),
+      JSON.stringify(writePill));
+    // The enforcement-path failure gets named separately, because it is the one
+    // that also makes the edge unready: a ban that never reached storage is not
+    // enforced by this edge either.
+    check('and the page names bans that were never written, apart from the reporting losses',
+      !!writePill && /bans not written ×2 \(2 not enforced\)/.test(writePill.text),
       JSON.stringify(writePill));
     check('and it is shown as a write failure, not folded into the snapshot pill',
       !!snapshotPill && !/warn/.test(snapshotPill.cls) && !/not persisted/.test(snapshotPill.text)

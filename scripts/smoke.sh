@@ -147,10 +147,10 @@ check 'the policy answer carries its provenance header' 0 \
 # counters exist even in a clean run, where they read 0 0 0. A surface that
 # answers "0" for a field it never publishes is indistinguishable from one that
 # publishes it and means it, which is why the keys are asserted too.
-check 'the state counts writes it could not persist, and there are none' '0 0 0' \
-  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["observationWriteFailures"], d["alertWriteFailures"], d["retentionPruneFailures"])')"
+check 'the state counts writes it could not persist, and there are none' '0 0 0 0' \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["banWriteFailures"], d["observationWriteFailures"], d["alertWriteFailures"], d["retentionPruneFailures"])')"
 check 'and it carries what was lost and when a write last landed' True \
-  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(all(k in d for k in ("observationsLost","alertsLost","observationLastWriteAt","alertLastWriteAt","retentionLastPruneAt")))')"
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(all(k in d for k in ("bansNotWritten","banLastWriteAt","observationsLost","alertsLost","observationLastWriteAt","alertLastWriteAt","retentionLastPruneAt")))')"
 check 'readiness is ready while the write path is healthy' 200 \
   "$(code "http://127.0.0.1:$EDGE_PORT/readyz")"
 check 'switching the engine off is accepted' Off \

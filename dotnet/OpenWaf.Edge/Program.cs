@@ -139,22 +139,35 @@ app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePoli
         // time. A failed read keeps a stale value; a failed write loses a row
         // that no later request can bring back, and the operator's listings
         // quietly stop being the set the edge actually saw.
-        var observations = durability.Get(DurabilityHealth.Observations);
-        if (observations.Failures > 0)
+        // The engine's ban writes are the one write on the enforcement path, and
+        // they gate. A ban that never reaches storage is enforced by nobody: the
+        // guard decides from the snapshot, and the snapshot is built from
+        // storage. Measured on the shipped image with writes to block_entries
+        // aborted: five refusals from one source at a threshold of 3 answered
+        // 404 five times, the ban appeared neither in storage nor in /state,
+        // /readyz answered 200, and the log called the failure a concurrency
+        // race four times over.
+        var bans = durability.Get(DurabilityHealth.Bans);
+        if (bans.Failures > 0)
             return Results.Problem(
-                detail: $"the streak history is not being persisted: {observations.Failures} consecutive failed "
-                        + $"writes, {observations.EntriesLost} source rows lost (last error: "
-                        + $"{observations.LastError}); the observation listings are missing sources this edge "
-                        + $"saw, and the last write that succeeded was "
-                        + $"{observations.LastSuccessAt?.ToString("O") ?? "never"}",
+                detail: $"engine bans are not being persisted: {bans.Failures} consecutive failed ban writes, "
+                        + $"{bans.EntriesLost} bans never written (last error: {bans.LastError}); this edge is "
+                        + $"not enforcing them and no other edge sharing the database can see them",
                 statusCode: StatusCodes.Status503ServiceUnavailable);
-        var alerts = durability.Get(DurabilityHealth.Alerts);
-        if (alerts.Failures > 0)
-            return Results.Problem(
-                detail: $"alerts are not being persisted: {alerts.Failures} consecutive failed writes, "
-                        + $"{alerts.EntriesLost} alerts lost (last error: {alerts.LastError}); the alerting "
-                        + $"pillar is not reaching the operator, so a failing upstream is invisible",
-                statusCode: StatusCodes.Status503ServiceUnavailable);
+
+        // The reporting pillars — observations, alerts, retention — are counted
+        // and reported on /admin-api/state and on the console, and deliberately
+        // do NOT gate readiness. This revises the first version of this code, and
+        // the measurement that forced the revision: with writes to edge_alerts
+        // aborted, one lost alert left alertWriteFailures at 3 and /readyz at
+        // 503; the triggers were then removed and the stand left idle for 120 s,
+        // and it answered 503 the whole time with the write path healthy. An
+        // alert pillar writes only when an alert happens to be raised, so "not
+        // yet proven healthy" had become "unready forever", and an orchestrator
+        // would have pulled a working edge out of rotation over a reporting
+        // side-channel. Losing observations and alerts is an operator problem the
+        // console now states in numbers; it is not a reason to stop serving
+        // traffic. The counters stay on /admin-api/state either way.
 
         // Retention is counted and reported on /admin-api/state, and is
         // deliberately NOT a readiness failure. A prune that cannot run keeps

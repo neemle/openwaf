@@ -454,6 +454,12 @@ internal static class AdminEndpoints
             // "flush failed, 4 entries dropped" plus two "could not persist".
             // EntriesLost is cumulative on purpose: a dropped row is not
             // recovered by a later successful write.
+            // The enforcement-path write, counted separately because it gates
+            // readiness, unlike the reporting pillars below it.
+            banWriteFailures = durability.Get(DurabilityHealth.Bans).Failures,
+            bansNotWritten = durability.Get(DurabilityHealth.Bans).EntriesLost,
+            banLastWriteError = durability.Get(DurabilityHealth.Bans).LastError,
+            banLastWriteAt = durability.Get(DurabilityHealth.Bans).LastSuccessAt,
             observationWriteFailures = durability.Get(DurabilityHealth.Observations).Failures,
             observationsLost = durability.Get(DurabilityHealth.Observations).EntriesLost,
             observationLastWriteError = durability.Get(DurabilityHealth.Observations).LastError,

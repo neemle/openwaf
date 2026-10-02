@@ -25,17 +25,20 @@ public sealed class BlockStore
     /// send the next request while the previous one's ban is still landing.</summary>
     private readonly SemaphoreSlim _banGate = new(1, 1);
     private readonly EdgePolicyProvider _policy;
+    private readonly DurabilityHealth _health;
     private readonly ILogger<BlockStore> _log;
 
     public BlockStore(
         IServiceScopeFactory scopeFactory,
         EdgeStateStore state,
         EdgePolicyProvider policy,
+        DurabilityHealth health,
         ILogger<BlockStore> log)
     {
         _scopeFactory = scopeFactory;
         _state = state;
         _policy = policy;
+        _health = health;
         _log = log;
     }
 
@@ -97,27 +100,81 @@ public sealed class BlockStore
             existing.LastRegion = streak.LastRegion;
 
             await db.SaveChangesAsync(ct);
+            // Clears the counter only when a ban actually reached storage, so
+            // readiness comes back on evidence rather than on the passage of
+            // time.
+            _health.RecordSuccess(DurabilityHealth.Bans, 1);
             await _state.InvalidateAsync(ct);
             return existing;
         }
         catch (DbUpdateException ex)
         {
-            // Still possible across processes — two edges sharing one database.
-            // The winner's row is the one that matters; the loser's evidence is
-            // already in the observation stream.
-            _log.LogWarning(ex, "BlockStore: concurrent ban on {Key}; keeping the winner.", streak.SourceKey);
+            // Two opposite failures arrive here, and the shipped image called
+            // both of them the benign one. The benign one is the cross-process
+            // race the unique index exists to settle: the winner's row is in
+            // storage, the ban is in force, this edge has nothing to do. The
+            // other one is storage failing, and it was measured being reported
+            // as a race — with writes to block_entries aborted by a SQLite
+            // trigger, five refusals from one source at a threshold of 3
+            // answered 404 five times, no ban ever reached storage (engine bans
+            // stayed at 1), /readyz answered 200, and the log said "concurrent
+            // ban on 203.0.113.12; keeping the winner" four times while the
+            // inner exception was SQLite Error 19: 'gate: ban write blocked'.
+            //
+            // Storage itself is the discriminator: re-read the row. A live row
+            // for this source and provenance means somebody won the race; no
+            // row — or a read that cannot run either — means the write never
+            // happened and the ban is not in force anywhere.
+            if (await HasLiveEngineBanAsync(streak.SourceKey, now, ct))
+            {
+                _log.LogWarning(ex, "BlockStore: concurrent ban on {Key}; keeping the winner.", streak.SourceKey);
+                return null;
+            }
+
+            _health.RecordFailure(DurabilityHealth.Bans, ex, 1);
+            _log.LogWarning(ex,
+                "BlockStore: could not persist a ban for {Key}. This edge is NOT enforcing it — enforcement "
+                + "reads the snapshot, and the snapshot is built from storage — so no edge is. The next refusal "
+                + "from this source retries the write.", streak.SourceKey);
             return null;
         }
         catch (Exception ex)
         {
             // A ban that could not be written must not take the request down.
             // The streak is still in memory, so the next refusal retries.
-            _log.LogWarning(ex, "BlockStore: could not persist a ban for {Key}.", streak.SourceKey);
+            _health.RecordFailure(DurabilityHealth.Bans, ex, 1);
+            _log.LogWarning(ex,
+                "BlockStore: could not persist a ban for {Key}. This edge is NOT enforcing it — enforcement "
+                + "reads the snapshot, and the snapshot is built from storage — so no edge is. The next refusal "
+                + "from this source retries the write.", streak.SourceKey);
             return null;
         }
         finally
         {
             _banGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Is there a live engine ban for this source in storage right now? Used to
+    /// tell a lost unique-index race from a storage failure. A read that itself
+    /// fails answers "no", which routes the caller to the storage-failure path —
+    /// the conservative direction, because claiming a race won when nothing was
+    /// written is exactly the lie this method exists to stop.
+    /// </summary>
+    private async Task<bool> HasLiveEngineBanAsync(string sourceKey, DateTimeOffset now, CancellationToken ct)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            return await db.Blocks.AsNoTracking()
+                .AnyAsync(b => b.SourceKey == sourceKey && b.Source == BlockSource.Engine && b.ExpiresAt > now, ct);
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "BlockStore: the ban re-read used to settle a race could not run either.");
+            return false;
         }
     }
 

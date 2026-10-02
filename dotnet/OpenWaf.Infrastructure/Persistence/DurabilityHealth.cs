@@ -38,6 +38,15 @@ public sealed class DurabilityHealth
     public const string Retention = "retention";
 
     /// <summary>
+    /// The engine's ban writes. Counted separately from the reporting pillars
+    /// because it is the only write on the enforcement path: a ban that never
+    /// reaches storage is not enforced by this edge either (enforcement reads
+    /// the snapshot), and it is invisible to every other edge sharing the
+    /// database until the write is retried.
+    /// </summary>
+    public const string Bans = "bans";
+
+    /// <summary>
     /// One pillar's write state. <paramref name="Failures"/> is consecutive
     /// failures since the last success; <paramref name="EntriesLost"/> is
     /// cumulative, because a dropped row is not brought back by a later write.

@@ -56,10 +56,20 @@ public sealed class ObservationWriter : BackgroundService
         var snapshots = _tracker.Snapshot(now, policy);
         if (snapshots.Count == 0) return 0;
 
+        // The write-amplification bound protects against load, not against
+        // retries. While this pillar has an outstanding failure, every flush
+        // re-attempts every tracked source: the rows the failed flush was
+        // carrying would otherwise be lost until each source happened to be due
+        // again a full interval later, and the counter would stop being a live
+        // signal. The flush rate is unchanged (one per 15 s) and the source count
+        // is already capped by the LRU bound on the map, so retrying cannot turn
+        // into write amplification.
+        var retrying = _health.Get(DurabilityHealth.Observations).Failures > 0;
         var due = new List<StreakSnapshot>();
         foreach (var s in snapshots)
         {
-            if (_lastWrittenAt.TryGetValue(s.SourceKey, out var last) && now - last < policy.ObservationWriteInterval)
+            if (!retrying
+                && _lastWrittenAt.TryGetValue(s.SourceKey, out var last) && now - last < policy.ObservationWriteInterval)
                 continue;
             due.Add(s);
             _lastWrittenAt[s.SourceKey] = now;

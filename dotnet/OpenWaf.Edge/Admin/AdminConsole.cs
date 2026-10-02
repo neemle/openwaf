@@ -245,6 +245,9 @@ async function load() {
     // table stayed at 1 row through a six-request 5xx storm, and /readyz said
     // "ready". Each number is escaped on its own, so the join stays raw.
     const writeProblems = [];
+    if (Number(state.banWriteFailures) > 0)
+      writeProblems.push('bans not written \u00d7' + esc(state.banWriteFailures)
+        + ' (' + esc(state.bansNotWritten) + ' not enforced)');
     if (Number(state.observationWriteFailures) > 0)
       writeProblems.push('observations not persisted \u00d7' + esc(state.observationWriteFailures)
         + ' (' + esc(state.observationsLost) + ' rows lost)');
