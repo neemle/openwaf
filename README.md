@@ -725,15 +725,15 @@ macOS working tree make the next `--no-build` try to exec an ELF file — inside
 `mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
 against the host daemon, so the image build and the stack are Linux.
 
-Rehearsed 2026-10-02, most recently at `17b764e`, each stage run on its own, so
+Rehearsed 2026-10-02, most recently at `cfe47d1`, each stage run on its own, so
 the numbers below describe the tree at the head of this file rather than a
-commit several fixes behind it. The same suite on the macOS host at `17b764e`
-gives the same counts: unit **128/128**, integration **170/170**, smoke **passed
+commit several fixes behind it. The same suite on the macOS host at `cfe47d1`
+gives the same counts: unit **132/132**, integration **170/170**, smoke **passed
 28, failed 0**, compose **94 passed, 0 failed**, console **58 assertions, 0
 failed**, image 261 MB, 0 containers left behind. Source gates: Ubuntu
 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned `10.0.100`,
 `rollForward: latestFeature` — which is also the answer to whether
-`setup-dotnet` with `10.0.x` satisfies the pin), unit **128/128**, integration
+`setup-dotnet` with `10.0.x` satisfies the pin), unit **132/132**, integration
 **170/170**, smoke **28/28**, first try, nothing to fix. The first
 rehearsal of this pipeline timed a cold container and a cold NuGet cache at
 **1:02.81**; the runs after it were not re-timed, so that is the only wall clock
@@ -744,7 +744,7 @@ ones, 53 before the write-health ones, 63 before the ban-write ones, 72 before
 the scenes were made non-vacuous, 74 before the query surface was refused rather
 than dropped, 81 before the retry loop, 86 before the write-endpoint guard), enforcement lag 0 ms, 12 ms and 36 ms in
 three runs, 12 ms at `a77ab53`, 13 ms at `6e6461a`, 11 ms at `c97c7a1`, 12 ms at
-`7e081da`, 12 ms at `7b57c56`, 14 ms at `1bcc086`, 12 ms at `336c2f7`, 13 ms at `dcf8a73`, 11 ms at `ac672d9`, 17 ms at `17b764e`. Console gate on Linux: **58
+`7e081da`, 12 ms at `7b57c56`, 14 ms at `1bcc086`, 12 ms at `336c2f7`, 13 ms at `dcf8a73`, 11 ms at `ac672d9`, 17 ms at `17b764e`, 12 ms at `cfe47d1`. Console gate on Linux: **58
 assertions, 0 failed** — described below, 0 containers left behind. `scripts/geo-db-freshness.sh` was run
 in `mcr.microsoft.com/dotnet/sdk:10.0` too: current pin answers 0, and a forced
 `PIN=2026-05` answers 1 with the bump command, so the gate that decides whether
@@ -784,12 +784,12 @@ the stage re-run after it leaves 0 containers.
 Honest status of the workflow itself: it has never executed on a GitHub-hosted
 runner, because the repository has no remote. It *has* been executed start to
 finish by a local Actions-compatible runner — `nektos/act` 0.2.89 on
-`catthehacker/ubuntu:act-latest`, most recently at `17b764e` — 5 jobs
+`catthehacker/ubuntu:act-latest`, most recently at `cfe47d1` — 5 jobs
 succeeded, 0 failed: `lint` (both pinned tools download, verify their checksums
-and find nothing), `source` (unit 128/128, integration 170/170, smoke 28/28),
+and find nothing), `source` (unit 132/132, integration 170/170, smoke 28/28),
 `image` (`openwaf:ci` 261 MB, compose smoke 94 passed / 0 failed), `console`
 (58 assertions / 0 failed with `playwright@1.63.0` and `chromium-1243`,
-screenshot artifact published, 543,009-byte zip) and the `freshness` job (pin
+screenshot artifact published, 547,433-byte zip) and the `freshness` job (pin
 2026-10 = newest 2026-10). That is a stronger claim than
 "the steps were run by hand", and a weaker one than "CI is green": it proves the
 YAML executes and the pinned tools resolve, not that GitHub's image agrees. The
@@ -831,7 +831,7 @@ dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      128 tests over the decision logic
+  OpenWaf.Tests.Unit/      132 tests over the decision logic and the durability counters
   OpenWaf.Tests.Integration/  170 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           28 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     94 assertions against the built image (compose + nginx)
