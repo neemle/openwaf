@@ -115,6 +115,11 @@ internal static class AdminConsole
 <div class="scroll"><table id="allow"><thead><tr><th>match</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
+<div class="bar">
+  <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
+  <button data-act="srcfilter">filter</button>
+  <button data-act="srcclear">show every source</button>
+</div>
 <div id="obsnote" class="muted"></div>
 <div class="scroll"><table id="obs"><thead><tr><th>source</th><th class="num">consec.</th><th class="num">refusals</th><th>last status</th><th>path</th><th>geo</th></tr></thead><tbody></tbody></table></div>
 
@@ -137,6 +142,11 @@ const el = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let token = sessionStorage.getItem('openwaf.token') || '';
 el('token').value = token;
+// The source key the per-source tables are narrowed to. The empty string means
+// "no filter at all": the parameter is left off rather than sent empty, because
+// an empty value is a 400 since OPEN-23 and a console that sends one shows the
+// operator an error where it meant to show a table.
+let obsSource = '';
 
 async function apiRaw(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -196,6 +206,27 @@ function note(text, bad) {
 // country bar) and nothing else. Every value that came from the API is text.
 const plural = (n, word) => (n === 1 ? word : word + 's');
 
+// One filter, shared by the observations table and the streaks table, so the
+// two per-source listings always answer about the same address. The separator
+// is decided per path, not assumed: the observations call already carries
+// ?limit=25 and the streaks call carries nothing, and the first version of this
+// appended "&source=" to a bare path — which is not a query parameter, it is a
+// different route, and the edge answered 404. The page then printed "unknown
+// scope" for the streak line, which is the honest thing to print about an answer
+// that never arrived and the wrong thing to print about a filter.
+const withSrc = (path) => path + (obsSource
+  ? (path.indexOf('?') === -1 ? '?' : '&') + 'source=' + encodeURIComponent(obsSource)
+  : '');
+
+// Every source key printed on this page is a question the operator can ask
+// back: "what else does the edge know about this address?" The key still goes
+// through esc() on its way into the attribute, so the escaping invariant the
+// console gate checks is unchanged by making the cell clickable. A row with no
+// source at all — a durability alert — stays plain text: there is nothing to
+// filter to.
+const srcBtn = (k) => (!k ? '' : '<button data-act="srcfilter" data-k="' + esc(k)
+  + '">' + esc(k) + '</button>');
+
 function row(cells) {
   return '<tr>' + cells.map((c) => '<td' + (c.n ? ' class="num"' : '') + '>'
     + (c.h !== undefined ? c.h : esc(c.v)) + '</td>').join('') + '</tr>';
@@ -206,7 +237,8 @@ async function load() {
   try {
     const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, alertsRes, geoRes] = await Promise.all([
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
-      apiRaw('/admin-api/observations?limit=25'), apiRaw('/admin-api/streaks'),
+      apiRaw(withSrc('/admin-api/observations?limit=25')),
+      apiRaw(withSrc('/admin-api/streaks')),
       apiRaw('/admin-api/countries/summary'), apiRaw('/admin-api/countries'),
       apiRaw('/admin-api/allow?live=false&limit=500'), apiRaw('/admin-api/alerts?limit=25'),
       apiRaw('/admin-api/geo')
@@ -234,9 +266,19 @@ async function load() {
     // reads to decide which sources the edge has actually seen. Until the API
     // said how many there are, "newest 25" and "the whole window" looked the
     // same on this page.
-    el('obsnote').textContent = obsRes.truncated
-      ? 'newest ' + obs.length + ' of ' + obsRes.total + ' recorded sources — the rest are older and this table is not the whole window'
-      : obsRes.total + ' ' + plural(Number(obsRes.total), 'source') + ' the edge has recorded';
+    // Under a filter the total is the FILTERED total — the API narrowed the
+    // count along with the rows — and a source with nothing recorded is named
+    // in words instead of drawn as an empty table. That is how an operator
+    // tells "this address was never seen" from "the page stopped working".
+    el('obsnote').textContent = obsSource
+      ? (Number(obsRes.total) === 0
+          ? 'no recorded observations for ' + obsSource
+          : 'filtered to ' + obsSource + ': ' + (obsRes.truncated
+            ? 'newest ' + obs.length + ' of ' + obsRes.total + ' rows for this source — the rest are older'
+            : obsRes.total + ' ' + plural(Number(obsRes.total), 'row') + ' recorded for this source'))
+      : obsRes.truncated
+        ? 'newest ' + obs.length + ' of ' + obsRes.total + ' recorded sources — the rest are older and this table is not the whole window'
+        : obsRes.total + ' ' + plural(Number(obsRes.total), 'source') + ' the edge has recorded';
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     // A failed write is not a stale read: the row never existed, and the
     // listing kept answering 200 with the count it already had. Measured on the
@@ -297,7 +339,7 @@ async function load() {
         : '<span class="pill warn">geo database not loaded</span>');
     el('mode').value = state.mode;
     el('blocks').tBodies[0].innerHTML = (blocks || []).map((b) => row([
-      { v: b.sourceKey }, { v: b.source }, { v: b.reason },
+      { h: srcBtn(b.sourceKey) }, { v: b.source }, { v: b.reason },
       { v: b.live ? (b.expiresAt || '').replace('T', ' ').slice(0, 19) : 'expired' },
       { v: (b.lastStatusCode || '') + ' ' + (b.lastPath || ''), n: true },
       { h: '<button data-act="delblock" data-k="' + esc(b.sourceKey) + '">delete</button>' }
@@ -322,22 +364,34 @@ async function load() {
         + (allowExpired ? ' · ' + allowExpired + ' EXPIRED: those rows no longer exempt anyone' : '')
       : 'nothing allowlisted';
     el('obs').tBodies[0].innerHTML = (obs || []).map((o) => row([
-      { v: o.sourceKey }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
+      { h: srcBtn(o.sourceKey) }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
       { v: o.lastStatusCode }, { v: o.lastPath }, { v: [o.lastCountryCode, o.lastCity].filter(Boolean).join(' / ') }
-    ])).join('') || row([{ v: 'none' }]);
+    ])).join('') || row([{ v: obsSource ? 'nothing recorded for ' + obsSource : 'none' }]);
     el('streaks').tBodies[0].innerHTML = (streaks.streaks || []).map((st) => row([
-      { v: st.sourceKey }, { v: st.consecutiveRefusals + ' / ' + streaks.threshold, n: true },
+      { h: srcBtn(st.sourceKey) }, { v: st.consecutiveRefusals + ' / ' + streaks.threshold, n: true },
       { v: st.consecutiveServerErrors, n: true }, { v: st.lastStatusCode }, { v: st.lastPath },
       { v: st.lastCountryCode },
       { v: (st.lastSeenAt || '').replace('T', ' ').slice(0, 19) }
-    ])).join('') || row([{ v: 'nothing standing — every tracked source last saw a clean answer' }]);
+    ])).join('') || row([{ v: obsSource
+      ? 'nothing standing for ' + obsSource : 'nothing standing — every tracked source last saw a clean answer' }]);
+    // "this edge process only" is the scope sentence OPEN-16 earned; the filter
+    // sentence is the one OPEN-36 adds. Under a filter standingStreaks is the
+    // FILTERED count while trackedSources stays the whole map, and that pair is
+    // the honest reading of "one of these many".
     el('streaknote').textContent =
-      streaks.scope === 'this-process'
-        ? 'this edge process only — ' + (streaks.streaks || []).length + ' of ' + streaks.standingStreaks
-          + ' standing streaks listed; threshold ' + streaks.threshold
-          + ' within ' + streaks.windowMinutes + ' min; ' + streaks.trackedSources
-          + ' sources tracked, map capped at ' + streaks.maxTrackedSources
-        : 'unknown scope';
+      streaks.scope !== 'this-process' ? 'unknown scope'
+        : 'this edge process only — '
+          + (obsSource
+            ? (Number(streaks.standingStreaks) === 0
+                ? 'filtered to ' + obsSource + ': nothing standing for this source'
+                : 'filtered to ' + obsSource + ': ' + (streaks.streaks || []).length + ' of '
+                  + streaks.standingStreaks + ' standing streaks for this source listed')
+            : (streaks.streaks || []).length + ' of ' + streaks.standingStreaks
+              + ' standing streaks listed')
+          + '; threshold ' + streaks.threshold
+          + ' within ' + streaks.windowMinutes + ' min; '
+          + (obsSource ? 'the unfiltered map holds ' : '') + streaks.trackedSources
+          + ' sources tracked, map capped at ' + streaks.maxTrackedSources;
     // The bar is a share of the busiest country, not of some absolute scale:
     // what an operator wants out of this table is "where is the traffic coming
     // from right now", and that is a comparison. Widths are percentages of the
@@ -359,7 +413,7 @@ async function load() {
     el('alerts').tBodies[0].innerHTML = (alerts || []).map((a) => row([
       { h: a.kind === 'server_error_streak'
           ? '<span class="warn">' + esc(a.kind) + '</span>' : esc(a.kind) },
-      { v: a.sourceKey },
+      { h: srcBtn(a.sourceKey) },
       { v: a.count, n: true },
       { v: (a.lastStatusCode || '') + ' ' + (a.lastPath || ''), n: true },
       { v: (a.createdAt || '').replace('T', ' ').slice(0, 19) }
@@ -470,6 +524,18 @@ document.addEventListener('click', async (e) => {
     } else if (b.dataset.act === 'countrydel') {
       const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
       if (!failed(r)) done('country rule ' + b.dataset.k + ' removed');
+    } else if (b.dataset.act === 'srcfilter') {
+      // A row button carries the key it was drawn from; the filter bar's button
+      // reads what the operator typed. Either way the box and the filter end up
+      // saying the same thing, so the page never narrows to a key it is not
+      // showing. An empty box is "everything", not an empty parameter.
+      obsSource = b.dataset.k !== undefined ? b.dataset.k : el('srcfilter').value.trim();
+      el('srcfilter').value = obsSource;
+      done(obsSource ? 'filtered to ' + obsSource : 'showing every source');
+    } else if (b.dataset.act === 'srcclear') {
+      obsSource = '';
+      el('srcfilter').value = '';
+      done('showing every source');
     }
     load();
   } catch (err) { /* note() already said why */ }
@@ -477,6 +543,13 @@ document.addEventListener('click', async (e) => {
 });
 
 el('refresh').onclick = () => { holdNote = false; load(); };
+el('srcfilter').onkeydown = (e) => {
+  if (e.key !== 'Enter') return;
+  obsSource = el('srcfilter').value.trim();
+  el('srcfilter').value = obsSource;
+  holdNote = false;
+  load();
+};
 el('setMode').onclick = async () => {
   // The mode select is the one control that decides whether this edge bans
   // anyone at all. It used to fire the PUT, ignore the answer and reload: a

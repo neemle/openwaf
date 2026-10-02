@@ -351,6 +351,30 @@ check 'and so is a near miss of the parameter that does work' 'yes' \
   "$(admin "$EDGE/admin-api/observations?limit=1000&src=203.0.113.250" | grep -qi "unknown query parameter 'src'" && echo yes || echo no)"
 check 'the alert listing refuses it the same way' 'yes' \
   "$(admin "$EDGE/admin-api/alerts?limit=1000&zzz=1" | grep -qi "unknown query parameter 'zzz'" && echo yes || echo no)"
+# The live streak map is the other per-source listing the console shows, and it
+# had the same hole: ?source= was a parameter it had never heard of, so it was
+# dropped and the answer kept its shape. The source this scene just created has
+# one standing refusal, so it is in the map — and the filtered answer has to
+# count one standing streak while still naming the whole map size next to it.
+check 'the streak map answers the same source filter, and only that source' '1' \
+  "$(admin "$EDGE/admin-api/streaks?limit=1000&source=203.0.113.250" | streaks_where "b['sourceKey']=='203.0.113.250'")"
+check 'and it leaves every other standing source out' '0' \
+  "$(admin "$EDGE/admin-api/streaks?limit=1000&source=203.0.113.250" | streaks_where "b['sourceKey']!='203.0.113.250'")"
+check 'its standing count is the FILTERED count while the map size stays the map size' 'yes' \
+  "$(admin "$EDGE/admin-api/streaks?limit=1000&source=203.0.113.250" | python3 -c "import json,sys
+try:
+    d=json.load(sys.stdin)
+    print('yes' if d['standingStreaks']==1 and d['sourceFilter']=='203.0.113.250'
+          and d['trackedSources']>=2 and len(d['streaks'])==1 else 'no')
+except Exception:
+    print('no')")"
+check 'an unfiltered streak answer names no filter at all' 'yes' \
+  "$(admin "$EDGE/admin-api/streaks?limit=1000" | python3 -c "import json,sys
+d=json.load(sys.stdin); print('yes' if d.get('sourceFilter') is None else 'no')")"
+check 'an empty source is refused there too, not read as every source' 'yes' \
+  "$(admin "$EDGE/admin-api/streaks?limit=1000&source=" | grep -qi 'source must not be empty' && echo yes || echo no)"
+check 'and a near miss on the streak endpoint is refused by name' 'yes' \
+  "$(admin "$EDGE/admin-api/streaks?limit=1000&src=203.0.113.250" | grep -qi "unknown query parameter 'src'" && echo yes || echo no)"
 # The guard is only worth having if it never fires on a parameter the endpoint
 # really does honour — the console calls this one with live/source/limit every
 # page load, and a refusal there would be a worse bug than the one prevented.

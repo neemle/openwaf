@@ -194,6 +194,20 @@ public sealed class StreakTracker
     /// </summary>
     public IReadOnlyList<LiveStreak> LiveStreaks(
         DateTimeOffset now, EdgePolicy policy, int limit, int offset, out int standingTotal)
+        => LiveStreaks(now, policy, limit, offset, null, out standingTotal);
+
+    /// <summary>
+    /// The same listing with the operator's "tell me about this one address"
+    /// question, which the console now asks. Exact match on the source key, and
+    /// standingTotal counts the FILTERED set: the truncation flag is computed
+    /// against it, so a filtered page cannot claim a cut that did not happen and
+    /// a source with nothing standing cannot be reported as one of many. This is
+    /// the same rule the observation and alert listings learned in OPEN-33 — a
+    /// filter that narrows the rows without narrowing the total is a half-fix.
+    /// </summary>
+    public IReadOnlyList<LiveStreak> LiveStreaks(
+        DateTimeOffset now, EdgePolicy policy, int limit, int offset, string? sourceKey,
+        out int standingTotal)
     {
         var take = Math.Max(1, limit);
         var skip = Math.Max(0, offset);
@@ -203,6 +217,8 @@ public sealed class StreakTracker
             var list = new List<LiveStreak>();
             foreach (var s in _states.Values)
             {
+                if (sourceKey is not null && !string.Equals(s.SourceKey, sourceKey, StringComparison.Ordinal))
+                    continue;
                 if (s.ConsecutiveRefusals == 0 && s.ConsecutiveServerErrors == 0) continue;
                 list.Add(new LiveStreak(
                     s.SourceKey, s.ConsecutiveRefusals, s.ConsecutiveServerErrors,

@@ -319,15 +319,23 @@ internal static class AdminEndpoints
         // measured what that assumption costs: round-robin over two edges
         // multiplied the effective threshold, and four refusals split 2+2 at a
         // threshold of 3 produced no ban at all.
-        group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset) =>
+        group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset, string? source) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
             var policy = policyProvider.Current;
             if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
                     out var take, out var skip, out var pagingError))
                 return Results.BadRequest(new { error = pagingError });
-            var streaks = tracker.LiveStreaks(now, policy, take, skip, out var standing);
+            // The same question the observation and alert listings answer, asked
+            // of the live map. An empty value is refused rather than read as
+            // "every source" — the OPEN-23 shape — and the answer names the
+            // filter it applied, because a page that shows one address and
+            // reports the whole map's counts is the lie this endpoint already
+            // fixed once for X-Truncated.
+            if (source is not null && string.IsNullOrWhiteSpace(source))
+                return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+            var streaks = tracker.LiveStreaks(now, policy, take, skip, source, out var standing);
             // "Is there more" has to be measured against what is listable, not
             // against what the map happens to hold. The map keeps a source whose
             // streak a clean answer ended; the listing leaves those out on
@@ -343,7 +351,11 @@ internal static class AdminEndpoints
                 trackedSources = tracker.TrackedCount,
                 // The two numbers side by side are the explanation: the map holds
                 // this many sources, this many of them have something standing.
+                // With a filter, standingStreaks is the filtered count and
+                // trackedSources stays the map size — that difference is the
+                // honest reading of "one of these many".
                 standingStreaks = standing,
+                sourceFilter = source,
                 maxTrackedSources = policy.MaxTrackedSources,
                 streaks = streaks.Select(st => new StreakDto(st.SourceKey, st.ConsecutiveRefusals,
                     st.ConsecutiveServerErrors, st.LastStatusCode, st.LastPath, st.LastCountryCode, st.LastSeenAt))

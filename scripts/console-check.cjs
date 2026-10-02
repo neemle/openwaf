@@ -577,6 +577,126 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       JSON.stringify(cleanPill));
   }
 
+  // ── OPEN-36: one source key, every per-source table. The operator's question
+  // is "what else does the edge know about THIS address", and until now the
+  // console could only answer it by eye: the observations table showed the newest
+  // 25 of every source and the streaks table showed every standing source. The
+  // API half is proven in scripts/compose-smoke.sh; what is proven here is that
+  // the control exists, that a click on a key narrows BOTH tables to it, that
+  // the totals printed under them are the FILTERED totals, and that a source
+  // with nothing recorded is answered in words rather than with an empty box.
+  {
+    const srcCells = () => page.$$eval('#obs tbody tr',
+      (rows) => rows.map((tr) => tr.children[0].textContent));
+    const streakCells = () => page.$$eval('#streaks tbody tr',
+      (rows) => rows.map((tr) => tr.children[0].textContent));
+    const noteOf = async (sel) => (await page.textContent(sel)).replace(/\s+/g, ' ').trim();
+
+    const filterBox = await page.$('#srcfilter');
+    const acts = await page.$$eval('div.bar button[data-act]', (b) => b.map((x) => x.dataset.act));
+    check('the page offers a source filter and a way to clear it',
+      !!filterBox && acts.includes('srcfilter') && acts.includes('srcclear'),
+      JSON.stringify(acts));
+
+    // A key printed in one table is a question the operator can ask back without
+    // typing it. The key is read out of the streaks table instead of hard-coded
+    // to the seed: by the time the write-side scenes have run, the source seeded
+    // at the top of the run is legitimately out of the streak window, and an
+    // assertion that demanded it still be standing would be the gate disagreeing
+    // with the product rather than with the page. The click is on a standing
+    // streaks row; the observations table has to follow it, and both notes have
+    // to say which key they are answering about.
+    const rxEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const standingKey = await page.$$eval('#streaks tbody tr', (rows) => {
+      for (const tr of rows) {
+        const b = tr.children[0] && tr.children[0].querySelector('button[data-act="srcfilter"]');
+        if (b) return b.textContent;
+      }
+      return '';
+    });
+    check('a standing source row offers its key as a filter control',
+      standingKey !== '', JSON.stringify(standingKey));
+    await page.click(`#streaks tbody button[data-act="srcfilter"][data-k="${standingKey}"]`);
+    await page.waitForFunction((k) => new RegExp('^filtered to ' + k + ':')
+      .test(document.getElementById('obsnote').textContent.replace(/\s+/g, ' ').trim()),
+      rxEsc(standingKey), { timeout: 15000 }).catch(() => {});
+    const filteredObs = await srcCells();
+    const filteredStreaks = await streakCells();
+    const filteredObsNote = await noteOf('#obsnote');
+    const filteredStreakNote = await noteOf('#streaknote');
+    const filterBoxValue = await page.inputValue('#srcfilter');
+    check('clicking a source key narrows the observation table to that key alone',
+      filteredObs.length > 0 && filteredObs.every((c) => c === standingKey),
+      JSON.stringify(filteredObs));
+    check('and the streaks table is narrowed to the same key',
+      filteredStreaks.length === 1 && filteredStreaks[0] === standingKey,
+      JSON.stringify(filteredStreaks));
+    check('the observation line states the FILTERED total, not the whole window',
+      new RegExp('^filtered to ' + rxEsc(standingKey)
+        + ': (\\d+ rows? recorded for this source|newest \\d+ of \\d+ rows for this source)')
+        .test(filteredObsNote), filteredObsNote);
+    check('the streak line counts that source\'s standing streaks and keeps the map size beside it',
+      new RegExp('^this edge process only — filtered to ' + rxEsc(standingKey)
+        + ': 1 of 1 standing streaks for this source listed').test(filteredStreakNote)
+        && /the unfiltered map holds \d+ sources tracked/.test(filteredStreakNote),
+      filteredStreakNote);
+    check('the filter box shows the key the page is actually filtered to',
+      filterBoxValue === standingKey, JSON.stringify({ box: filterBoxValue, key: standingKey }));
+
+    // A key nobody ever saw has to be answered in words. An empty table and a
+    // broken page look identical, and this is exactly the case where the page
+    // used to print "none" about a filter the operator had just typed.
+    const NO_MATCH = '192.0.2.77';
+    await page.fill('#srcfilter', NO_MATCH);
+    await page.click('div.bar button[data-act="srcfilter"]');
+    await page.waitForFunction((k) => document.getElementById('obsnote').textContent.includes(k),
+      NO_MATCH, { timeout: 15000 }).catch(() => {});
+    const emptyObsNote = await noteOf('#obsnote');
+    const emptyObsRow = await srcCells();
+    const emptyStreakNote = await noteOf('#streaknote');
+    check('a source with nothing recorded is named in words, with a total of zero',
+      emptyObsNote === 'no recorded observations for ' + NO_MATCH
+        && emptyObsRow.length === 1 && emptyObsRow[0] === 'nothing recorded for ' + NO_MATCH,
+      `${JSON.stringify(emptyObsNote)} row=${JSON.stringify(emptyObsRow)}`);
+    check('and the streak line says nothing is standing for that source',
+      /filtered to 192\.0\.2\.77: nothing standing for this source/.test(emptyStreakNote),
+      emptyStreakNote);
+
+    // The filter value reaches the page the same way any wire value does —
+    // through esc() — and it is also free text a human typed. This is the
+    // markup-seed invariant above, proven for the filter echo instead of for a
+    // row cell.
+    const MARKUP_KEY = '<svg onload=document.title=\'XSS3\'>';
+    await page.fill('#srcfilter', MARKUP_KEY);
+    await page.click('div.bar button[data-act="srcfilter"]');
+    await page.waitForFunction((k) => document.getElementById('obsnote').textContent.includes(k),
+      MARKUP_KEY, { timeout: 15000 }).catch(() => {});
+    const markupInjected = await page.$$eval('#obs tbody, #streaks tbody, #alerts tbody',
+      (bodies) => bodies.reduce((n, b) => n + b.querySelectorAll('img,svg,script,iframe,object,embed').length, 0));
+    const markupNote = await noteOf('#obsnote');
+    const markupTitle = await page.title();
+    check('a filter value containing markup is printed as text and creates no element',
+      markupInjected === 0 && markupTitle.indexOf('XSS3') === -1
+        && markupNote === 'no recorded observations for ' + MARKUP_KEY,
+      `${markupInjected} injected elements, title ${JSON.stringify(markupTitle)}, note ${JSON.stringify(markupNote)}`);
+
+    // And back out. Clearing has to restore the unfiltered totals, not leave a
+    // narrowed count wearing the unfiltered sentence.
+    await page.click('div.bar button[data-act="srcclear"]');
+    await page.waitForFunction(
+      () => /^(\d+ sources? the edge has recorded|newest \d+ of \d+ recorded sources)/
+        .test(document.getElementById('obsnote').textContent.replace(/\s+/g, ' ').trim()),
+      null, { timeout: 15000 }).catch(() => {});
+    const clearedObsNote = await noteOf('#obsnote');
+    const clearedStreakNote = await noteOf('#streaknote');
+    const clearedObsCount = (await srcCells()).length;
+    const clearedBox = await page.inputValue('#srcfilter');
+    check('showing every source restores the unfiltered tables and totals',
+      clearedObsCount > 1 && clearedBox === '' && !/filtered to/.test(clearedObsNote)
+        && !/filtered to/.test(clearedStreakNote)
+        && /\d+ of \d+ standing streaks listed/.test(clearedStreakNote),
+      `${JSON.stringify(clearedObsNote)} | ${JSON.stringify(clearedStreakNote)}`);
+  }
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a
