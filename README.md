@@ -734,11 +734,11 @@ macOS working tree make the next `--no-build` try to exec an ELF file — inside
 `mcr.microsoft.com/dotnet/sdk:10.0`. The compose gate runs in `docker:cli`
 against the host daemon, so the image build and the stack are Linux.
 
-Rehearsed 2026-10-02, most recently at `5c44b7c`, each stage run on its own, so
+Rehearsed 2026-10-02, most recently at `9383362`, each stage run on its own, so
 the numbers below describe the tree at the head of this file rather than a
-commit several fixes behind it. The same suite on the macOS host at `5c44b7c`
+commit several fixes behind it. The same suite on the macOS host at `9383362`
 gives the same counts: unit **132/132**, integration **173/173**, smoke **passed
-28, failed 0**, compose **113 passed, 0 failed**, console **70 assertions, 0
+28, failed 0**, compose **132 passed, 0 failed**, console **70 assertions, 0
 failed**, image 261 MB, 0 containers left behind. Source gates: Ubuntu
 24.04.5, SDK **10.0.401** resolving `dotnet/global.json` (pinned `10.0.100`,
 `rollForward: latestFeature` — which is also the answer to whether
@@ -747,21 +747,24 @@ failed**, image 261 MB, 0 containers left behind. Source gates: Ubuntu
 rehearsal of this pipeline timed a cold container and a cold NuGet cache at
 **1:02.81**; the runs after it were not re-timed, so that is the only wall clock
 measured here, and the source job's 25-minute timeout is not close either way.
-Compose gate on Linux: **113 passed, 0 failed** (27 before the geo-pin and
+Compose gate on Linux: **132 passed, 0 failed** (27 before the geo-pin and
 alerting assertions, 41 before the alert-edge ones, 47 before the pillar-health
 ones, 53 before the write-health ones, 63 before the ban-write ones, 72 before
 the scenes were made non-vacuous, 74 before the query surface was refused rather
 than dropped, 81 before the retry loop, 86 before the write-endpoint guard, 94 before the streak map learned the
 source filter, 100 before the policy bounds were driven from the image, 107 before the
-redirect target an edge cannot send was refused by the image), enforcement
+redirect target an edge cannot send was refused by the image, 113 before the
+provenance a caller mistyped and the bounds an entry has were refused by the image),
+enforcement
 lag 0 ms, 12 ms and 36 ms in
 three runs, 12 ms at `a77ab53`, 13 ms at `6e6461a`, 11 ms at `c97c7a1`, 12 ms at
 `7e081da`, 12 ms at `7b57c56`, 14 ms at `1bcc086`, 12 ms at `336c2f7`, 13 ms at `dcf8a73`, 11 ms at `ac672d9`, 17 ms at `17b764e`, 12 ms at `cfe47d1`, 30 ms at
-`b75888f`, 56 ms at `24e329d`, 29 ms at `d871d57`, 18 ms at `5c44b7c`. One Linux run at `d871d57`
+`b75888f`, 56 ms at `24e329d`, 29 ms at `d871d57`, 18 ms at `5c44b7c`, 15 ms at
+`9383362`. One Linux run at `d871d57`
 answered **112 passed, 1 failed** — the geo-restore assertion got `000`, which the gate
 prints for a request that blew its 10 s budget, for a container that had exited and for
-any other curl error, all as the same three characters — and the run after it was 113/0; the Linux run at `5c44b7c` was 113/0 as
-well, so it has not reproduced in the three runs since.
+any other curl error, all as the same three characters — and the run after it was 113/0; the Linux runs at `5c44b7c` and `9383362` were
+113/0 and 132/0, so it has not reproduced in the four runs since.
 Filed as OPEN-39 rather than smoothed over: a gate that fails once for an unexplained
 reason makes the next real regression indistinguishable from it. Console gate on Linux:
 **70 assertions, 0 failed** — described below, 0 containers left behind. `scripts/geo-db-freshness.sh` was run
@@ -807,12 +810,12 @@ the stage re-run after it leaves 0 containers.
 Honest status of the workflow itself: it has never executed on a GitHub-hosted
 runner, because the repository has no remote. It *has* been executed start to
 finish by a local Actions-compatible runner — `nektos/act` 0.2.89 on
-`catthehacker/ubuntu:act-latest`, most recently at `5c44b7c` — 5 jobs
+`catthehacker/ubuntu:act-latest`, most recently at `9383362` — 5 jobs
 succeeded, 0 failed: `lint` (both pinned tools download, verify their checksums
 and find nothing), `source` (unit 132/132, integration 173/173, smoke 28/28),
-`image` (`openwaf:ci` 261 MB, compose smoke 113 passed / 0 failed), `console`
+`image` (`openwaf:ci` 261 MB, compose smoke 132 passed / 0 failed), `console`
 (70 assertions / 0 failed with `playwright@1.63.0` and `chromium-1243`,
-screenshot artifact published, 692,364-byte zip) and the `freshness` job (pin
+screenshot artifact published, 682,072-byte zip) and the `freshness` job (pin
 2026-10 = newest 2026-10). That is a stronger claim than
 "the steps were run by hand", and a weaker one than "CI is green": it proves the
 YAML executes and the pinned tools resolve, not that GitHub's image agrees. The
@@ -857,7 +860,7 @@ dotnet/
   OpenWaf.Tests.Unit/      132 tests over the decision logic and the durability counters
   OpenWaf.Tests.Integration/  173 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           28 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     113 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     132 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    70 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
