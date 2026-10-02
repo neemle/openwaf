@@ -178,8 +178,25 @@ public sealed class StreakTracker
     /// threshold, and a list of zeroes is how you lose it.
     /// </summary>
     public IReadOnlyList<LiveStreak> LiveStreaks(DateTimeOffset now, EdgePolicy policy, int limit)
+        => LiveStreaks(now, policy, limit, 0, out _);
+
+    /// <summary>
+    /// The same listing, plus the number a caller needs to answer "is there
+    /// more": how many streaks are standing in this process at all.
+    ///
+    /// <c>TrackedCount</c> is not that number. The map keeps a source whose
+    /// streak was ended by a clean answer — that is what <see cref="ResetIfTracked"/>
+    /// does, and it is deliberate — while this listing leaves such a source out on
+    /// purpose. Counting the map instead of the listing made the endpoint claim it
+    /// had cut rows it had not: measured on the shipped image with two standing
+    /// streaks and one reset source, <c>?limit=1000</c> returned 2 streaks, said
+    /// <c>trackedSources: 3</c>, and answered <c>X-Truncated: true</c>.
+    /// </summary>
+    public IReadOnlyList<LiveStreak> LiveStreaks(
+        DateTimeOffset now, EdgePolicy policy, int limit, int offset, out int standingTotal)
     {
         var take = Math.Max(1, limit);
+        var skip = Math.Max(0, offset);
         lock (_gate)
         {
             EvictIdle(now, policy);
@@ -191,10 +208,12 @@ public sealed class StreakTracker
                     s.SourceKey, s.ConsecutiveRefusals, s.ConsecutiveServerErrors,
                     s.LastStatusCode, s.LastPath, s.LastCountryCode, s.LastSeenAt));
             }
+            standingTotal = list.Count;
             return list
                 .OrderByDescending(x => x.ConsecutiveRefusals)
                 .ThenByDescending(x => x.ConsecutiveServerErrors)
                 .ThenByDescending(x => x.LastSeenAt)
+                .Skip(skip)
                 .Take(take)
                 .ToList();
         }

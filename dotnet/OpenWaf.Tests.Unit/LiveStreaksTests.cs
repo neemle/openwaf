@@ -72,6 +72,44 @@ public sealed class LiveStreaksTests
         Assert.Equal(1, t.Peek("1.1.1.1")!.MaxConsecutiveRefusals);
     }
 
+    /// <summary>
+    /// The number a caller needs to answer "is there more" is the number of
+    /// standing streaks, not the size of the map. The endpoint used to compare
+    /// its page against TrackedCount and so reported a cut that had not
+    /// happened: on the shipped image, two standing streaks plus one source whose
+    /// streak a clean answer ended gave X-Truncated: true at limit=1000.
+    /// </summary>
+    [Fact]
+    public void The_standing_total_counts_what_the_listing_can_show_rather_than_every_record_the_map_holds()
+    {
+        var t = new StreakTracker();
+        for (var i = 0; i < 3; i++) t.Observe("3.3.3.3", 404, ResponseClass.Refusal, Policy, T0.AddSeconds(i));
+        t.Observe("2.2.2.2", 404, ResponseClass.Refusal, Policy, T0);
+        t.Observe("1.1.1.1", 404, ResponseClass.Refusal, Policy, T0);
+        t.Observe("1.1.1.1", 200, ResponseClass.Neutral, Policy, T0.AddSeconds(1));
+
+        Assert.Equal(3, t.TrackedCount);
+        var page = t.LiveStreaks(T0.AddSeconds(2), Policy, 10, 0, out var standing);
+        Assert.Equal(2, standing);
+        Assert.Equal(2, page.Count);
+    }
+
+    [Fact]
+    public void An_offset_walks_the_standing_list_so_a_cap_hides_nothing_a_bigger_limit_could_reach()
+    {
+        var t = new StreakTracker();
+        for (var i = 0; i < 3; i++) t.Observe("3.3.3.3", 404, ResponseClass.Refusal, Policy, T0.AddSeconds(i));
+        for (var i = 0; i < 2; i++) t.Observe("2.2.2.2", 404, ResponseClass.Refusal, Policy, T0.AddSeconds(i));
+        t.Observe("1.1.1.1", 404, ResponseClass.Refusal, Policy, T0);
+
+        var first = t.LiveStreaks(T0.AddSeconds(5), Policy, 2, 0, out var standing);
+        var second = t.LiveStreaks(T0.AddSeconds(5), Policy, 2, 2, out _);
+
+        Assert.Equal(3, standing);
+        Assert.Equal(new[] { "3.3.3.3", "2.2.2.2" }, first.Select(x => x.SourceKey).ToArray());
+        Assert.Equal(new[] { "1.1.1.1" }, second.Select(x => x.SourceKey).ToArray());
+    }
+
     [Fact]
     public void A_server_error_streak_shows_up_because_it_is_the_other_way_a_source_escalates()
     {

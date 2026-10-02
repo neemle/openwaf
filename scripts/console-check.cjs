@@ -94,6 +94,21 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     blockRows.some((r) => r[0] === SEED_BLOCK && /console gate/.test(r[2] || '')),
     JSON.stringify(blockRows.map((r) => [r[0], r[2]])));
   check('durable observations are listed', obsRows > 0, `${obsRows} rows`);
+  // The observation listing is capped server-side, and until the API said how
+  // many rows there are, a page of 25 and the whole window rendered the same
+  // sentence. Measured on the shipped image: 1103 recorded sources, limit=1000,
+  // 1000 rows back, no total and no flag.
+  const obsNote = (await page.textContent('#obsnote')).replace(/\s+/g, ' ').trim();
+  check('the observation table states how many sources were recorded, not only the rows it shows',
+    /^\d+ sources? the edge has recorded$/.test(obsNote) || /^newest \d+ of \d+ recorded sources/.test(obsNote),
+    obsNote);
+  const streakNote = (await page.textContent('#streaknote')).replace(/\s+/g, ' ').trim();
+  const standing = streakNote.match(/(\d+) of (\d+) standing streaks listed/);
+  check('the streak note counts standing streaks, and its listed count matches the table',
+    !!standing && Number(standing[1]) === streakRows.length && Number(standing[2]) >= Number(standing[1]),
+    streakNote);
+  check('the streak note keeps the map size separate, so tracked and standing are not confused',
+    /\d+ sources tracked, map capped at \d+/.test(streakNote), streakNote);
   check('the per-country summary is listed', countryRows > 0, `${countryRows} rows`);
   // The country table is the page's answer to "where is this coming from", and a
   // column of numbers does not answer that. The bar has to be a real box with a

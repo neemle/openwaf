@@ -72,9 +72,10 @@ internal static class AdminEndpoints
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryParseSource(source, out var wanted)) return BadSource(source);
+            if (!TryPaging(limit, offset, BlockStore.ListDefaultLimit, BlockStore.ListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
             var now = DateTimeOffset.UtcNow;
-            var take = Math.Clamp(limit ?? BlockStore.ListDefaultLimit, 1, BlockStore.ListMaxLimit);
-            var skip = Math.Max(0, offset ?? 0);
             var rows = await store.ListAsync(wanted, live ?? true, now, take, skip, ct);
             var total = await store.CountAsync(wanted, live ?? true, now, ct);
             // The listing is capped; the header is what stops a page of 500
@@ -197,14 +198,25 @@ internal static class AdminEndpoints
             return Results.Ok(ToDto(policy.Current));
         });
 
-        group.MapGet("/observations", async (OpenWafDbContext db, int? limit, CancellationToken ct) =>
-            Results.Ok(await db.Observations.AsNoTracking()
+        group.MapGet("/observations", async (OpenWafDbContext db, int? limit, int? offset,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var rows = await db.Observations.AsNoTracking()
                 .OrderByDescending(o => o.LastSeenAt)
-                .Take(Math.Clamp(limit ?? 100, 1, 1000))
+                .Skip(skip)
+                .Take(take)
                 .Select(o => new ObservationDto(o.SourceKey, o.LastSeenAt, o.MaxConsecutiveRefusals,
                     o.TotalRefusals, o.TotalServerErrorStreak, o.LastStatusCode, o.LastPath,
                     o.LastCountryCode, o.LastCity))
-                .ToListAsync(ct)));
+                .ToListAsync(ct);
+            var total = await db.Observations.CountAsync(ct);
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            return Results.Ok(rows);
+        });
 
         // The streak map is per process, so the answer says which process it
         // came from instead of letting a console behind a load balancer imply
@@ -212,30 +224,52 @@ internal static class AdminEndpoints
         // measured what that assumption costs: round-robin over two edges
         // multiplied the effective threshold, and four refusals split 2+2 at a
         // threshold of 3 produced no ban at all.
-        group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit) =>
+        group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset) =>
         {
             var now = DateTimeOffset.UtcNow;
             var policy = policyProvider.Current;
-            var take = Math.Clamp(limit ?? 50, 1, 1000);
-            var streaks = tracker.LiveStreaks(now, policy, take);
-            ctx.Response.Headers["X-Truncated"] = (streaks.Count < tracker.TrackedCount).ToString().ToLowerInvariant();
+            if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var streaks = tracker.LiveStreaks(now, policy, take, skip, out var standing);
+            // "Is there more" has to be measured against what is listable, not
+            // against what the map happens to hold. The map keeps a source whose
+            // streak a clean answer ended; the listing leaves those out on
+            // purpose, and counting them made this header claim a cut that never
+            // happened — measured on the shipped image: 2 standing streaks, one
+            // reset source, ?limit=1000, and X-Truncated: true.
+            ctx.Response.Headers["X-Truncated"] = (skip + streaks.Count < standing).ToString().ToLowerInvariant();
             return Results.Ok(new
             {
                 scope = "this-process",
                 threshold = policy.StreakThreshold,
                 windowMinutes = policy.StreakWindow.TotalMinutes,
                 trackedSources = tracker.TrackedCount,
+                // The two numbers side by side are the explanation: the map holds
+                // this many sources, this many of them have something standing.
+                standingStreaks = standing,
                 maxTrackedSources = policy.MaxTrackedSources,
                 streaks = streaks.Select(st => new StreakDto(st.SourceKey, st.ConsecutiveRefusals,
                     st.ConsecutiveServerErrors, st.LastStatusCode, st.LastPath, st.LastCountryCode, st.LastSeenAt))
             });
         });
 
-        group.MapGet("/alerts", async (OpenWafDbContext db, int? limit, CancellationToken ct) =>
-            Results.Ok(await db.Alerts.AsNoTracking()
+        group.MapGet("/alerts", async (OpenWafDbContext db, int? limit, int? offset,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var rows = await db.Alerts.AsNoTracking()
                 .OrderByDescending(a => a.CreatedAt)
-                .Take(Math.Clamp(limit ?? 100, 1, 1000))
-                .ToListAsync(ct)));
+                .Skip(skip)
+                .Take(take)
+                .ToListAsync(ct);
+            var total = await db.Alerts.CountAsync(ct);
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            return Results.Ok(rows);
+        });
 
         group.MapGet("/countries", async (OpenWafDbContext db, CancellationToken ct) =>
             Results.Ok(await db.CountryRules.AsNoTracking().OrderBy(c => c.Code).ToListAsync(ct)));
@@ -294,6 +328,40 @@ internal static class AdminEndpoints
         }));
 
         return app;
+    }
+
+    private const int ReadListDefaultLimit = 100;
+    private const int ReadListMaxLimit = 1000;
+    private const int StreakListDefaultLimit = 50;
+    private const int StreakListMaxLimit = 1000;
+
+    /// <summary>
+    /// A capped listing has two honest answers to a limit outside the cap:
+    /// refuse it, or answer with what the response itself says is missing. The
+    /// shipped image gave neither. Math.Clamp turned ?limit=0 and ?limit=-1 into
+    /// one row and ?limit=100000 into 1000 rows of 1103 observations — every one
+    /// a 200 that read like a complete answer, on the endpoint the console uses
+    /// to decide which sources the edge has actually seen. So the range is
+    /// refused by name, and every capped listing now carries X-Total-Count and
+    /// X-Truncated plus an offset that reaches the rest.
+    /// </summary>
+    private static bool TryPaging(int? limit, int? offset, int defaultLimit, int maxLimit,
+        out int take, out int skip, out string? error)
+    {
+        take = limit ?? defaultLimit;
+        skip = offset ?? 0;
+        error = null;
+        if (limit is < 1 || limit > maxLimit)
+        {
+            error = $"limit must be 1..{maxLimit}; got {limit}";
+            return false;
+        }
+        if (offset is < 0)
+        {
+            error = $"offset must be 0 or more; got {offset}";
+            return false;
+        }
+        return true;
     }
 
     /// <summary>

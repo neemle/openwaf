@@ -115,6 +115,7 @@ internal static class AdminConsole
 <div class="scroll"><table id="allow"><thead><tr><th>match</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
+<div id="obsnote" class="muted"></div>
 <div class="scroll"><table id="obs"><thead><tr><th>source</th><th class="num">consec.</th><th class="num">refusals</th><th>last status</th><th>path</th><th>geo</th></tr></thead><tbody></tbody></table></div>
 
 <h2>Streaks standing in this edge</h2>
@@ -167,19 +168,28 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [state, blocksRes, obs, streaks, countries, rules, allow, alerts, geo] = await Promise.all([
+    const [state, blocksRes, obsRes, streaks, countries, rules, allow, alertsRes, geo] = await Promise.all([
       api('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
-      api('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
+      apiRaw('/admin-api/observations?limit=25'), api('/admin-api/streaks'),
       api('/admin-api/countries/summary'), api('/admin-api/countries'),
-      api('/admin-api/allow'), api('/admin-api/alerts?limit=25'),
+      api('/admin-api/allow'), apiRaw('/admin-api/alerts?limit=25'),
       api('/admin-api/geo')
     ]);
     const blocks = blocksRes.body;
+    const obs = obsRes.body;
+    const alerts = alertsRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
       ? 'showing the newest ' + blocks.length + ' of ' + blocksRes.total + ' — clearing by provenance removes all ' + blocksRes.total + ', not just this page'
       : blocksRes.total + (blocksRes.total === '1' ? ' entry' : ' entries');
+    // The observation listing is capped too, and it is the table an operator
+    // reads to decide which sources the edge has actually seen. Until the API
+    // said how many there are, "newest 25" and "the whole window" looked the
+    // same on this page.
+    el('obsnote').textContent = obsRes.truncated
+      ? 'newest ' + obs.length + ' of ' + obsRes.total + ' recorded sources — the rest are older and this table is not the whole window'
+      : obsRes.total + ' ' + plural(Number(obsRes.total), 'source') + ' the edge has recorded';
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     el('summary').innerHTML =
       '<span class="pill">mode ' + esc(state.mode) + '</span> ' +
@@ -226,9 +236,10 @@ async function load() {
     ])).join('') || row([{ v: 'nothing standing — every tracked source last saw a clean answer' }]);
     el('streaknote').textContent =
       streaks.scope === 'this-process'
-        ? 'this edge process only — ' + (streaks.streaks || []).length + ' of ' + streaks.trackedSources
-          + ' tracked sources have a streak standing; threshold ' + streaks.threshold
-          + ' within ' + streaks.windowMinutes + ' min; map capped at ' + streaks.maxTrackedSources
+        ? 'this edge process only — ' + (streaks.streaks || []).length + ' of ' + streaks.standingStreaks
+          + ' standing streaks listed; threshold ' + streaks.threshold
+          + ' within ' + streaks.windowMinutes + ' min; ' + streaks.trackedSources
+          + ' sources tracked, map capped at ' + streaks.maxTrackedSources
         : 'unknown scope';
     // The bar is a share of the busiest country, not of some absolute scale:
     // what an operator wants out of this table is "where is the traffic coming
@@ -257,7 +268,8 @@ async function load() {
       { v: (a.createdAt || '').replace('T', ' ').slice(0, 19) }
     ])).join('') || row([{ v: 'nothing — no server-error streaks and no dry-run candidates' }]);
     el('alertnote').textContent = (alerts || []).length
-      ? 'server_error_streak = your upstream is failing, and the edge will not ban the visitor who saw it; candidate_ban = the rule would have banned, mode is Observe. Newest ' + (alerts || []).length + '.'
+      ? 'server_error_streak = your upstream is failing, and the edge will not ban the visitor who saw it; candidate_ban = the rule would have banned, mode is Observe. '
+        + (alertsRes.truncated ? 'Newest ' + alerts.length + ' of ' + alertsRes.total + ' alerts.' : 'All ' + alertsRes.total + ' alerts are listed.')
       : 'no alerts. server_error_streak means the upstream is failing; candidate_ban means a dry run would have banned.';
 
     el('countries').tBodies[0].innerHTML = seen.map((c) => row([
