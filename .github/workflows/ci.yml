@@ -162,6 +162,16 @@ jobs:
       # Brings up edge + nginx, waits for the image's own HEALTHCHECK, asserts
       # over a socket, and tears the stack down on exit.
       - name: Compose smoke — the deployed image
+        env:
+          # Its own compose project and its own host port. The console job below
+          # brings up the same file, and on any machine where two jobs share one
+          # docker daemon (a self-hosted runner, a local act run) the default
+          # project name and the default 8080 make them the same stack: one
+          # job's `compose down` is the other's connection refused. Measured, not
+          # guessed — see the comment in docker-compose.yml.
+          COMPOSE_PROJECT_NAME: openwafci-image
+          EDGE_PORT: "8080"
+          EDGE: http://127.0.0.1:8080
         run: ./scripts/ci-gates.sh compose-smoke
 
   # The console is a page, and a page fails in ways curl cannot see: a typo in
@@ -207,6 +217,11 @@ jobs:
           # the runner is gone; a red one leaves the reviewer the page as it
           # broke. console-check.cjs writes <path> and <path>.phone.png.
           SCREENSHOT: console-evidence.png
+          # See the compose-smoke step: a separate project and port, so the two
+          # jobs cannot tear down each other's stack.
+          COMPOSE_PROJECT_NAME: openwafci-console
+          EDGE_PORT: "8090"
+          EDGE: http://127.0.0.1:8090
         run: ./scripts/ci-gates.sh console
 
       # always(): the failure case is the one worth looking at.

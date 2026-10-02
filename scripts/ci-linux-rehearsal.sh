@@ -160,6 +160,7 @@ if [ "$STAGE" = all ] || [ "$STAGE" = console ]; then
       -v "$DOCKER_SOCKET:/var/run/docker.sock" \
       --add-host=host.docker.internal:host-gateway \
       -e OPENWAF_ADMIN_TOKEN -e EDGE="$HOST_EDGE" -e SEED_ONLY=1 \
+      -e COMPOSE_PROJECT_NAME -e EDGE_PORT \
       "$COMPOSE_IMAGE" sh -euo pipefail -c '
         command -v bash >/dev/null || apk add --no-cache bash >/dev/null
         command -v curl  >/dev/null || apk add --no-cache curl >/dev/null

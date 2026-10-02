@@ -11,7 +11,16 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "8080:8080"
+      # The host port is a variable, not a literal. Two CI jobs that each bring
+      # up this file against one docker daemon otherwise fight over the same
+      # published port and the same project's containers — one job's teardown is
+      # another job's connection refused. Measured with a local Actions runner
+      # (act 0.2.89), where the image job and the console job share a daemon: the
+      # console gate died at its seeding curl with exit 7 while the image job's
+      # compose smoke was tearing the same project down. On GitHub's hosted
+      # runners each job gets its own machine, which is exactly why this never
+      # showed up there.
+      - "${EDGE_PORT:-8080}:8080"
     environment:
       OPENWAF_ADMIN_TOKEN: ${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before starting}
       OpenWaf__Policy__Mode: Enforce
