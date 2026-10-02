@@ -98,7 +98,7 @@ public sealed class WriteFailureVisibilityTests
     }
 
     [Fact]
-    public async Task A_flush_that_cannot_write_is_counted_and_readiness_names_the_pillar()
+    public async Task A_flush_that_cannot_write_is_counted_and_reported_without_gating_readiness()
     {
         await using var f = new EdgeFixture();
         Assert.Equal(HttpStatusCode.OK, (await ReadyzAsync(f)).Status);
@@ -154,7 +154,7 @@ public sealed class WriteFailureVisibilityTests
     }
 
     [Fact]
-    public async Task An_alert_that_never_reached_the_table_is_counted_and_readiness_names_it()
+    public async Task An_alert_that_never_reached_the_table_is_counted_without_taking_the_edge_out_of_service()
     {
         await using var f = new EdgeFixture();
         await BlockWrites(f, "edge_alerts");
