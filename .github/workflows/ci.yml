@@ -28,16 +28,16 @@
 # integration 173/173, smoke 28/28, first try (at d871d57). Compose gate in docker:cli against
 # the host daemon: 113/113 on Linux. Console gate in
 # mcr.microsoft.com/playwright:v1.63.0-noble - the stack seeded by docker:cli,
-# the same console-check.cjs driving it in a real Linux Chromium: 69/69. The
+# the same console-check.cjs driving it in a real Linux Chromium: 70/70. The
 # only wall clock ever measured for the source job is 1:02.81 cold (first
 # rehearsal); later rehearsals were not re-timed, so that number is quoted as
 # measured once, not as current. So every gate this file runs has a Linux
 # number. What it does not have is a runner: the repository has no remote, so
 # this file has never executed on GitHub. It has been executed by a local
 # Actions-compatible runner (nektos/act 0.2.89, catthehacker/ubuntu:act-latest)
-# at d871d57: 5 jobs succeeded, 0 failed - lint, source (132/132, 173/173, smoke
-# 28/0), image (261 MB, compose smoke 113/0), console (69 assertions, screenshot
-# artifact, 691,696-byte zip) and freshness (pin 2026-10 = newest 2026-10).
+# at 5c44b7c: 5 jobs succeeded, 0 failed - lint, source (132/132, 173/173, smoke
+# 28/0), image (261 MB, compose smoke 113/0), console (70 assertions, screenshot
+# artifact, 692,364-byte zip) and freshness (pin 2026-10 = newest 2026-10).
 
 name: ci
 
