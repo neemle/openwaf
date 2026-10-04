@@ -23,7 +23,7 @@ namespace OpenWaf.Edge.Pipeline;
 public sealed class ResponseObservationMiddleware(
     RequestDelegate next,
     EdgeStateStore state,
-    StreakTracker tracker,
+    IStreakTracker tracker,
     BlockStore blocks,
     AlertWriter alerts,
     IGeoIpLookup geo,

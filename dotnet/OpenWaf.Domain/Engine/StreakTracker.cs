@@ -23,7 +23,7 @@ namespace OpenWaf.Domain.Engine;
 /// what keeps a shared-egress office from accumulating a ban across a whole
 /// working day.
 /// </summary>
-public sealed class StreakTracker
+public sealed class StreakTracker : IStreakTracker
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, StreakState> _states = new(StringComparer.Ordinal);
@@ -43,94 +43,12 @@ public sealed class StreakTracker
         {
             var state = GetOrCreate(sourceKey, now);
             Touch(state);
-            state.LastSeenAt = now;
-            state.LastStatusCode = statusCode;
-            if (evidence is not null) state.Apply(evidence.Value);
-
-            switch (responseClass)
-            {
-                case ResponseClass.Refusal:
-                    var withinWindow = state.LastRefusalAt is not null
-                        && now - state.LastRefusalAt.Value <= policy.StreakWindow;
-                    if (!withinWindow) state.LastAlertedRefusals = 0;
-                    state.ConsecutiveRefusals = withinWindow ? state.ConsecutiveRefusals + 1 : 1;
-                    state.LastRefusalAt = now;
-                    state.TotalRefusals++;
-                    if (state.ConsecutiveRefusals > state.MaxConsecutiveRefusals)
-                        state.MaxConsecutiveRefusals = state.ConsecutiveRefusals;
-                    // A refusal ends the server-error run, and with it the
-                    // episode: without this, a source that alternates 5xx with
-                    // 4xx keeps the "already alerted at 12" mark while its
-                    // error count restarts at 1, and the next outage is silent
-                    // until the count doubles the old mark.
-                    state.LastAlertedServerErrors = 0;
-                    state.ConsecutiveServerErrors = 0;
-                    break;
-
-                case ResponseClass.ServerError:
-                    var withinErrorWindow = state.LastRefusalAt is not null
-                        && now - state.LastRefusalAt.Value <= policy.StreakWindow;
-                    if (!withinErrorWindow) state.LastAlertedServerErrors = 0;
-                    state.ConsecutiveServerErrors = withinErrorWindow ? state.ConsecutiveServerErrors + 1 : 1;
-                    state.LastRefusalAt = now;
-                    if (state.ConsecutiveServerErrors > state.MaxConsecutiveServerErrors)
-                        state.MaxConsecutiveServerErrors = state.ConsecutiveServerErrors;
-                    // A server error is not a clean answer either, so it does
-                    // not reset the refusal streak; it just does not extend it.
-                    break;
-
-                default:
-                    state.ConsecutiveRefusals = 0;
-                    state.ConsecutiveServerErrors = 0;
-                    // A clean answer ends the episode, so the next one is
-                    // allowed (and expected) to raise its own alert.
-                    state.LastAlertedRefusals = 0;
-                    state.LastAlertedServerErrors = 0;
-                    break;
-            }
-
-            var ban = responseClass == ResponseClass.Refusal
-                && state.ConsecutiveRefusals >= policy.StreakThreshold;
-
-            // Both alerts are edge-triggered. They used to be level-triggered,
-            // which wrote one alert row per request for as long as the
-            // condition lasted, and neither condition ends on its own: a 5xx
-            // never bans, and in Observe mode nothing bans at all, so the
-            // source stays observable on every request. At N=3 a source
-            // hammering a broken upstream for 10,000 requests cost 9,998 alert
-            // rows, kept for the whole retention window, and the operator's
-            // alert list (newest 100) was one source deep. Silencing alone
-            // would be worse, because an alert that fires once and never again
-            // hides a problem that got ten times worse since. So: speak on the
-            // crossing, then again on every doubling.
-            var alert = false;
-            var banAlertDue = false;
-            if (responseClass == ResponseClass.ServerError
-                && state.ConsecutiveServerErrors >= policy.StreakThreshold)
-            {
-                alert = IsEscalation(state.LastAlertedServerErrors, state.ConsecutiveServerErrors);
-                if (alert) state.LastAlertedServerErrors = state.ConsecutiveServerErrors;
-            }
-            else if (ban)
-            {
-                banAlertDue = IsEscalation(state.LastAlertedRefusals, state.ConsecutiveRefusals);
-                if (banAlertDue) state.LastAlertedRefusals = state.ConsecutiveRefusals;
-            }
-
-            return new StreakOutcome(
-                state.ConsecutiveRefusals, state.ConsecutiveServerErrors, ban, alert, banAlertDue);
+            // The rules themselves live in one place, because the shared
+            // streak store (OPEN-52) has to apply exactly these and not a
+            // second copy of them.
+            return StreakRules.Apply(state, statusCode, responseClass, policy, now, evidence);
         }
     }
-
-    /// <summary>
-    /// Whether a count deserves a fresh alert row. Zero means this episode has
-    /// not alerted yet, so the crossing always speaks; after that only a
-    /// doubling does. A storm of S responses therefore costs O(log S) rows
-    /// instead of S, and the rows that do exist still say the useful thing:
-    /// the count is climbing and nobody has acted.
-    /// </summary>
-    private static bool IsEscalation(int lastAlerted, int current)
-        => lastAlerted == 0 || current >= lastAlerted * 2;
 
     /// <summary>Snapshot for the durable writer. Copies rather than hands out
     /// live objects, so the writer never reads half-updated state.</summary>

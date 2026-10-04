@@ -328,7 +328,7 @@ internal static class AdminEndpoints
         // measured what that assumption costs: round-robin over two edges
         // multiplied the effective threshold, and four refusals split 2+2 at a
         // threshold of 3 produced no ban at all.
-        group.MapGet("/streaks", (StreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset, string? source) =>
+        group.MapGet("/streaks", (IStreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset, string? source) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -354,7 +354,11 @@ internal static class AdminEndpoints
             ctx.Response.Headers["X-Truncated"] = (skip + streaks.Count < standing).ToString().ToLowerInvariant();
             return Results.Ok(new
             {
-                scope = "this-process",
+                // Which store this answer came from, in the answer itself. With the
+                // shared map the counts are the fleet's, and a page that still said
+                // "this-process" would be describing a different edge than the one it
+                // is talking to.
+                scope = policy.SharedStreaks ? "shared-database" : "this-process",
                 threshold = policy.StreakThreshold,
                 windowMinutes = policy.StreakWindow.TotalMinutes,
                 trackedSources = tracker.TrackedCount,
@@ -467,7 +471,7 @@ internal static class AdminEndpoints
             });
         });
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, StreakTracker tracker, DurabilityHealth durability, BlockStore blockStore, HttpContext ctx) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, DurabilityHealth durability, BlockStore blockStore, HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -549,6 +553,9 @@ internal static class AdminEndpoints
             // The window itself, next to the counter that says whether it is
             // running. "Nothing was pruned" and "nothing is due for 300 days"
             // look identical without the number the promise is measured against.
+            // Which streak store this process registered, so the counts beside
+            // it can be read as one edge's or the fleet's (OPEN-52).
+            streakScope = policyProvider.Current.SharedStreaks ? "shared-database" : "this-process",
             observationRetentionDays = (int)state.Current.Policy.ObservationRetention.TotalDays,
             banRetentionDays = (int)state.Current.Policy.BanRetention.TotalDays,
             mode = state.Current.Policy.Mode.ToString()

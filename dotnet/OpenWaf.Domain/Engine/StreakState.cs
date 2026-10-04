@@ -21,7 +21,7 @@ public sealed class StreakState
     /// episode. 0 means "no alert yet", which is what makes the crossing
     /// itself always speak. Reset when the episode ends (a clean answer, or a
     /// gap longer than the window), so the next episode gets its own alert.
-    /// See StreakTracker.IsEscalation for what counts as escalation.</summary>
+    /// See StreakRules.IsEscalation for what counts as escalation.</summary>
     public int LastAlertedRefusals;
     public int LastAlertedServerErrors;
 

@@ -32,10 +32,22 @@ builder.Services.AddDbContext<OpenWafDbContext>(options =>
     else options.UseSqlite(connectionString);
 });
 
-// One streak map per process. A multi-instance deployment therefore counts
-// each instance's traffic separately — recorded as an evolution trigger in the
-// OPEN-2 architecture decision, not hidden.
-builder.Services.AddSingleton<StreakTracker>();
+// Where the streak counters live. The default is one map per process, which
+// counts each instance's traffic separately — measured, not hidden: four
+// refusals from one address, two per edge, at a threshold of 3 produced no ban
+// anywhere (research/2026-10-01-multi-instance/, D1).
+//
+// OpenWaf:Policy:SharedStreaks=true moves the same rules onto a database row so
+// N edges mature one streak, at the cost of a round trip per observed response
+// on a path whose measured p95 is ~3 ms. It is read here, once, because it
+// selects which store the process registers; a policy PUT cannot move the
+// counters from one store to the other underneath a running process.
+if (builder.Configuration.GetValue("OpenWaf:Policy:SharedStreaks", false))
+    builder.Services.AddSingleton<IStreakTracker>(sp => new SharedStreakTracker(
+        sp.GetRequiredService<IServiceScopeFactory>(),
+        sp.GetRequiredService<ILogger<SharedStreakTracker>>()));
+else
+    builder.Services.AddSingleton<IStreakTracker>(_ => new StreakTracker());
 builder.Services.AddSingleton<EdgePolicyProvider>();
 builder.Services.AddSingleton(sp => new EdgeStateStore(
     sp.GetRequiredService<IServiceScopeFactory>(),

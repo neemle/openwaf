@@ -25,6 +25,12 @@ internal sealed class EdgePolicyOptions
     public int Ipv6KeyPrefixLength { get; set; } = 64;
     public int EngineBlockStatus { get; set; } = 403;
     public int OperatorBlockStatus { get; set; } = 301;
+
+    // Where the streak counters live. Not a runtime knob: it selects which
+    // store the process registers at startup, so changing it is a redeploy.
+    // Off by default — the in-process map costs nothing on the request path,
+    // and a single-edge deployment loses nothing by it.
+    public bool SharedStreaks { get; set; }
     // Empty by default: the configuration binder appends to an existing
     // collection rather than replacing it, so a non-empty default here would
     // leave a duplicate target in every deployment.
@@ -63,6 +69,7 @@ internal sealed class EdgePolicyOptions
         Ipv6KeyPrefixLength = Ipv6KeyPrefixLength,
         EngineBlockStatus = EngineBlockStatus,
         OperatorBlockStatus = OperatorBlockStatus,
+        SharedStreaks = SharedStreaks,
         DefaultRedirectTargets = DefaultRedirectTargets.Length == 0
             ? new[] { "https://www.iana.org/help/example-domains" }
             : DefaultRedirectTargets,

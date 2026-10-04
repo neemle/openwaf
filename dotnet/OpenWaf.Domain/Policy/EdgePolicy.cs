@@ -49,6 +49,16 @@ public sealed record EdgePolicy
     /// <summary>A source state nobody has touched for this long is evicted.</summary>
     public TimeSpan StateIdleTtl { get; init; } = TimeSpan.FromHours(2);
 
+    /// <summary>Where the streak counters live (OPEN-52). False — the default —
+    /// is the in-process map: no I/O on the request path, and a threshold that
+    /// is per instance (measured: 2+2 over two edges at a threshold of 3 banned
+    /// nobody). True moves the same rules to a database row, so N edges mature
+    /// one streak, at the cost of a round trip per observed response.
+    /// Startup-time only: it decides which store the process registers, and a
+    /// policy that changed underneath a running process would leave the streaks
+    /// in the store the old setting chose.</summary>
+    public bool SharedStreaks { get; init; }
+
     /// <summary>How long a ban's evidence row survives after it stops being live.</summary>
     public TimeSpan BanRetention { get; init; } = TimeSpan.FromDays(7);
 

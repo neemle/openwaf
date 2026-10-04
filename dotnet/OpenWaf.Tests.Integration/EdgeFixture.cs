@@ -12,7 +12,13 @@ namespace OpenWaf.Tests.Integration;
 /// </summary>
 internal sealed class EdgeFixture : IAsyncDisposable
 {
-    private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"openwaf-test-{Guid.NewGuid():N}.db");
+    private readonly string _dbPath;
+
+    /// <summary>True when the caller passed a database to share with another
+    /// fixture, in which case this fixture must not be the one that deletes it.
+    /// Two edges on one database is the multi-instance case (OPEN-52), and the
+    /// file is the thing under test.</summary>
+    private readonly bool _sharedDb;
 
     public FakeUpstream Upstream { get; } = FakeUpstream.Start();
 
@@ -29,8 +35,12 @@ internal sealed class EdgeFixture : IAsyncDisposable
         int? refreshTtlSeconds = null,
         int? observationRetentionDays = null,
         int? banRetentionDays = null,
-        string? adminToken = AdminToken)
+        string? adminToken = AdminToken,
+        string? dbPath = null,
+        bool sharedStreaks = false)
     {
+        _sharedDb = dbPath is not null;
+        _dbPath = dbPath ?? Path.Combine(Path.GetTempPath(), $"openwaf-test-{Guid.NewGuid():N}.db");
         Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseSetting("ConnectionStrings:OpenWaf", $"Data Source={_dbPath}");
@@ -55,6 +65,10 @@ internal sealed class EdgeFixture : IAsyncDisposable
                 builder.UseSetting("OpenWaf:Policy:ObservationRetentionDays", ord.ToString());
             if (banRetentionDays is { } brd)
                 builder.UseSetting("OpenWaf:Policy:BanRetentionDays", brd.ToString());
+            // Which streak store the process registers. Off is the default and
+            // the shape every other fixture runs; on is the multi-instance case
+            // where two of these fixtures share one database.
+            builder.UseSetting("OpenWaf:Policy:SharedStreaks", sharedStreaks ? "true" : "false");
             builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
         });
     }
@@ -78,6 +92,6 @@ internal sealed class EdgeFixture : IAsyncDisposable
         Upstream.RequestCount = 0;
         await Upstream.DisposeAsync();
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        if (File.Exists(_dbPath)) File.Delete(_dbPath);
+        if (!_sharedDb && File.Exists(_dbPath)) File.Delete(_dbPath);
     }
 }

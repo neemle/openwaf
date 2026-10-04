@@ -5,7 +5,7 @@ using OpenWaf.Domain.Security;
 namespace OpenWaf.Infrastructure.Persistence;
 
 /// <summary>
-/// Six tables, all small. The edge never queries them on the request path —
+/// Seven tables, all small. The edge never queries them on the request path —
 /// <see cref="EdgeStateStore"/> holds the snapshot it reads — so the schema is
 /// sized for operator inspection and for explaining a ban after the fact, not
 /// for throughput.
@@ -18,6 +18,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
     public DbSet<CountryRule> CountryRules => Set<CountryRule>();
     public DbSet<EdgeAlert> Alerts => Set<EdgeAlert>();
     public DbSet<PolicySetting> PolicySettings => Set<PolicySetting>();
+    public DbSet<SourceStreak> Streaks => Set<SourceStreak>();
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
@@ -62,6 +63,24 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
             e.Property(o => o.LastCountryCode).HasMaxLength(2);
             e.Property(o => o.LastCity).HasMaxLength(128);
             e.Property(o => o.LastRegion).HasMaxLength(128);
+        });
+
+        mb.Entity<SourceStreak>(e =>
+        {
+            e.ToTable("source_streaks");
+            e.HasKey(t => t.SourceKey);
+            e.Property(t => t.SourceKey).HasMaxLength(128);
+            e.HasIndex(t => t.LastSeenAt);
+            e.Property(t => t.LastPath).HasMaxLength(512);
+            e.Property(t => t.LastUserAgent).HasMaxLength(256);
+            e.Property(t => t.LastCountryCode).HasMaxLength(2);
+            e.Property(t => t.LastCity).HasMaxLength(128);
+            e.Property(t => t.LastRegion).HasMaxLength(128);
+            // The streak row is written by every edge that sees the source, so
+            // it is the one table in this schema where two writers routinely
+            // collide. The token is what turns that collision into a retry
+            // instead of a lost refusal.
+            e.Property(t => t.Version).IsConcurrencyToken();
         });
 
         mb.Entity<CountryRule>(e =>

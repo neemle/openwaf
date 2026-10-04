@@ -1,4 +1,7 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection;
 using OpenWaf.Infrastructure.Persistence;
 
 namespace OpenWaf.Edge.Startup;
@@ -36,10 +39,10 @@ internal sealed class EdgeStateWarmer(
         switch (strategy.ToLowerInvariant())
         {
             case "ensurecreated":
-                await db.Database.EnsureCreatedAsync(cancellationToken);
+                await CreateSchemaAsync(db, migrate: false, cancellationToken);
                 break;
             case "migrate":
-                await db.Database.MigrateAsync(cancellationToken);
+                await CreateSchemaAsync(db, migrate: true, cancellationToken);
                 break;
             default:
                 log.LogInformation("edge: schema management left to the operator (OPENWAF_SCHEMA={Strategy})", strategy);
@@ -50,6 +53,42 @@ internal sealed class EdgeStateWarmer(
         log.LogInformation(
             "edge: warmed up — {Operator} operator blocks, {Engine} engine bans, {Allow} allow entries",
             state.Current.OperatorBlocks.Count, state.Current.EngineBans.Count, state.Current.AllowEntries.Count);
+    }
+
+    /// <summary>
+    /// Bring the schema up, and survive losing the race for it.
+    ///
+    /// Two edges on one database start at the same moment in every deployment
+    /// that shares the block list — and in the shared-streak store (OPEN-52)
+    /// that is the configuration, not an accident. Measured with two processes
+    /// against one SQLite file: the first created the tables, the second died in
+    /// <c>StartAsync</c> with <c>SQLite Error 1: 'table "allow_entries" already
+    /// exists'</c>, hosting reported "Hosting failed to start", and the process
+    /// never listened on its port. What has to be true is that the schema exists,
+    /// not that this process was the one that made it, so the loser re-checks and
+    /// carries on.
+    /// </summary>
+    private async Task CreateSchemaAsync(OpenWafDbContext db, bool migrate, CancellationToken ct)
+    {
+        try
+        {
+            if (migrate) await db.Database.MigrateAsync(ct);
+            else await db.Database.EnsureCreatedAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            // Give the winner a moment to finish, then ask the question that
+            // matters. If the tables are there, this edge serves against them;
+            // if they are not, the failure was something else and the process
+            // must still refuse to start.
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+            var creator = ((IInfrastructure<IServiceProvider>)db.Database).Instance
+                .GetRequiredService<IRelationalDatabaseCreator>();
+            if (!await creator.ExistsAsync(ct)) throw;
+            log.LogWarning(
+                "edge: the schema was being created by another instance ({Error}); continuing against it.",
+                ex.Message);
+        }
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

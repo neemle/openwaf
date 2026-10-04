@@ -54,6 +54,11 @@ public sealed class RetentionWorker : BackgroundService
                 .Where(b => b.Source == BlockSource.Engine && b.ExpiresAt != null && b.ExpiresAt < now - policy.BanRetention)
                 .ExecuteDeleteAsync(ct);
             await db.Alerts.Where(a => a.CreatedAt < now - policy.BanRetention).ExecuteDeleteAsync(ct);
+            // The shared streak map (OPEN-52) is the one table this edge writes
+            // on the request path, so it is also the one that could grow without
+            // bound if nothing swept it. Same window as observations: a source
+            // key stops being kept after this long without traffic.
+            await db.Streaks.Where(t => t.LastSeenAt < now - policy.ObservationRetention).ExecuteDeleteAsync(ct);
             _health.RecordSuccess(DurabilityHealth.Retention);
         }
         catch (Exception ex)

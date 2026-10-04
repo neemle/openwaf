@@ -386,8 +386,14 @@ async function load() {
     // FILTERED count while trackedSources stays the whole map, and that pair is
     // the honest reading of "one of these many".
     el('streaknote').textContent =
-      streaks.scope !== 'this-process' ? 'unknown scope'
-        : 'this edge process only — '
+      streaks.scope !== 'this-process' && streaks.scope !== 'shared-database' ? 'unknown scope'
+        : (streaks.scope === 'shared-database'
+            // The streaks in this table were counted by every edge sharing the
+            // database, not only by the one serving this page (OPEN-52). Saying
+            // "this edge process only" here would understate what the operator
+            // is looking at.
+            ? 'shared across every edge on this database — '
+            : 'this edge process only — ')
           + (obsSource
             ? (Number(streaks.standingStreaks) === 0
                 ? 'filtered to ' + obsSource + ': nothing standing for this source'

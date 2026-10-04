@@ -113,8 +113,16 @@ Recorded because they are the places a reader will otherwise step in again.
      and 16 (D5). So the per-request growth is gone and the per-instance
      duplication is not, because both are decided by a counter that lives in the
      process.
-   The block list is already shared through the database; the streak map is not.
-   Move the streak map when the threshold has to be exact behind a load balancer
-   — it costs a round trip on a path whose measured p95 is ~3 ms.
+   The block list is already shared through the database; the streak map is not
+   by default. `OpenWaf:Policy:SharedStreaks=true` (OPEN-52) moves the map onto a
+   database row, so the threshold is the fleet's; it costs a round trip per
+   observed response on a path whose measured p95 is ~3 ms, plus an
+   optimistic-concurrency retry when two edges touch one source at the same
+   moment. Re-measured on the tree that shipped it, two edge processes on one
+   SQLite file at a 5 s TTL: the third refusal arrived at the edge that had seen
+   two, both answered `consecutiveRefusals: 3` with `scope: shared-database`, and
+   the second edge enforced the ban 4 s later. The same run is what found the
+   schema race — two edges creating the schema at once used to kill the loser
+   with `table "allow_entries" already exists`.
 4. A need for a raw request log → the GDPR question the reference repo never
    closed comes back with sharper edges.

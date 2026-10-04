@@ -174,17 +174,20 @@ warning naming the key and the value, and `DecisionEngine` refuses to put a
 status the wire cannot carry (outside 100–999) on a response at all, answering
 403 instead. The ranges live in one file, `OpenWaf.Domain/Policy/PolicyBounds.cs`.
 
-Three keys are not policy and cannot be changed at runtime. One decides how long
-this process may keep enforcing a list that is already out of date; the other two
-decide how long the data behind the privacy promise sits in storage, and are
+Four keys are not policy and cannot be changed at runtime. One decides how long
+this process may keep enforcing a list that is already out of date; two decide
+how long the data behind the privacy promise sits in storage, and are
 startup-time because widening a retention window is a deployment decision, not
-something a request should be able to do:
+something a request should be able to do; the fourth decides where the streak
+counters live, which is a startup choice because it selects the store the
+process registers:
 
 | key | default | meaning |
 |-----|---------|---------|
 | `OpenWaf:State:RefreshTtlSeconds` | `30` | how stale the in-memory block list may get. On a single edge this is invisible; behind a load balancer it **is** the propagation delay — 23.7 s measured at ~36 req/s in `research/2026-10-01-multi-instance/`. Anything outside 1–300 aborts startup: the process exits non-zero and the log names the key. In Docker the container stays `Up` with nothing listening until the image `HEALTHCHECK` marks it unhealthy — that is what any startup failure in this image looks like, not a special case. `/healthz` reports the value an operator actually got, as `snapshotTtlSeconds`. |
 | `OpenWaf:Policy:ObservationRetentionDays` | `7` | how long a `source_observations` row survives past its last request. 1–365 whole days; anything else aborts startup naming the key, exactly as `RefreshTtlSeconds` does rather than falling back to 7 — a silently widened window keeps rows longer than the deployment asked for and nothing would say so. Surfaced as `observationRetentionDays` on `/admin-api/state` and `/admin-api/policy`, and as `rows are pruned after Nd` on the console. |
 | `OpenWaf:Policy:BanRetentionDays` | `7` | how long an expired engine ban and an alert stay readable after they stopped being live. Same 1–365 bound, same startup refusal, surfaced as `banRetentionDays` and `alerts are pruned after Nd`. Two keys rather than one because the two windows answer different questions, and their sharing 7 days was coincidence. Operator-written rows are never pruned by either window. |
+| `OpenWaf:Policy:SharedStreaks` | `false` | where the streak counters live. `false` is the in-process map: no I/O on the request path, and a threshold counted per instance. `true` moves the same rules onto a row in the database, so N edges mature one streak — the gap measured in `research/2026-10-01-multi-instance/` (four refusals split 2+2 over two edges at a threshold of 3 banned nobody). It costs one round trip per observed response and one optimistic-concurrency retry when two edges touch the same source at once. `/admin-api/state` answers `streakScope`, and `/admin-api/streaks` answers `scope` as `this-process` or `shared-database`, because a count is meaningless without the store it came from. |
 
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
@@ -815,7 +818,7 @@ On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
 retention window as configuration: build 0 warnings / 0 errors, unit **132/132**,
-integration **185/185 in 19 s**, console **78 assertions, 0 failed**, smoke
+integration **191/191 in 32 s**, console **78 assertions, 0 failed**, smoke
 **passed 28, failed 0**. Carried from the 2026-10-02 run and not re-measured
 since: compose **209 passed, 0 failed**, image 261 MB, 0 containers left behind,
 enforcement lag 33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
@@ -826,7 +829,7 @@ collections — answered **157 passed, 16 failed**, every one of them `Timed out
 waiting for the entry point to build the IHost after 00:05:00`
 (`/tmp/c26_int3.log`), and with `xunit.parallelizeTestCollections=false` the same
 tree answered **173/173 in 23 s** (`/tmp/c26_int4.log`). Re-measured 2026-10-04,
-the default parallel scheduling answered **185/185 in 19 s**, and the same tree
+the default parallel scheduling answered **191/191 in 32 s**, and the same tree
 run inside a filesystem-and-network sandbox failed **every** fixture with exactly
 that timeout — a test host that cannot bind a loopback socket hangs in this
 shape. Scheduling is one variable in that symptom; whether the test host can
@@ -971,13 +974,18 @@ Stated, because a defence that hides its failure modes is not a defence.
 * **Geo is a probabilistic claim about an address**, not a fact about a person.
   The 451 body says so. The database is pinned by a build argument and ages with
   the image, so `/healthz` reports its build date and `geoStale`.
-* **Streak state is per process, and that is measured, not assumed.** Round-robin
-  over two edges multiplies the effective threshold by the instance count: four
-  refusals from one address, two per edge, at a threshold of 3, produced no ban
-  at all. A block issued by one edge is enforced by the other after up to
-  `OpenWaf:State:RefreshTtlSeconds` (23.7 s measured at ~36 req/s). The block
-  list is already shared through the database; the streak map is not. Numbers,
-  method and caveats: `research/2026-10-01-multi-instance/RESULTS.md`.
+* **Streak state is per process by default, and that is measured, not assumed.**
+  Round-robin over two edges multiplies the effective threshold by the instance
+  count: four refusals from one address, two per edge, at a threshold of 3,
+  produced no ban at all. A block issued by one edge is enforced by the other
+  after up to `OpenWaf:State:RefreshTtlSeconds` (23.7 s measured at ~36 req/s).
+  `OpenWaf:Policy:SharedStreaks=true` moves the counters into the database so the
+  threshold is the fleet's, and it is what the last sentence of that finding
+  costs: re-measured on this tree with two real edge processes on one SQLite file
+  at a 5 s TTL, the third refusal landed at the edge that had seen only two, both
+  edges then answered `consecutiveRefusals: 3` with `scope: shared-database`, and
+  the edge that never saw a third refusal started enforcing the ban 4 s later.
+  Numbers, method and caveats: `research/2026-10-01-multi-instance/RESULTS.md`.
 * **Aggregates, not a request log.** `source_observations` keeps counters and
   the last-seen evidence per source, and ages out after
   `OpenWaf:Policy:ObservationRetentionDays` (default 7, 1–365). Raw IPs are not

@@ -17,7 +17,7 @@ namespace OpenWaf.Infrastructure.Persistence;
 public sealed class ObservationWriter : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly StreakTracker _tracker;
+    private readonly IStreakTracker _tracker;
     private readonly EdgePolicyProvider _policy;
     private readonly DurabilityHealth _health;
     private readonly ILogger<ObservationWriter> _log;
@@ -26,7 +26,7 @@ public sealed class ObservationWriter : BackgroundService
 
     public ObservationWriter(
         IServiceScopeFactory scopeFactory,
-        StreakTracker tracker,
+        IStreakTracker tracker,
         EdgePolicyProvider policy,
         DurabilityHealth health,
         ILogger<ObservationWriter> log)
