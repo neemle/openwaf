@@ -111,6 +111,17 @@ check 'a bystander is untouched' 404 \
   "$(code -H "X-Forwarded-For: $Bystander" "$(from anything)")"
 check 'the refusal explains itself' blocked_by_policy \
   "$(curl -s -H "X-Forwarded-For: $SCANNER" "$(from anything)" | python3 -c 'import sys,json;print(json.load(sys.stdin)["error"])')"
+# The refusal in the visitor's language (OPEN-57). A browser named text/html, so
+# it gets sentences; the same refusal stays JSON for the client that did not ask.
+check 'a browser gets a page it can read, not a JSON blob' 'text/html; charset=utf-8' \
+  "$(curl -s -o /dev/null -w '%{content_type}' -H 'Accept: text/html,*/*' \
+      -H "X-Forwarded-For: $SCANNER" "$(from anything)")"
+check 'the page carries the reference an operator can look up' yes \
+  "$(curl -s -H 'Accept: text/html' -H "X-Forwarded-For: $SCANNER" "$(from anything)" \
+      | grep -q 'Reference:' && echo yes || echo no)"
+check 'and the same refusal is still JSON for a client that parses it' blocked_by_policy \
+  "$(curl -s -H 'Accept: */*' -H "X-Forwarded-For: $SCANNER" "$(from anything)" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["error"])')"
 check 'the ban carries a Retry-After' yes \
   "$(curl -s -D- -o /dev/null -H "X-Forwarded-For: $SCANNER" "$(from anything)" | grep -qi '^retry-after:' && echo yes || echo no)"
 
@@ -159,6 +170,9 @@ check 'add a blocking path rule' 204 \
       "http://127.0.0.1:$EDGE_PORT/admin-api/rules")"
 check 'the path is refused rather than proxied' 403 \
   "$(code -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)")"
+check 'a browser gets the same refusal in sentences' yes \
+  "$(curl -s -H 'Accept: text/html' -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)" \
+      | grep -q 'This path is refused on this site.' && echo yes || echo no)"
 check 'the refusal names the rule and not the pattern' yes \
   "$(curl -s -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)" | grep -q blocked_by_rule && echo yes || echo no)"
 check 'a pattern that could never match is refused' 400 \

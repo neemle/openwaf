@@ -1,5 +1,6 @@
 using OpenWaf.Domain.Engine;
 using OpenWaf.Domain.Policy;
+using OpenWaf.Domain.Responses;
 using OpenWaf.Infrastructure.Geo;
 using OpenWaf.Infrastructure.Persistence;
 
@@ -71,12 +72,18 @@ public sealed class EdgeGuardMiddleware(
         ctx.Response.StatusCode = 429;
         var seconds = Math.Max(1, (int)Math.Ceiling((rate.WindowEnd - now).TotalSeconds));
         ctx.Response.Headers.RetryAfter = seconds.ToString();
-        await ctx.Response.WriteAsJsonAsync(new BlockedBody(
-            "rate_limited",
-            $"rate_{rate.Count}_of_{policy.RateLimitPerWindow}",
-            rate.WindowEnd.ToString("O"),
-            "This source asked more often than this site allows. The pause ends on its own; "
-            + "if it is wrong, an operator can raise the budget or allowlist the address."));
+        log.LogInformation("edge: {Verdict} {Ip} {Path} ({Count} over a budget of {Limit})",
+            EdgeVerdict.BlockRate, ctx.Connection.RemoteIpAddress, ctx.Request.Path.Value ?? "/",
+            rate.Count, policy.RateLimitPerWindow);
+        await WriteRefusalAsync(ctx, BlockPage.PrefersHtml(ctx.Request.Headers.Accept.ToString()),
+            EdgeVerdict.BlockRate, $"rate_{rate.Count}_of_{policy.RateLimitPerWindow}",
+            rate.WindowEnd, seconds, now,
+            () => ctx.Response.WriteAsJsonAsync(new BlockedBody(
+                "rate_limited",
+                $"rate_{rate.Count}_of_{policy.RateLimitPerWindow}",
+                rate.WindowEnd.ToString("O"),
+                "This source asked more often than this site allows. The pause ends on its own; "
+                + "if it is wrong, an operator can raise the budget or allowlist the address.")));
 
         if (!rate.BreachStarted) return true;
 
@@ -153,6 +160,15 @@ public sealed class EdgeGuardMiddleware(
 
         ctx.Response.StatusCode = decision.StatusCode;
 
+        // OPEN-57: the refusal is written in the language of whoever asked. A
+        // browser named text/html in Accept, so it gets sentences; everything
+        // else — including `Accept: */*`, which is "I did not think about it"
+        // and is what curl, monitors and SDKs send — gets the JSON body it has
+        // always got. The status and the headers are decided before this line
+        // and are not touched by it: a 429 that turns into a friendly page must
+        // stay a 429.
+        var wantsHtml = BlockPage.PrefersHtml(ctx.Request.Headers.Accept.ToString());
+
         switch (decision.Verdict)
         {
             case EdgeVerdict.BlockOperator when decision.Location is not null:
@@ -162,17 +178,20 @@ public sealed class EdgeGuardMiddleware(
 
             case EdgeVerdict.BlockEngine:
                 if (decision.Location is not null) ctx.Response.Headers.Location = decision.Location;
+                var engineRetry = 0;
                 if (decision.ExpiresAt is { } expires)
                 {
-                    var seconds = Math.Max(1, (int)Math.Ceiling((expires - now).TotalSeconds));
-                    ctx.Response.Headers.RetryAfter = seconds.ToString();
+                    engineRetry = Math.Max(1, (int)Math.Ceiling((expires - now).TotalSeconds));
+                    ctx.Response.Headers.RetryAfter = engineRetry.ToString();
                 }
-                await ctx.Response.WriteAsJsonAsync(new BlockedBody(
-                    "blocked_by_policy",
-                    decision.Reason,
-                    decision.ExpiresAt?.ToString("O"),
-                    "This decision was made automatically from the responses your source produced. " +
-                    "If it is wrong, an operator can clear it."));
+                await WriteRefusalAsync(ctx, wantsHtml, EdgeVerdict.BlockEngine, decision.Reason,
+                    decision.ExpiresAt, engineRetry, now,
+                    () => ctx.Response.WriteAsJsonAsync(new BlockedBody(
+                        "blocked_by_policy",
+                        decision.Reason,
+                        decision.ExpiresAt?.ToString("O"),
+                        "This decision was made automatically from the responses your source produced. " +
+                        "If it is wrong, an operator can clear it.")));
                 break;
 
             case EdgeVerdict.BlockRule:
@@ -181,27 +200,58 @@ public sealed class EdgeGuardMiddleware(
                 // while the pattern in a 403 body tells an anonymous visitor
                 // exactly which payload to change. The pattern goes to the log
                 // and to the alert, which are the operator's channels.
-                await ctx.Response.WriteAsJsonAsync(new BlockedBody(
-                    "blocked_by_rule",
-                    decision.Reason,
-                    null,
-                    "This path matches a rule written for this site. If it is wrong, " +
-                    "the operator who wrote it can remove it."));
+                await WriteRefusalAsync(ctx, wantsHtml, EdgeVerdict.BlockRule, decision.Reason,
+                    null, 0, now,
+                    () => ctx.Response.WriteAsJsonAsync(new BlockedBody(
+                        "blocked_by_rule",
+                        decision.Reason,
+                        null,
+                        "This path matches a rule written for this site. If it is wrong, " +
+                        "the operator who wrote it can remove it.")));
                 break;
 
             case EdgeVerdict.GeoReject:
-                await ctx.Response.WriteAsJsonAsync(new BlockedBody(
-                    "region_not_supported",
-                    decision.Reason,
-                    null,
-                    "Location is inferred from the address, not known about you; VPNs and misattributed " +
-                    "ranges are wrong sometimes. If you are a real customer, an operator can allow you in."));
+                await WriteRefusalAsync(ctx, wantsHtml, EdgeVerdict.GeoReject, decision.Reason,
+                    null, 0, now,
+                    () => ctx.Response.WriteAsJsonAsync(new BlockedBody(
+                        "region_not_supported",
+                        decision.Reason,
+                        null,
+                        "Location is inferred from the address, not known about you; VPNs and misattributed " +
+                        "ranges are wrong sometimes. If you are a real customer, an operator can allow you in.")));
                 break;
 
             default:
-                await ctx.Response.WriteAsync(string.Empty);
+                // An operator block that is not a redirect has no reference to
+                // show: its reason is the operator's own note about a source,
+                // not a message to this visitor. The page says the fact and
+                // points at the operator, which is all the visitor can act on.
+                if (wantsHtml)
+                {
+                    ctx.Response.ContentType = "text/html; charset=utf-8";
+                    await ctx.Response.WriteAsync(
+                        BlockPage.Render(EdgeVerdict.BlockOperator, null, decision.ExpiresAt, 0, now));
+                }
+                else
+                {
+                    await ctx.Response.WriteAsync(string.Empty);
+                }
                 break;
         }
+    }
+
+    /// <summary>
+    /// One refusal, two bodies. The JSON is the answer that has always been
+    /// given, kept byte for byte for the clients that parse it; the page is the
+    /// same facts for the clients that render it.
+    /// </summary>
+    private static Task WriteRefusalAsync(
+        HttpContext ctx, bool wantsHtml, EdgeVerdict verdict, string? reference,
+        DateTimeOffset? expiresAt, int retryAfterSeconds, DateTimeOffset now, Func<Task> json)
+    {
+        if (!wantsHtml) return json();
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        return ctx.Response.WriteAsync(BlockPage.Render(verdict, reference, expiresAt, retryAfterSeconds, now));
     }
 }
 

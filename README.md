@@ -113,6 +113,41 @@ answer ends the episode, which lets the next outage announce itself again.
 `A_dry_run_announces_each_candidate_ban_twice_at_most_rather_than_once_per_request`
 are the tests; both fail with the edge detection removed.
 
+### A refusal is written for the person who got it
+
+Every refusal used to be one JSON body. The operator reads the listings; the
+only audience that can act on a refusal — the office whose address tripped a
+streak, the visitor who followed a link into a path a rule refuses — cannot do
+anything with `{"error":"blocked_by_policy","reason":"3 consecutive refusals…"}`.
+So the guard negotiates the **body** by `Accept`: a client that names
+`text/html` or `application/xhtml+xml` with q>0 gets sentences, everything else
+gets the JSON it has always got. `Accept: */*` is *not* a request for HTML — it
+means "I did not think about it", and it is what curl, monitors and SDKs send,
+which are exactly the clients that parse the body.
+
+Three rules the renderer exists to keep:
+
+* **the status never changes.** Negotiation changes the body, never the answer.
+  A 429 that became 200 because a browser looked at it would be a defence that
+  switches itself off when observed.
+* **nothing is fetched.** Inline CSS, no script, no font, no image, no link, and
+  `robots=noindex` so a refusal never becomes an indexed page. The page goes to
+  anonymous visitors and the runtime image is distroless: everything the visitor
+  needs arrived in these bytes.
+* **the operator's note is never shown.** An operator block's `reason` is free
+  text typed during an incident ("confirmed scraper"). It is an internal note
+  about a source, so that branch renders the fact and no reference; the note
+  stays in the listings.
+
+What the page does carry is the machine reference the JSON already carried —
+`rule_12`, `country_denied_DE`, `rate_3_of_2`, a ban's reason — plus
+`Retry-After` and the expiry in UTC, in words. That reference is the string the
+visitor quotes and the string the operator searches the listings for, which is
+the whole point of the page. `BlockPage` is a pure function in the domain (no
+`HttpContext`, no I/O), so the wording is testable without a pipeline; the wire
+half is `RefusalPageTests` and four smoke lines that ask a real edge what a
+browser and what curl get for the same refusal.
+
 ### The toggle
 
 Automatic banning is a mode, not a replacement:
@@ -877,8 +912,8 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-request budget on it: build 0 warnings / 0 errors, unit **207/207**, integration
-**219/219 in 20 s**, console **90 assertions, 0 failed**, smoke **passed 48,
+refusal page on it: build 0 warnings / 0 errors, unit **227/227**, integration
+**225/225 in 20 s**, console **90 assertions, 0 failed**, smoke **passed 52,
 failed 0**, and compose **209 passed, 0 failed** against the built image at
 261 MB. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
@@ -1087,6 +1122,12 @@ Stated, because a defence that hides its failure modes is not a defence.
   and `requestRulesError` on `/admin-api/state`, a NOT READ line over the rules
   table — instead of freezing the operator's block list, which is the failure
   this file keeps warning about.
+* **A browser gets a page, and the page is not the operator's.** The wording is
+  ours, one template, fixed per verdict. An operator who wants their own brand
+  and their own sentence on a block page cannot have one yet — the extension
+  point is the reference, not the template. And the page never renders what the
+  operator typed about a source, so a visitor learns the verdict and nothing
+  else.
 * **A path rule is matched on every request.** The scan is a linear walk over
   the live rules, capped at 500 of them, and the pattern language is a glob
   rather than a regex so no pattern can backtrack exponentially against a path
@@ -1100,14 +1141,14 @@ Stated, because a defence that hides its failure modes is not a defence.
 
 ```
 dotnet/
-  OpenWaf.Domain/          pure decision core: source key, streak, ordered decision
+  OpenWaf.Domain/          pure decision core: source key, streak, ordered decision, refusal page
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      207 tests over the decision logic, the budget window and the durability counters
-  OpenWaf.Tests.Integration/  219 tests driving the real pipeline against a fake upstream
-scripts/smoke.sh           48 assertions against a running edge + a real upstream
+  OpenWaf.Tests.Unit/      227 tests over the decision logic, the budget window, the refusal wording and the durability counters
+  OpenWaf.Tests.Integration/  225 tests driving the real pipeline against a fake upstream
+scripts/smoke.sh           52 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     209 assertions against the built image (compose + nginx)
-scripts/console-check.cjs    75 assertions against the page, in a real Chromium
+scripts/console-check.cjs    90 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
 .github/workflows/geo-freshness.yml  the same check on a schedule

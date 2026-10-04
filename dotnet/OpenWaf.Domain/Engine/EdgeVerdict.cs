@@ -21,5 +21,10 @@ public enum EdgeVerdict
     /// <summary>Passed. An observe-action request rule matched, and the guard
     /// records it — the verdict exists so "nothing matched" and "a rule matched
     /// and was told to watch" are different answers.</summary>
-    PassRuleObserved = 7
+    PassRuleObserved = 7,
+    /// <summary>Refused for asking too often (OPEN-56). Produced by the guard
+    /// rather than by the ordered decision, because it is the only pillar that
+    /// reads live state; it is still one answer from the one place that may
+    /// refuse a request, and it deserves a name in the log for that.</summary>
+    BlockRate = 8
 }
