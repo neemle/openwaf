@@ -134,6 +134,15 @@ public sealed class SharedStreakTests
 
             var state = await (await b.Client.GetAsync($"/admin-api/state?token={EdgeFixture.AdminToken}")).Content.ReadAsStringAsync();
             Assert.Contains("\"streakScope\":\"shared-database\"", state);
+
+            // And the bound beside the count is the one that actually applies.
+            // A cap is a property of one process's memory; the shared store is
+            // bounded by time, so naming a cap there would name a limit nothing
+            // enforces.
+            Assert.Contains("\"maxTrackedSources\":null", shared);
+            Assert.Contains("\"trackedRetentionDays\":7", shared);
+            Assert.Contains("\"trackedIdleMinutes\":120", shared);
+            Assert.Contains("\"maxTrackedSources\":10000", localBody);
         }
         finally { if (File.Exists(db)) File.Delete(db); }
     }

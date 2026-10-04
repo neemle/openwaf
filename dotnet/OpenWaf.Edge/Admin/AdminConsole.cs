@@ -404,7 +404,14 @@ async function load() {
           + '; threshold ' + streaks.threshold
           + ' within ' + streaks.windowMinutes + ' min; '
           + (obsSource ? 'the unfiltered map holds ' : '') + streaks.trackedSources
-          + ' sources tracked, map capped at ' + streaks.maxTrackedSources;
+          + ' sources tracked, '
+          + (streaks.maxTrackedSources == null
+            // Shared store: no cap exists, so the sentence names the bound that
+            // does — idle rows leave the listing, and rows are deleted with the
+            // retention window.
+            ? 'idle ones drop out after ' + streaks.trackedIdleMinutes
+              + ' min and rows are pruned after ' + streaks.trackedRetentionDays + 'd'
+            : 'map capped at ' + streaks.maxTrackedSources);
     // The bar is a share of the busiest country, not of some absolute scale:
     // what an operator wants out of this table is "where is the traffic coming
     // from right now", and that is a comparison. Widths are percentages of the
@@ -437,6 +444,16 @@ async function load() {
       : 'no alerts. server_error_streak means the upstream is failing; candidate_ban means a dry run would have banned.';
     if (state.banRetentionDays != null)
       el('alertnote').textContent += ' · alerts are pruned after ' + state.banRetentionDays + 'd';
+    // Whether a raised alert reaches anything on its own. A row is read by
+    // whoever opens this page; a push is what fires at 03:00. The host and not
+    // the URL: a webhook URL carries its secret in the path, and this page is
+    // rendered from a response an operator's browser fetches.
+    el('alertnote').textContent += state.alertWebhookConfigured
+      ? ' · pushed to ' + state.alertWebhookHost
+        + (state.alertWebhookDelivered > 0 ? ', ' + state.alertWebhookDelivered + ' delivered' : '')
+        + (state.alertWebhookFailures > 0 ? ', ' + state.alertWebhookFailures + ' push failures' : '')
+        + (state.alertWebhookLost > 0 ? ', ' + state.alertWebhookLost + ' dropped for a full queue' : '')
+      : ' · not pushed anywhere: each row waits for someone to open this page';
 
     el('countries').tBodies[0].innerHTML = seen.map((c) => row([
       { v: c.code }, { v: c.sources, n: true }, { v: c.refusals, n: true },

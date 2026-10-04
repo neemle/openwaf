@@ -19,6 +19,13 @@ internal sealed class FakeUpstream : IAsyncDisposable
     public int RequestCount;
     public List<string> Paths = [];
 
+    /// <summary>What the upstream was asked to hold, per request that sent a
+    /// body. The edge's alert push POSTs one, and the whole point of that
+    /// feature is what arrives at the endpoint — a path alone cannot show it.
+    /// Recorded only when a body was sent, so the proxy traffic that dominates
+    /// a run stays an empty list.</summary>
+    public List<string> Bodies = [];
+
     /// <summary>What this upstream answers for a path.</summary>
     public Func<string, int> StatusFor { get; set; } = _ => StatusCodes.Status404NotFound;
 
@@ -47,6 +54,12 @@ internal sealed class FakeUpstream : IAsyncDisposable
                 var path = context.Request.Url?.AbsolutePath ?? "/";
                 Interlocked.Increment(ref RequestCount);
                 lock (Paths) Paths.Add(path);
+                if (context.Request.HasEntityBody)
+                {
+                    using var reader = new System.IO.StreamReader(context.Request.InputStream);
+                    var body = reader.ReadToEnd();
+                    lock (Bodies) Bodies.Add(body);
+                }
 
                 context.Response.StatusCode = StatusFor(path);
                 context.Response.OutputStream.Close();

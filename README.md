@@ -188,6 +188,8 @@ process registers:
 | `OpenWaf:Policy:ObservationRetentionDays` | `7` | how long a `source_observations` row survives past its last request. 1–365 whole days; anything else aborts startup naming the key, exactly as `RefreshTtlSeconds` does rather than falling back to 7 — a silently widened window keeps rows longer than the deployment asked for and nothing would say so. Surfaced as `observationRetentionDays` on `/admin-api/state` and `/admin-api/policy`, and as `rows are pruned after Nd` on the console. |
 | `OpenWaf:Policy:BanRetentionDays` | `7` | how long an expired engine ban and an alert stay readable after they stopped being live. Same 1–365 bound, same startup refusal, surfaced as `banRetentionDays` and `alerts are pruned after Nd`. Two keys rather than one because the two windows answer different questions, and their sharing 7 days was coincidence. Operator-written rows are never pruned by either window. |
 | `OpenWaf:Policy:SharedStreaks` | `false` | where the streak counters live. `false` is the in-process map: no I/O on the request path, and a threshold counted per instance. `true` moves the same rules onto a row in the database, so N edges mature one streak — the gap measured in `research/2026-10-01-multi-instance/` (four refusals split 2+2 over two edges at a threshold of 3 banned nobody). It costs one round trip per observed response and one optimistic-concurrency retry when two edges touch the same source at once. `/admin-api/state` answers `streakScope`, and `/admin-api/streaks` answers `scope` as `this-process` or `shared-database`, because a count is meaningless without the store it came from. |
+| `OpenWaf:Alerts:WebhookUrl` (OPEN-53) | empty | where a raised alert is pushed. Empty is no push: the alert table stays the whole record, which is what it was. Set one URL and every alert the edge raises is POSTed there as JSON — `kind`, `sourceKey`, `count`, `lastStatusCode`, `lastPath`, `createdAt`, `detail` — from a bounded queue of 1000, off the request path, after the row is durably written. A failed push never undoes a row. `OPENWAF_ALERT_WEBHOOK_URL` is the environment fallback. `/admin-api/state` answers `alertWebhookConfigured`, `alertWebhookHost` (host only: a webhook URL carries its secret in the path), `alertWebhookDelivered`, `alertWebhookFailures`, `alertWebhookLost`, `alertWebhookLastError`, `alertWebhookLastSuccessAt`, and the console prints the same on its alert line. |
+| `OpenWaf:Alerts:WebhookTimeoutSeconds` | `5` | how long one push may take. 1–60 whole seconds; anything else aborts startup naming the key, as the other startup-parsed bounds do — a 0-second timeout drops every push and a 600-second one parks a queue worker on an endpoint that is not answering, and neither is what the operator typed. |
 
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
@@ -280,7 +282,7 @@ GET    /admin-api/alerts            server_error_streak | candidate_ban
 GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=false
 GET    /admin-api/countries/summary sources and refusals per country, from the aggregates
 GET    /admin-api/geo               which database is loaded and how old it is
-GET    /admin-api/state             snapshot age, tracked sources, counts
+GET    /admin-api/state             snapshot age, tracked sources, counts, push state
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -687,7 +689,13 @@ bans are not merely unrecorded, they are not in force anywhere.
 It shows the alerts the edge raises — `server_error_streak` (your upstream is
 failing, and the edge will not ban the visitor who saw it) and `candidate_ban`
 (the rule would have banned, but the mode is Observe). That table is the whole
-point of the alerting pillar: an alert nobody reads is a log line.
+point of the alerting pillar: an alert nobody reads is a log line — which is
+why `OpenWaf:Alerts:WebhookUrl` exists: the same reasoning that removed "a human
+notices abuse and adds an IP" from blocking applies one level up, and an alert
+nobody is told about never fires at 3am either. With an endpoint configured the
+page says `pushed to <host>`, with how many landed and how many failed; without
+one it says `not pushed anywhere: each row waits for someone to open this page`,
+so "no alerts" and "alerts go nowhere" stay two different sentences.
 It decides nothing: every control on it is one call to the API above. It is on
 the always-pass list, so an operator who is themselves blocked can still reach
 the page that clears it, and it is never observed, so fumbling it cannot build a
@@ -817,11 +825,12 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-retention window as configuration: build 0 warnings / 0 errors, unit **132/132**,
-integration **191/191 in 32 s**, console **78 assertions, 0 failed**, smoke
-**passed 28, failed 0**, and compose **209 passed, 0 failed** against the built
-image — re-run on this tree because the shared-streak store adds a table and two
-scope fields the shipped stack answers with. Carried from the 2026-10-02 run and
+alert webhook on it: build 0 warnings / 0 errors, unit **151/151**, integration
+**194/194 in 28 s**, console **79 assertions, 0 failed**, smoke **passed 29,
+failed 0**, and compose **209 passed, 0 failed** against the built image at
+261 MB — re-run on this tree because the webhook is a second reader of the alert
+table, and the shipped stack has to stay exactly as quiet with no endpoint
+configured as it was before. Carried from the 2026-10-02 run and
 not re-measured since: image 261 MB, 0 containers left behind, enforcement lag
 33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
 `/tmp/c26_int4.log`, `/tmp/c26_smoke.log`, `/tmp/c26_compose5.log`,
@@ -831,7 +840,7 @@ collections — answered **157 passed, 16 failed**, every one of them `Timed out
 waiting for the entry point to build the IHost after 00:05:00`
 (`/tmp/c26_int3.log`), and with `xunit.parallelizeTestCollections=false` the same
 tree answered **173/173 in 23 s** (`/tmp/c26_int4.log`). Re-measured 2026-10-04,
-the default parallel scheduling answered **191/191 in 32 s**, and the same tree
+the default parallel scheduling answered **194/194 in 28 s**, and the same tree
 run inside a filesystem-and-network sandbox failed **every** fixture with exactly
 that timeout — a test host that cannot bind a loopback socket hangs in this
 shape. Scheduling is one variable in that symptom; whether the test host can
@@ -988,6 +997,13 @@ Stated, because a defence that hides its failure modes is not a defence.
   edges then answered `consecutiveRefusals: 3` with `scope: shared-database`, and
   the edge that never saw a third refusal started enforcing the ban 4 s later.
   Numbers, method and caveats: `research/2026-10-01-multi-instance/RESULTS.md`.
+* **A push is at-most-once.** The alert is the record; the webhook is a copy of
+  it. Three attempts and a short backoff, then the failure is counted and
+  surfaced — `alertWebhookFailures`, `alertWebhookLastError` — and the push is
+  not retried again, because a queue that survives a restart is a second system
+  with its own outage story. Alerts raised while the process was down are never
+  pushed at all. The table is what an operator reads; the push is what makes a
+  03:00 outage reach something that acts.
 * **Aggregates, not a request log.** `source_observations` keeps counters and
   the last-seen evidence per source, and ages out after
   `OpenWaf:Policy:ObservationRetentionDays` (default 7, 1–365). Raw IPs are not
@@ -1000,9 +1016,9 @@ dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      132 tests over the decision logic and the durability counters
-  OpenWaf.Tests.Integration/  173 tests driving the real pipeline against a fake upstream
-scripts/smoke.sh           28 assertions against a running edge + a real upstream
+  OpenWaf.Tests.Unit/      151 tests over the decision logic and the durability counters
+  OpenWaf.Tests.Integration/  194 tests driving the real pipeline against a fake upstream
+scripts/smoke.sh           29 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     209 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    75 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)

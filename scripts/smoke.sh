@@ -138,6 +138,10 @@ check 'the state counts failed pillar reads, and there are none' '0 0' \
   "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["snapshotRefreshFailures"], d["policyReloadFailures"])')"
 check 'the state says the snapshot is inside its ttl' False \
   "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["snapshotStale"])')"
+# Whether a raised alert goes anywhere on its own. Off by default, and the
+# surface has to say which of "no alerts" and "no push" it is answering.
+check 'the state says alerts are not pushed anywhere by default' False \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["alertWebhookConfigured"])')"
 check 'the policy answer carries its provenance header' 0 \
   "$(curl -s -D- -o /dev/null -H "X-Admin-Token: $TOKEN" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | tr -d '\r' \

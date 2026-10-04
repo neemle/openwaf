@@ -16,12 +16,16 @@ public sealed class AlertWriter
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly DurabilityHealth _health;
     private readonly ILogger<AlertWriter> _log;
+    private readonly AlertNotifier _notifier;
 
-    public AlertWriter(IServiceScopeFactory scopeFactory, DurabilityHealth health, ILogger<AlertWriter> log)
+    public AlertWriter(
+        IServiceScopeFactory scopeFactory, DurabilityHealth health, ILogger<AlertWriter> log,
+        AlertNotifier notifier)
     {
         _scopeFactory = scopeFactory;
         _health = health;
         _log = log;
+        _notifier = notifier;
     }
 
     public async Task RaiseAsync(
@@ -37,7 +41,7 @@ public sealed class AlertWriter
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-            db.Alerts.Add(new EdgeAlert
+            var alert = new EdgeAlert
             {
                 Kind = kind,
                 SourceKey = sourceKey,
@@ -46,9 +50,14 @@ public sealed class AlertWriter
                 LastPath = path,
                 Detail = detail.Length > 1024 ? detail[..1024] : detail,
                 CreatedAt = DateTimeOffset.UtcNow
-            });
+            };
+            db.Alerts.Add(alert);
             await db.SaveChangesAsync(ct);
             _health.RecordSuccess(DurabilityHealth.Alerts, 1);
+            // Push only what is durably there, and only after the write: the
+            // table is the record of truth, and a push that arrives before the
+            // row exists would report an alert the operator then cannot find.
+            _notifier.Enqueue(alert);
         }
         catch (Exception ex)
         {

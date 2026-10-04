@@ -37,7 +37,9 @@ internal sealed class EdgeFixture : IAsyncDisposable
         int? banRetentionDays = null,
         string? adminToken = AdminToken,
         string? dbPath = null,
-        bool sharedStreaks = false)
+        bool sharedStreaks = false,
+        string? alertWebhookPath = null,
+        int? alertWebhookTimeoutSeconds = null)
     {
         _sharedDb = dbPath is not null;
         _dbPath = dbPath ?? Path.Combine(Path.GetTempPath(), $"openwaf-test-{Guid.NewGuid():N}.db");
@@ -69,6 +71,16 @@ internal sealed class EdgeFixture : IAsyncDisposable
             // the shape every other fixture runs; on is the multi-instance case
             // where two of these fixtures share one database.
             builder.UseSetting("OpenWaf:Policy:SharedStreaks", sharedStreaks ? "true" : "false");
+            // Where a raised alert is pushed, and how long one push may take.
+            // Unset is the shipped default: the alert table is the only record.
+            // The path on this fixture's own upstream, because the upstream is
+            // the one HTTP endpoint a fixture already owns and can make answer
+            // whatever the test needs — including "500 to every push".
+            if (alertWebhookPath is not null)
+                builder.UseSetting("OpenWaf:Alerts:WebhookUrl",
+                    Upstream.Address.TrimEnd('/') + alertWebhookPath);
+            if (alertWebhookTimeoutSeconds is { } wts)
+                builder.UseSetting("OpenWaf:Alerts:WebhookTimeoutSeconds", wts.ToString());
             builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
         });
     }

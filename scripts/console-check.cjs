@@ -169,6 +169,12 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('both tables state the retention window they age out at',
     /rows are pruned after \d+d/.test(obsNote) && /alerts are pruned after \d+d/.test(alertnote),
     JSON.stringify([obsNote, alertnote]));
+  // Whether an alert goes anywhere on its own. This gate's edge runs with no
+  // webhook configured, and the page has to say that out loud: "the alert
+  // table is empty" and "the alert table is never pushed" are different facts
+  // an operator can only act on if the page distinguishes them.
+  check('the page says whether alerts are pushed anywhere at all',
+    /pushed to [\w.-]+/.test(alertnote) || /not pushed anywhere/.test(alertnote), alertnote);
   const warnCells = await page.$$eval('#alerts tbody tr .warn', (els) => els.map((e) => e.textContent));
   check('the kind an operator has to act on is marked, not only printed',
     warnCells.includes('server_error_streak'), JSON.stringify(warnCells));

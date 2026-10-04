@@ -63,6 +63,22 @@ builder.Services.AddSingleton(sp => new EdgeStateStore(
 });
 builder.Services.AddSingleton<BlockStore>();
 builder.Services.AddSingleton<DurabilityHealth>();
+// Alerts used to end at a table: the row is correct and read by nobody until
+// someone opens the page. One optional endpoint pushes each raised alert
+// somewhere that can act at 03:00. The timeout is validated at startup rather
+// than defaulted, for the same reason the refresh TTL is: 0 drops every push
+// and 600 parks a worker on a dead endpoint, and neither is what the operator
+// meant.
+var alertWebhookUrl = builder.Configuration["OpenWaf:Alerts:WebhookUrl"];
+if (string.IsNullOrWhiteSpace(alertWebhookUrl))
+    alertWebhookUrl = Environment.GetEnvironmentVariable("OPENWAF_ALERT_WEBHOOK_URL");
+var alertWebhookTimeout = AlertNotifier.ParseTimeoutSeconds(
+    builder.Configuration["OpenWaf:Alerts:WebhookTimeoutSeconds"]);
+builder.Services.AddSingleton<AlertNotifier>(sp => new AlertNotifier(
+    sp.GetRequiredService<DurabilityHealth>(),
+    sp.GetRequiredService<ILogger<AlertNotifier>>(),
+    alertWebhookUrl, alertWebhookTimeout));
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertNotifier>());
 builder.Services.AddSingleton<AlertWriter>();
 // An empty string in appsettings.json is not the same as "unset" to the
 // configuration system, and it silently defeats the environment fallback —

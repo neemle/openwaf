@@ -369,7 +369,13 @@ internal static class AdminEndpoints
                 // honest reading of "one of these many".
                 standingStreaks = standing,
                 sourceFilter = source,
-                maxTrackedSources = policy.MaxTrackedSources,
+                // What bounds the count above it. A cap is only true of the
+                // in-process map: the shared store is bounded by time, not by
+                // how many sources one process can hold, and printing the cap
+                // there would name a limit nothing enforces.
+                maxTrackedSources = policy.SharedStreaks ? (int?)null : policy.MaxTrackedSources,
+                trackedIdleMinutes = policy.StateIdleTtl.TotalMinutes,
+                trackedRetentionDays = (int)policy.ObservationRetention.TotalDays,
                 streaks = streaks.Select(st => new StreakDto(st.SourceKey, st.ConsecutiveRefusals,
                     st.ConsecutiveServerErrors, st.LastStatusCode, st.LastPath, st.LastCountryCode, st.LastSeenAt))
             });
@@ -471,7 +477,7 @@ internal static class AdminEndpoints
             });
         });
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, DurabilityHealth durability, BlockStore blockStore, HttpContext ctx) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -547,6 +553,16 @@ internal static class AdminEndpoints
             // cannot run keeps aggregates past the age they promise to age out
             // at, which the operator has to be able to see, but it does not
             // change what this edge enforces. See Program.cs.
+            // Whether alerts are pushed anywhere, and how the push is doing.
+            // The host rather than the URL: webhook URLs carry their secret in
+            // the path, and this response is rendered on a page.
+            alertWebhookConfigured = notifier.IsConfigured,
+            alertWebhookHost = notifier.WebhookHost,
+            alertWebhookFailures = durability.Get(AlertNotifier.Pillar).Failures,
+            alertWebhookLost = durability.Get(AlertNotifier.Pillar).EntriesLost,
+            alertWebhookDelivered = durability.Get(AlertNotifier.Pillar).EntriesWritten,
+            alertWebhookLastError = durability.Get(AlertNotifier.Pillar).LastError,
+            alertWebhookLastSuccessAt = durability.Get(AlertNotifier.Pillar).LastSuccessAt,
             retentionPruneFailures = durability.Get(DurabilityHealth.Retention).Failures,
             retentionLastError = durability.Get(DurabilityHealth.Retention).LastError,
             retentionLastPruneAt = durability.Get(DurabilityHealth.Retention).LastSuccessAt,
