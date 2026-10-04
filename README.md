@@ -345,6 +345,15 @@ happened is on `/admin-api/state`: `schemaStrategy`, `schemaTablesAdded`,
 can run with no storage behind it. `none` changes nothing and reports all of it
 the same way.
 
+Measured on postgres rather than assumed: a database created by `ensurecreated`
+and then asked to `migrate` gained `request_rules` and `source_streaks` — one
+migration baselined, one applied, both rows in the history table, the indexes
+present. That run is also what caught a trap in EF itself:
+`IHistoryRepository.Exists()` answers **true** on postgres for a database that
+has tables and no history table at all — the one state this step exists to
+notice — while the same call answers false on sqlite. The question is therefore
+asked of the table listing, the answer both providers agree on.
+
 ## Admin API
 
 Requires `X-Admin-Token` (or `?token=`). **No token configured means the admin

@@ -99,10 +99,26 @@ public static class SchemaUpgrader
     public static async Task<int> BaselineIfUntrackedAsync(OpenWafDbContext db, ILogger log, CancellationToken ct = default)
     {
         var history = db.GetService<IHistoryRepository>();
-        if (await history.ExistsAsync(ct)) return 0;
 
+        // Asked of the table listing rather than of IHistoryRepository.Exists:
+        // measured on postgres, Exists() answered true for a database that has
+        // tables and no history table at all — which is exactly the state this
+        // method exists to notice. On sqlite the same call answered false. The
+        // listing is the one answer both providers agree on.
         var existing = await ExistingTablesAsync(db, ct);
-        if (existing.Count == 0) return 0;
+        if (existing.Contains(HistoryRepository.DefaultTableName)) return 0;
+
+        if (existing.Count == 0)
+        {
+            // Either a first install, which the migrations describe from the
+            // beginning, or a listing this provider does not answer — and an
+            // empty listing is the one answer that would make an upgrade
+            // destructive, so it is said out loud rather than treated as "empty".
+            log.LogWarning(
+                "edge: the table listing for this database came back empty while it has no migration history — "
+                + "nothing can be baselined, so the migrations will run against it and report what they find.");
+            return 0;
+        }
 
         var assembly = db.GetService<IMigrationsAssembly>();
         var migrations = new List<SchemaBaseline.Migration>();
