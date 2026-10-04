@@ -1,6 +1,7 @@
 using OpenWaf.Domain.Engine;
 using OpenWaf.Domain.Policy;
 using OpenWaf.Domain.Responses;
+using OpenWaf.Edge.Observability;
 using OpenWaf.Infrastructure.Geo;
 using OpenWaf.Infrastructure.Persistence;
 
@@ -25,6 +26,7 @@ public sealed class EdgeGuardMiddleware(
     RateTracker rates,
     BlockStore blocks,
     AlertWriter alerts,
+    EdgeCounterLedger counters,
     ILogger<EdgeGuardMiddleware> log)
 {
     /// <summary>An observe-action rule matched and the request is going
@@ -148,13 +150,23 @@ public sealed class EdgeGuardMiddleware(
                     : SourceKey.For(ip, snapshot.Policy);
                 if (rateKey.Length > 0
                     && await RatePillarAsync(ctx, snapshot.Policy, rateKey, path, country, now))
+                {
+                    counters.Record(EdgeVerdict.BlockRate);
                     return;
+                }
             }
 
+            // OPEN-58: the one number for the one decision. Counted here, at the
+            // single place that may refuse a request, and counted as the final
+            // verdict — the rate pillar above has already returned for anything it
+            // refused, so nothing is counted twice and the verdict totals add up to
+            // the requests this edge answered.
+            counters.Record(decision.Verdict);
             await next(ctx);
             return;
         }
 
+        counters.Record(decision.Verdict);
         log.LogInformation(
             "edge: {Verdict} {Ip} {Path} ({Reason})", decision.Verdict, ip, path, decision.Reason ?? "-");
 

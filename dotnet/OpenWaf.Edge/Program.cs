@@ -62,6 +62,11 @@ builder.Services.AddSingleton(sp => new EdgeStateStore(
     RefreshTtl = EdgeStateStore.ParseRefreshTtl(builder.Configuration["OpenWaf:State:RefreshTtlSeconds"])
 });
 builder.Services.AddSingleton<BlockStore>();
+// Requests by verdict, counted at the one place that decides (OPEN-58). Per
+// process, like the rate counter: a Prometheus query sums the instances, which
+// is the right answer for "how many did this fleet refuse", and a shared
+// counter would cost a round trip on a path whose measured p95 is ~3 ms.
+builder.Services.AddSingleton<OpenWaf.Edge.Observability.EdgeCounterLedger>();
 builder.Services.AddSingleton<OpenWaf.Edge.Pipeline.RuleMatchLedger>();
 // The volume counter (OPEN-56). One per process, on purpose: the budget is a
 // count of requests this edge saw, and there is no shared implementation to
@@ -227,6 +232,10 @@ app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePoli
 var adminToken = builder.Configuration["OpenWaf:Admin:Token"];
 if (string.IsNullOrWhiteSpace(adminToken)) adminToken = Environment.GetEnvironmentVariable("OPENWAF_ADMIN_TOKEN");
 app.MapAdminApi(adminToken);
+// The operator's numbers, in the format their alerting reads (OPEN-58). Same
+// token as the admin API, and on an always-pass prefix like /healthz — an edge
+// that has blocked the operator's own address still has to be watchable.
+app.MapMetrics(adminToken);
 app.MapAdminConsole();
 
 if (!app.Environment.IsProduction())

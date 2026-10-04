@@ -23,53 +23,10 @@ internal static class AdminEndpoints
     {
         var group = app.MapGroup("/admin-api");
 
-        // No token configured means the admin surface is closed, not open
-        // without auth. An edge that can ban people must not itself be the
-        // easiest way to ban everyone.
-        group.AddEndpointFilter(async (filterCtx, next) =>
-        {
-            if (string.IsNullOrWhiteSpace(adminToken))
-                return Results.NotFound(new { error = "admin api disabled: set OpenWaf__Admin__Token" });
-
-            var req = filterCtx.HttpContext.Request;
-            var provided = req.Headers["X-Admin-Token"].ToString();
-            var viaQuery = false;
-            if (string.IsNullOrWhiteSpace(provided))
-            {
-                provided = req.Query["token"].ToString();
-                viaQuery = !string.IsNullOrWhiteSpace(provided);
-            }
-
-            if (!FixedTimeEquals(provided, adminToken)) return Results.Unauthorized();
-
-            // The query string is accepted for one reason: an operator typing
-            // curl at a keyboard does it without thinking, and refusing them is
-            // how an operator ends up disabling the auth instead of learning the
-            // header. What is NOT acceptable is doing it silently. A URL is the
-            // one part of a request that every access log, proxy log and browser
-            // history keeps, and at the shipped log level the edge does not log
-            // URLs - but raising Microsoft.AspNetCore to Information, which is
-            // the ordinary next move when something is misbehaving, makes
-            // Kestrel log the full URL including this token. Measured on the
-            // shipped image: one query-string request leaves 0 lines containing
-            // the token at the shipped level and 2 at Information ("Request
-            // starting" and "Request finished"), and a header request leaves 0
-            // at either. So the request is served and the moment it happens is
-            // named, without ever repeating the secret.
-            if (viaQuery)
-            {
-                filterCtx.HttpContext.RequestServices
-                    .GetRequiredService<ILoggerFactory>()
-                    .CreateLogger("OpenWaf.Admin")
-                    .LogWarning(
-                        "admin token was presented in the query string on {Path}; URLs are what access logs, " +
-                        "proxies and browser histories keep, so prefer the X-Admin-Token header. The token is " +
-                        "not repeated here.",
-                        req.Path.Value);
-            }
-
-            return await next(filterCtx);
-        });
+        // The same check the metrics endpoint uses. One implementation, so the
+        // query-string rule cannot drift between the two surfaces.
+        group.AddEndpointFilter(AdminAuth.Require(
+            adminToken, "admin api disabled: set OpenWaf__Admin__Token"));
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
@@ -956,13 +913,6 @@ internal static class AdminEndpoints
     /// </summary>
     private static IResult StorageUnavailable(string error)
         => Results.Json(new { error }, statusCode: StatusCodes.Status503ServiceUnavailable);
-
-    private static bool FixedTimeEquals(string a, string b)
-    {
-        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
-        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
-            System.Text.Encoding.UTF8.GetBytes(a), System.Text.Encoding.UTF8.GetBytes(b));
-    }
 
     private static bool IsValidMatch(string match)
     {

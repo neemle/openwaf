@@ -1369,6 +1369,30 @@ OPEN55_RULE=$(admin "$EDGE/admin-api/rules" | jget "o['pattern']=='/upgrade-chec
 check 'and the rule is removable again, so the volume is left clean' '204' \
   "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/rules/$OPEN55_RULE")"
 
+echo "- the edge's own numbers leave in Prometheus format"
+# OPEN-58. The smoke gate proves the endpoint against a process built from this
+# tree; this proves it against the shipped image, where the thing that could go
+# wrong is the deployment: the always-pass prefix, the token, and the body
+# staying aggregate on a stack that has real refusals and a real schema upgrade
+# behind it.
+check 'the metrics surface is closed without the token' '401' "$(code "$EDGE/metrics")"
+OPEN58_TYPE=$(curl -s -m 10 -o /dev/null -w '%{content_type}' \
+  -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/metrics")
+check 'metrics answers in the Prometheus exposition format' 'text/plain; version=0.0.4; charset=utf-8' \
+  "$OPEN58_TYPE"
+OPEN58_BODY=$(admin "$EDGE/metrics")
+msample() { printf '%s\n' "$OPEN58_BODY" | awk -v p="$1" 'index($0,p)==1 { print $NF; exit }'; }
+check 'the verdict counter counts the rule refusal this stack just made' 'yes' \
+  "$([ "$(msample 'openwaf_requests_total{verdict="block_rule"} ')" -gt 0 ] 2>/dev/null && echo yes || echo no)"
+check 'the schema gauge says nothing the build needs is missing' '0' \
+  "$(msample 'openwaf_schema_missing_tables ')"
+check 'the write counters are published even on a healthy stack' '0' \
+  "$(msample 'openwaf_write_failures_total{pillar="bans"} ')"
+check 'the body names no address from the scene above' 'yes' \
+  "$(printf '%s\n' "$OPEN58_BODY" | grep -qF "$OPEN55_IP" && echo no || echo yes)"
+check 'and no per-source label exists anywhere in it' 'yes' \
+  "$(printf '%s\n' "$OPEN58_BODY" | grep -Eq '(^|,)(ip|path|user_agent)=' && echo no || echo yes)"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

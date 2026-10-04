@@ -756,6 +756,60 @@ absolute http(s) URL or a 400, and the decision point ignores a target it cannot
 send and answers the block's own default instead, for a row that arrived by a
 restored backup or a hand edit.
 
+### The numbers leave the edge in Prometheus format
+
+`GET /metrics` answers the counters `/admin-api/state` shows a human, in the
+exposition format (`text/plain; version=0.0.4; charset=utf-8`), so they land in
+the alerting the operator already runs instead of being read off a page during an
+incident. The edge has one push surface — the alert webhook, at-most-once, for
+the four things it can alert about — and a threshold on "the ban writes have been
+failing for forty minutes" is a pull question.
+
+Same token as the admin API: **no token configured closes it**, a wrong token is
+a 401. It sits on an always-pass prefix like `/healthz`, so an edge that has
+blocked the operator's own address is still watchable.
+
+What it exposes, and nothing else:
+
+* requests by verdict — `openwaf_requests_total{verdict="pass|pass_allowlisted|
+  pass_bypassed|pass_rule_observed|block_operator|block_engine|block_rule|geo_reject|block_rate"}`,
+  all nine from the first scrape, so "nothing happened" and "this build does not
+  count that" stay different answers in a graph;
+* what is being enforced now — `openwaf_blocks_live{source="operator|engine"}`,
+  `openwaf_allow_entries{state="live|expired"}`,
+  `openwaf_streaks{state="tracked|standing|shared_store"}`;
+* the volume pillar — `openwaf_rate_limit_per_window`, `openwaf_rate_window_seconds`,
+  `openwaf_rate_tracked_sources`;
+* the write side — `openwaf_write_failures_total{pillar=…}`,
+  `openwaf_write_entries_lost_total{pillar=…}` and
+  `openwaf_write_last_success_timestamp_seconds{pillar=…}` for `bans`,
+  `observations`, `alerts`, `retention` and `alertWebhook`, plus
+  `openwaf_bans_pending_retry` and `openwaf_bans_never_enforced_total`;
+* the alerting itself — `openwaf_alerts_raised_total{kind=…}` for the decision
+  and `openwaf_alert_webhook_total{outcome="delivered|failed|configured"}` for
+  the push, because "the edge saw a storm" and "the operator was told" are
+  different questions;
+* how current the enforcement is — `openwaf_snapshot_age_seconds`,
+  `openwaf_snapshot_ttl_seconds`, `openwaf_snapshot_refresh_failures`,
+  `openwaf_policy_reload_failures`, `openwaf_policy_last_read_timestamp_seconds`,
+  `openwaf_request_rules_available`;
+* the geo file — `openwaf_geo_database_loaded`, and when one is loaded its
+  `openwaf_geo_database_build_timestamp_seconds` and `openwaf_geo_database_stale`;
+* the schema — `openwaf_schema_tables_added_total`,
+  `openwaf_schema_migrations_baselined_total`, `openwaf_schema_migrations_applied_total`
+  and `openwaf_schema_missing_tables`, where zero is the invariant;
+* the mode — `openwaf_policy_mode_info{mode="enforce|observe|off"}`, because
+  `Observe` changes what every refusal count above means.
+
+Two rules the endpoint is built on. **Aggregate only**: no source key, address,
+path, user agent or operator note appears anywhere in the body, and the only
+labels are bounded sets written in this codebase — a label per source would be a
+cardinality explosion and an IP leak into every dashboard and alert rule. **No
+query per scrape**: every number is one the process already holds in memory, so a
+scrape cannot be the thing that makes an unhealthy database unhealthy for the
+request path, and an edge whose storage is down still answers with the numbers
+that describe the failure.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -939,9 +993,9 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-schema upgrade on it: build 0 warnings / 0 errors, unit **240/240**, integration
-**230/230 in 22 s**, console **90 assertions, 0 failed**, smoke **passed 52,
-failed 0**, and compose **216 passed, 0 failed** against the built image at
+schema upgrade on it: build 0 warnings / 0 errors, unit **250/250**, integration
+**236/236 in 32 s**, console **90 assertions, 0 failed**, smoke **passed 60,
+failed 0**, and compose **223 passed, 0 failed** against the built image at
 261 MB. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
@@ -1117,6 +1171,14 @@ Stated, because a defence that hides its failure modes is not a defence.
 * **IPv6 is grouped to `/64`.** A subscriber holds a whole `/64`, so a bot
   rotating addresses inside one allocation is one source; a per-address v6 rule
   is unenforceable. A wider prefix over-blocks, which is worse.
+* **The metrics are per edge, and there is no unauthenticated metrics port.**
+  `openwaf_requests_total` counts what one process answered; the fleet number is
+  the sum, which is what a PromQL query does anyway, and a shared counter would
+  cost a round trip on every request. A separate unauthenticated port is a
+  deployment decision this project does not make: the shipped image answers on the
+  same surface as the admin API with the same token, so a scrape is a
+  credentialed request. Per-source metrics are out for the same reason the project
+  keeps no request log.
 * **Geo is a probabilistic claim about an address**, not a fact about a person.
   The 451 body says so. The database is pinned by a build argument and ages with
   the image, so `/healthz` reports its build date and `geoStale`.
@@ -1174,10 +1236,10 @@ dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision, refusal page
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo, in-place schema upgrade
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      240 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
-  OpenWaf.Tests.Integration/  230 tests driving the real pipeline against a fake upstream
+  OpenWaf.Tests.Unit/      250 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
+  OpenWaf.Tests.Integration/  236 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           52 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     216 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     223 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    90 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push

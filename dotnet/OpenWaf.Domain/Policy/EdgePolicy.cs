@@ -105,7 +105,7 @@ public sealed record EdgePolicy
     /// <summary>Paths that never consult the guard, so an operator who blocks
     /// their own address can still reach the admin API and undo it.</summary>
     public IReadOnlyList<string> AlwaysPassPrefixes { get; init; } =
-        new[] { "/admin-api", "/admin", "/healthz", "/readyz", "/openapi", "/swagger" };
+        new[] { "/admin-api", "/admin", "/healthz", "/readyz", "/metrics", "/openapi", "/swagger" };
 
     public static EdgePolicy Default { get; } = new();
 }

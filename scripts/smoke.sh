@@ -125,6 +125,33 @@ check 'and the same refusal is still JSON for a client that parses it' blocked_b
 check 'the ban carries a Retry-After' yes \
   "$(curl -s -D- -o /dev/null -H "X-Forwarded-For: $SCANNER" "$(from anything)" | grep -qi '^retry-after:' && echo yes || echo no)"
 
+echo '- metrics (OPEN-58)'
+# The pull surface. The integration tests hold the format; this holds the
+# deployed shape — the content type a scraper negotiates on, the token that
+# closes it, and the one property the whole feature exists for: an edge that is
+# refusing a source can still be watched by that source's operator.
+check 'the metrics surface is closed without the token' 401 \
+  "$(code "http://127.0.0.1:$EDGE_PORT/metrics")"
+check 'metrics answers in the Prometheus exposition format' 'text/plain; version=0.0.4; charset=utf-8' \
+  "$(curl -s -o /dev/null -w '%{content_type}' -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/metrics")"
+METRICS=$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/metrics")
+msample() { printf '%s\n' "$METRICS" | awk -v p="$1" 'index($0,p)==1 { print $NF; exit }'; }
+check 'the body declares a type for every family it samples' yes \
+  "$([ "$(printf '%s\n' "$METRICS" | grep -c '^# TYPE ')" -ge 20 ] && echo yes || echo no)"
+check 'no value in the body is NaN or Inf' yes \
+  "$(printf '%s\n' "$METRICS" | grep -Eq 'NaN|Inf' && echo no || echo yes)"
+BLOCK_ENGINE=$(msample 'openwaf_requests_total{verdict="block_engine"} ')
+check 'the verdict counter counts the ban this scene just made' yes \
+  "$([ "${BLOCK_ENGINE:-0}" -gt 0 ] 2>/dev/null && echo yes || echo no)"
+check 'the live blocks gauge counts the engine ban' 1 \
+  "$(msample 'openwaf_blocks_live{source="engine"} ')"
+# The aggregate-only invariant, asserted over the whole body with the markers
+# from the scene above actually in the database behind it.
+check 'the body names no address, no path and no operator note' yes \
+  "$(printf '%s\n' "$METRICS" | grep -Eq "$SCANNER|wp-admin|confirmed scraper" && echo no || echo yes)"
+check 'a source the edge is refusing can still be watched' 200 \
+  "$(code -H "X-Admin-Token: $TOKEN" -H "X-Forwarded-For: $SCANNER" "http://127.0.0.1:$EDGE_PORT/metrics")"
+
 echo '- operator list'
 check 'add an operator block' 204 \
   "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \

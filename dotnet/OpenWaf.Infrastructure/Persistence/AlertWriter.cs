@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenWaf.Domain.Security;
@@ -28,6 +29,23 @@ public sealed class AlertWriter
         _notifier = notifier;
     }
 
+    /// <summary>Alerts this process decided to raise, per kind (OPEN-58). The
+    /// kinds are a fixed set written in this codebase — <c>server_error_streak</c>,
+    /// <c>candidate_ban</c>, <c>rule_match</c>, <c>rate_breach</c> — never a value
+    /// a visitor types, which is what makes it safe to expose as a label: the
+    /// cardinality is the number of things this edge can alert about, not the
+    /// number of things that have happened.
+    ///
+    /// It counts the decision, not the write. The durability counters next to it
+    /// say whether the row landed, and the two answers are different questions:
+    /// "the edge saw a storm" and "the operator can find the storm in the table".
+    /// </summary>
+    private readonly ConcurrentDictionary<string, long> _raised = new(StringComparer.Ordinal);
+
+    /// <summary>A snapshot for the scrape, not the live map.</summary>
+    public IReadOnlyDictionary<string, long> RaisedByKind()
+        => new Dictionary<string, long>(_raised, StringComparer.Ordinal);
+
     public async Task RaiseAsync(
         string kind,
         string sourceKey,
@@ -37,6 +55,7 @@ public sealed class AlertWriter
         string detail,
         CancellationToken ct = default)
     {
+        if (!string.IsNullOrWhiteSpace(kind)) _raised.AddOrUpdate(kind, 1, static (_, v) => v + 1);
         try
         {
             using var scope = _scopeFactory.CreateScope();
