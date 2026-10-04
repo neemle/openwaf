@@ -265,6 +265,40 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('and the address reaches the upstream again once that row is gone',
     wire2.status === 404, `probe from ${WRITE_IP} answered ${wire2.status}`);
 
+  // A block can be time-boxed now: the same minutes field the exemption form
+  // already had. The permanent write above prints an empty expiry cell, so the
+  // date in this row is the difference the field makes.
+  await page.fill('#blockIp', WRITE_IP);
+  await page.fill('#blockReason', 'console gate: time-boxed');
+  await page.fill('#blockTtl', '60');
+  await page.click('#addBlock');
+  await page.waitForFunction(
+    (ip) => [...document.querySelectorAll('#blocks tbody tr')].some((tr) =>
+      tr.children[0].textContent === ip && /\d{4}-\d{2}-\d{2}/.test(tr.children[3].textContent)),
+    WRITE_IP, { timeout: 15000 }).catch(() => {});
+  const timeBoxed = await cells('#blocks tbody tr');
+  const boxStatus = (await page.textContent('#status')).trim();
+  check('a block typed with a duration is listed with the expiry it stops being enforced at',
+    timeBoxed.some((r) => r[0] === WRITE_IP && /\d{4}-\d{2}-\d{2}/.test(r[3] || '')) && /for 60 min/.test(boxStatus),
+    `${JSON.stringify(boxStatus)} ${JSON.stringify(timeBoxed.find((r) => r[0] === WRITE_IP))}`);
+
+  // And the same trap the exemption field fell into once: a zero in a minutes
+  // box is not a duration, and here it would have meant "block forever".
+  await page.fill('#blockIp', WRITE_IP);
+  await page.fill('#blockTtl', '0');
+  await page.click('#addBlock');
+  await page.waitForFunction(() => /duration in minutes/.test(document.getElementById('status').textContent),
+    null, { timeout: 5000 }).catch(() => {});
+  const zeroBox = (await page.textContent('#status')).trim();
+  check('a block duration of 0 is refused by the page instead of becoming a permanent block',
+    /duration in minutes/.test(zeroBox), JSON.stringify(zeroBox));
+
+  await page.fill('#blockTtl', '');
+  await page.click(`#blocks tbody button[data-act="delblock"][data-k="${WRITE_IP}"]`);
+  await page.waitForFunction(
+    (ip) => ![...document.querySelectorAll('#blocks tbody tr')].some((tr) => tr.children[0].textContent === ip),
+    WRITE_IP, { timeout: 15000 }).catch(() => {});
+
   await page.fill('#allowMatch', WRITE_CIDR);
   await page.fill('#allowNote', 'console gate: allow entry');
   await page.fill('#allowTtl', '60');

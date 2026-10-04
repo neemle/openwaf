@@ -267,7 +267,7 @@ delete the warning and exactly the first one fails.
 
 ```
 GET    /admin-api/blocks?source=operator|engine&live=true
-POST   /admin-api/blocks            {"ip","reason","redirectTo"}
+POST   /admin-api/blocks            {"ip","reason","redirectTo","expiresInMinutes"}
 DELETE /admin-api/blocks?source=engine[&key=…]
 GET    /admin-api/allow?live[=false]&limit&offset   POST {"match","note","expiresInMinutes"}   DELETE /admin-api/allow/{id}
 GET    /admin-api/policy            PUT  {"mode":"Enforce","streakThreshold":8,…}
@@ -294,6 +294,19 @@ control that outranks every ban — leaving it out is now the only way to say
 never), and `reason`/`note` are bounded at 512 characters, the budget the
 attacker-written path field already gets, after a 1 MB note and a 1 MB reason
 were both accepted and made the listings return ~1 MB each.
+
+An operator's block can be time-boxed: `expiresInMinutes` on `POST
+/admin-api/blocks`, the same 1–5,256,000 bound and the same rule as the
+exemption's field — present sets the expiry, absent means the block stands
+until someone takes it off. Nothing in the model was missing: `BlockEntry` has
+always had `ExpiresAt`, `DecisionEngine` has always asked `IsLive` before
+honouring a row, and the listing has always printed the column. What was missing
+was a way to *set* it, so a block typed at midnight over an incident was still
+there in the morning unless a human remembered to delete it, while the
+exemption form beside it already had a minutes box. Re-blocking an address that
+already carries an expiry moves it — the second call means its own duration from
+now — and 0 or 5,256,001 is a 400 naming the field rather than a permanent block
+bought by a zero in a box.
 
 Every capped listing now says how much it cut, and a limit nobody meant is
 refused instead of reinterpreted. `?limit=` used to be clamped: with 1,103
@@ -802,7 +815,7 @@ On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
 retention window as configuration: build 0 warnings / 0 errors, unit **132/132**,
-integration **181/181 in 20 s**, console **76 assertions, 0 failed**, smoke
+integration **185/185 in 19 s**, console **78 assertions, 0 failed**, smoke
 **passed 28, failed 0**. Carried from the 2026-10-02 run and not re-measured
 since: compose **209 passed, 0 failed**, image 261 MB, 0 containers left behind,
 enforcement lag 33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
@@ -813,7 +826,7 @@ collections — answered **157 passed, 16 failed**, every one of them `Timed out
 waiting for the entry point to build the IHost after 00:05:00`
 (`/tmp/c26_int3.log`), and with `xunit.parallelizeTestCollections=false` the same
 tree answered **173/173 in 23 s** (`/tmp/c26_int4.log`). Re-measured 2026-10-04,
-the default parallel scheduling answered **181/181 in 20 s**, and the same tree
+the default parallel scheduling answered **185/185 in 19 s**, and the same tree
 run inside a filesystem-and-network sandbox failed **every** fixture with exactly
 that timeout — a test host that cannot bind a loopback socket hangs in this
 shape. Scheduling is one variable in that symptom; whether the test host can

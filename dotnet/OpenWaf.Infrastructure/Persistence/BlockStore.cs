@@ -281,8 +281,15 @@ public sealed class BlockStore
     /// the console looks like. The retry takes the winner's row and updates it,
     /// which is the same path a sequential repeat already takes.
     /// </summary>
+    /// <summary>
+    /// Put an address behind an operator block. <c>expiresInMinutes</c> is the
+    /// time box: present sets (or moves) the expiry, absent leaves whatever the
+    /// row already had — for a new row, that is no expiry, which is what every
+    /// operator block written before OPEN-51 was.
+    /// </summary>
     public async Task<(AddResult Result, string? Error)> AddOperatorAsync(
-        string sourceKey, string? reason, string? redirectTo, DateTimeOffset now, CancellationToken ct = default)
+        string sourceKey, string? reason, string? redirectTo, int? expiresInMinutes,
+        DateTimeOffset now, CancellationToken ct = default)
     {
         if (!SourceKey.TryParse(sourceKey, out _, out var normalized))
             return (AddResult.InvalidInput, $"not an IP address: {sourceKey}");
@@ -304,13 +311,18 @@ public sealed class BlockStore
                         Source = BlockSource.Operator,
                         CreatedAt = now,
                         Reason = reason,
-                        RedirectTo = redirectTo
+                        RedirectTo = redirectTo,
+                        ExpiresAt = expiresInMinutes is { } fresh ? now.AddMinutes(fresh) : null
                     });
                 }
                 else
                 {
                     row.Reason = reason ?? row.Reason;
                     row.RedirectTo = redirectTo ?? row.RedirectTo;
+                    // Re-blocking with a duration moves the expiry rather than
+                    // leaving an old one in place: the operator who types "240"
+                    // a second time means two hundred and forty minutes from now.
+                    if (expiresInMinutes is { } again) row.ExpiresAt = now.AddMinutes(again);
                 }
                 await db.SaveChangesAsync(ct);
                 await _state.InvalidateAsync(ct);

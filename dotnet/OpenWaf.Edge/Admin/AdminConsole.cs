@@ -97,6 +97,7 @@ internal static class AdminConsole
 <div class="bar">
   <input id="blockIp" placeholder="block this address" autocomplete="off" size="18">
   <input id="blockReason" placeholder="reason" autocomplete="off" size="20">
+  <input id="blockTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
   <button id="addBlock">block</button>
   <input id="allowMatch" placeholder="allow address or CIDR" autocomplete="off" size="18">
   <input id="allowNote" placeholder="note" autocomplete="off" size="14">
@@ -478,9 +479,25 @@ async function postJson(path, body) {
 el('addBlock').onclick = async () => {
   const ip = el('blockIp').value.trim();
   if (!ip) { note('an address first', true); return; }
-  if (await postJson('/admin-api/blocks', { ip, reason: el('blockReason').value.trim() || 'blocked from the console' })) {
-    el('blockIp').value = ''; el('blockReason').value = '';
-    done('blocked ' + ip);
+  // The same shape as the exemption's minutes field, for the same reason: an
+  // operator blocking a source during an incident wants it gone by itself
+  // afterwards, and a block that can only be removed by hand is a block that
+  // is still there in the morning. Empty stays "until I take it off".
+  const rawTtl = el('blockTtl').value.trim();
+  let ttl = null;
+  if (rawTtl !== '') {
+    const parsed = Number(rawTtl);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5256000) {
+      note('a duration in minutes (1..5256000), or leave it empty for never', true);
+      return;
+    }
+    ttl = parsed;
+  }
+  if (await postJson('/admin-api/blocks', { ip,
+      reason: el('blockReason').value.trim() || 'blocked from the console',
+      expiresInMinutes: ttl })) {
+    el('blockIp').value = ''; el('blockReason').value = ''; el('blockTtl').value = '';
+    done('blocked ' + ip + (ttl ? ' for ' + ttl + ' min' : ''));
     load();
   }
 };

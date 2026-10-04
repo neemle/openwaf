@@ -98,7 +98,16 @@ internal static class AdminEndpoints
             // come back as 500 with no body — the block itself broke.
             if (req.RedirectTo is not null && !RedirectTarget.IsSendable(req.RedirectTo))
                 return Results.BadRequest(new { error = $"redirectTo must be an absolute http(s) URL with no spaces or control characters; got \"{req.RedirectTo}\"" });
-            var (added, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo, DateTimeOffset.UtcNow, ct);
+            // An operator's block used to be forever: the model had ExpiresAt, the
+            // engine honoured it, the listing printed it, and no way to set it
+            // existed. The exemption form already has a minutes field; the block
+            // form now has one too. Absent means "until I take it off", which is
+            // what every operator block written before this meant.
+            if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
+                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+
+            var (added, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo,
+                req.ExpiresInMinutes, DateTimeOffset.UtcNow, ct);
             // Two different failures used to arrive as the same 400. A rejected
             // input and a storage failure are not the same event: one is fixed
             // by editing the request, the other by fixing the database, and a

@@ -18,7 +18,8 @@ internal sealed record BlockDto(
     string? LastCountryCode,
     string? LastCity);
 
-internal sealed record NewBlockRequest(string Ip, string? Reason, string? RedirectTo);
+internal sealed record NewBlockRequest(string Ip, string? Reason, string? RedirectTo,
+    int? ExpiresInMinutes);
 
 internal sealed record StreakDto(
     string SourceKey,

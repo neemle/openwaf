@@ -115,7 +115,7 @@ public sealed class AllowListingHonestyTests
         {
             var store = scope.ServiceProvider.GetRequiredService<BlockStore>();
             foreach (var ip in new[] { Expired, Live })
-                await store.AddOperatorAsync(ip, "c28 seed", null, DateTimeOffset.UtcNow);
+                await store.AddOperatorAsync(ip, "c28 seed", null, null, DateTimeOffset.UtcNow);
         }
         await SeedAllow(f, Expired, DateTimeOffset.UtcNow.AddMinutes(-1));
         await SeedAllow(f, Live, null);
