@@ -152,6 +152,24 @@ check 'the body names no address, no path and no operator note' yes \
 check 'a source the edge is refusing can still be watched' 200 \
   "$(code -H "X-Admin-Token: $TOKEN" -H "X-Forwarded-For: $SCANNER" "http://127.0.0.1:$EDGE_PORT/metrics")"
 
+echo '- asking the edge what it would answer (OPEN-59)'
+# The dry run. The assertion that matters is not the verdict — the scene above
+# already proved the ban is enforced — it is that the preview answers about the
+# named address and says which pillar spoke, including the ones that never got
+# asked.
+DECIDE=$(curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/decide?ip=$SCANNER&path=/anything")
+check 'the preview answers with the verdict the wire gives' block_engine \
+  "$(printf '%s' "$DECIDE" | python3 -c 'import sys,json;print(json.load(sys.stdin)["verdict"])')"
+check 'and names the pillar that spoke' engineBan \
+  "$(printf '%s' "$DECIDE" | python3 -c 'import sys,json;p=json.load(sys.stdin)["pillars"];print(next(r["pillar"] for r in p if r["outcome"]=="answered"))')"
+check 'and says the geo pillar was never asked in this configuration' not_enforced_in_this_mode \
+  "$(printf '%s' "$DECIDE" | python3 -c 'import sys,json;p=json.load(sys.stdin)["pillars"];print(next(r["outcome"] for r in p if r["pillar"]=="geo"))')"
+check 'a typo in the address is refused rather than answered with pass' 400 \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/decide?ip=203.0.113&path=/anything")"
+check 'a parameter this surface never read is refused before it is ignored' 400 \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/decide?ip=$SCANNER&path=/anything&source=engine")"
+
 echo '- operator list'
 check 'add an operator block' 204 \
   "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \

@@ -573,6 +573,130 @@ internal static class AdminEndpoints
             });
         });
 
+        // OPEN-59: the dry run. Every other surface here answers what the edge
+        // already did; an operator about to write a rule, an exemption or a
+        // country rule has no way to ask what a request WOULD get, so the only
+        // test is a real request from a real address and a mistake is a real
+        // refusal of a real visitor. This runs the same DecisionEngine over the
+        // same snapshot the wire reads — there is no second decision to drift —
+        // and narrates the order, because "blocked" without "which pillar said
+        // so and which never got asked" is the half an operator cannot act on.
+        //
+        // It changes nothing: no counter, no streak, no rate window, no alert.
+        // The two pillars a preview cannot honestly answer — the live budget and
+        // the streak that depends on responses the upstream has not produced —
+        // are named in the body rather than left out, because a bare "pass"
+        // without them is a wrong answer, not an incomplete one.
+        group.MapGet("/decide", (string? ip, string? path, string? country,
+            EdgeStateStore state, IGeoIpLookup geo, HttpContext ctx) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "ip", "path", "country"))
+                return Results.BadRequest(new { error = unknown });
+            if (ip is not null && string.IsNullOrWhiteSpace(ip))
+                return Results.BadRequest(new { error = "ip must not be blank; omit the parameter to ask about the path alone" });
+            // A typo in the address must not answer "pass". The guard would have
+            // had a real address; this call has whatever was typed, and the only
+            // honest response to a non-address is a refusal naming it.
+            if (ip is not null && !IsAnAddress(ip.Trim()))
+                return Results.BadRequest(new { error = $"ip must be an address; got \"{ip}\"" });
+
+            var askedPath = string.IsNullOrWhiteSpace(path) ? "/" : path!.Trim();
+            if (!askedPath.StartsWith('/'))
+                return Results.BadRequest(new { error = $"path must start with /; got \"{askedPath}\"" });
+
+            var now = DateTimeOffset.UtcNow;
+            // The same call the guard makes, not the raw field: a preview that
+            // read a stale snapshot would answer a request the wire is no longer
+            // answering, and the whole claim of the feature is that the two
+            // agree.
+            var snapshot = state.GetOrRefresh();
+            var policy = snapshot.Policy;
+            var hasAddress = !string.IsNullOrWhiteSpace(ip);
+
+            // The country is part of the question. Given, it is used as given;
+            // otherwise the geo pillar is asked the same way the guard asks it,
+            // and the answer says which of the two happened — a preview that
+            // silently skipped the lookup would answer a different request.
+            string? askedCountry = null;
+            var countrySource = "none";
+            if (!string.IsNullOrWhiteSpace(country))
+            {
+                askedCountry = country.Trim().ToUpperInvariant();
+                countrySource = "given";
+            }
+            else if (policy.Geo != GeoMode.Off && hasAddress)
+            {
+                askedCountry = geo.Lookup(ip);
+                if (askedCountry is not null) countrySource = "geo-database";
+            }
+
+            var decision = DecisionEngine.Decide(snapshot, hasAddress ? ip!.Trim() : null, askedPath, now, askedCountry);
+
+            // The key this edge would use for the address — computed here rather
+            // than read off the decision, because a Pass carries no source key and
+            // the trace still has to be able to say whether a live ban exists for
+            // this source.
+            var askedKey = hasAddress ? SourceKey.For(ip!.Trim(), policy) : null;
+            var rows = DecisionTrace.For(
+                snapshot, decision, now, hasAddress, askedCountry is not null, askedKey);
+
+            RequestRule? matchedRule = null;
+            if (decision.Reason is { Length: > 5 } reason && reason.StartsWith("rule_", StringComparison.Ordinal)
+                && long.TryParse(reason[5..], out var ruleId))
+                matchedRule = snapshot.RequestRules.FirstOrDefault(r => r.Id == ruleId);
+
+            return Results.Ok(new
+            {
+                // The question, echoed exactly, so the answer cannot be read as
+                // being about something else.
+                path = askedPath,
+                ip = hasAddress ? ip!.Trim() : null,
+                sourceKey = string.IsNullOrEmpty(askedKey) ? null : askedKey,
+                country = askedCountry,
+                countrySource,
+                // The answer, in the words the wire uses: the same verdict value
+                // the log prints and the status the visitor gets.
+                verdict = EdgeVerdictLabel.For(decision.Verdict),
+                blocked = decision.IsBlocked,
+                status = decision.StatusCode,
+                location = decision.Location,
+                reason = decision.Reason,
+                expiresAt = decision.ExpiresAt,
+                // The evidence behind the verdict, not just its name. An id
+                // without the pattern is a number; a reason without the expiry is
+                // a sentence with no end.
+                rule = matchedRule is null ? null : new
+                {
+                    id = matchedRule.Id,
+                    pattern = matchedRule.Pattern,
+                    action = matchedRule.Action.ToString().ToLowerInvariant(),
+                    note = matchedRule.Note,
+                    expiresAt = matchedRule.ExpiresAt
+                },
+                // The order, pillar by pillar, with the reason each one after the
+                // answering pillar did not speak. This is the part that makes the
+                // answer actionable: it says which pillar to change.
+                pillars = rows.Select(t => new
+                {
+                    pillar = t.Pillar,
+                    outcome = PillarOutcomes.Label(t.Outcome),
+note = t.Note
+                }),
+                notEvaluated = rows
+                    .Where(t => t.Outcome is PillarOutcome.NotEvaluated or PillarOutcome.NotEnforcedInThisMode)
+                    .Select(t => t.Pillar),
+                // Which state this was computed against. A preview is a claim
+                // about the snapshot, not a guarantee about the next request: a
+                // block written a second ago lands when the snapshot refreshes.
+                mode = policy.Mode.ToString(),
+                geoMode = policy.Geo.ToString(),
+                rateMode = policy.Rate.ToString(),
+                snapshotAgeSeconds = Math.Round((now - snapshot.GeneratedAt).TotalSeconds, 1),
+                snapshotTtlSeconds = Math.Round(state.RefreshTtl.TotalSeconds, 1),
+                snapshotStale = state.IsStale
+            });
+        });
+
         group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
@@ -781,6 +905,21 @@ internal static class AdminEndpoints
     /// implemented. A refusal that lists the truth for the endpoint is only true
     /// if the guard knows the truth for the endpoint.
     /// </summary>
+    /// <summary>Is this string an address, or a typo shaped like one?
+    ///
+    /// <see cref="System.Net.IPAddress.TryParse"/> alone is not enough: it accepts
+    /// abbreviated IPv4, so "203.0.113" parses as 203.0.113.0. On a preview that
+    /// is the exact failure this guard exists to catch — an operator missing one
+    /// octet gets "pass" for an address that is not the one they meant, and the
+    /// whole value of the surface is that its answer is about a named request.
+    /// </summary>
+    private static bool IsAnAddress(string value)
+    {
+        if (!System.Net.IPAddress.TryParse(value, out var parsed)) return false;
+        if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) return true;
+        return value.Split('.').Length == 4;
+    }
+
     private static bool TryKnownQuery(HttpContext ctx, out string? error, params string[] allowed)
     {
         // `token` is not a handler parameter — the admin auth layer reads it out

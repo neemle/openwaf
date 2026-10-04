@@ -1393,6 +1393,28 @@ check 'the body names no address from the scene above' 'yes' \
 check 'and no per-source label exists anywhere in it' 'yes' \
   "$(printf '%s\n' "$OPEN58_BODY" | grep -Eq '(^|,)(ip|path|user_agent)=' && echo no || echo yes)"
 
+echo "- asking the shipped edge what it would answer (OPEN-59)"
+# The same dry run against the image an operator would actually deploy. The scene
+# above already wrote and removed a rule, so this writes one it can ask about and
+# removes it again, leaving the volume as it found it.
+OPEN59_IP="203.0.113.$(( 100 + RANDOM % 40 ))"
+OPEN59_WRITE=$(admin -X POST -H 'Content-Type: application/json' \
+  -d '{"pattern":"/preview-only*","action":"block","note":"compose: asked, not sent"}' \
+  -w '\nCODE%{http_code}' "$EDGE/admin-api/rules")
+check 'a rule can be written to be asked about' '204' "$(printf '%s' "$OPEN59_WRITE" | sed -n 's/.*CODE//p')"
+OPEN59_DECIDE=$(admin "$EDGE/admin-api/decide?ip=$OPEN59_IP&path=/preview-only")
+check 'the preview answers with the verdict the wire would give' block_rule \
+  "$(printf '%s' "$OPEN59_DECIDE" | python3 -c 'import sys,json;print(json.load(sys.stdin)["verdict"])')"
+check 'and names the pillar that spoke' requestRule \
+  "$(printf '%s' "$OPEN59_DECIDE" | python3 -c 'import sys,json;p=json.load(sys.stdin)["pillars"];print(next(r["pillar"] for r in p if r["outcome"]=="answered"))')"
+check 'and echoes the rule it matched, pattern and all' '/preview-only*' \
+  "$(printf '%s' "$OPEN59_DECIDE" | python3 -c 'import sys,json;print(json.load(sys.stdin)["rule"]["pattern"])')"
+check 'and refuses an address that is not an address rather than answering pass' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/decide?ip=203.0.113&path=/preview-only")"
+OPEN59_RULE=$(admin "$EDGE/admin-api/rules" | jget "o['pattern']=='/preview-only*'" id)
+check 'and the rule is removable again, so the volume is left clean' '204' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/rules/$OPEN59_RULE")"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

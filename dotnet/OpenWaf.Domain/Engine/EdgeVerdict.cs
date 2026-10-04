@@ -28,3 +28,24 @@ public enum EdgeVerdict
     /// refuse a request, and it deserves a name in the log for that.</summary>
     BlockRate = 8
 }
+
+/// <summary>The verdict in the spelling every surface uses — the log, the metrics
+/// label, and the decision preview (OPEN-59). One mapping, because the same word
+/// has to mean the same thing in an alert rule and in a grepped line, and
+/// <c>ToString()</c> on the enum answers "blockrule", which is neither.</summary>
+public static class EdgeVerdictLabel
+{
+    public static string For(EdgeVerdict verdict) => verdict switch
+    {
+        EdgeVerdict.Pass => "pass",
+        EdgeVerdict.PassAllowlisted => "pass_allowlisted",
+        EdgeVerdict.PassBypassed => "pass_bypassed",
+        EdgeVerdict.PassRuleObserved => "pass_rule_observed",
+        EdgeVerdict.BlockOperator => "block_operator",
+        EdgeVerdict.BlockEngine => "block_engine",
+        EdgeVerdict.BlockRule => "block_rule",
+        EdgeVerdict.GeoReject => "geo_reject",
+        EdgeVerdict.BlockRate => "block_rate",
+        _ => "unknown"
+    };
+}

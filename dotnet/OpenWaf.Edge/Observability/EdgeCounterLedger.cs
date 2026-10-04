@@ -37,19 +37,7 @@ public sealed class EdgeCounterLedger
     /// <summary>The label the exposition gives this verdict. Lower-case,
     /// snake_case, and spelled the way the log spells it, so the same word
     /// appears in the alert and in the line an operator greps for.</summary>
-    public static string LabelFor(EdgeVerdict verdict) => verdict switch
-    {
-        EdgeVerdict.Pass => "pass",
-        EdgeVerdict.PassAllowlisted => "pass_allowlisted",
-        EdgeVerdict.PassBypassed => "pass_bypassed",
-        EdgeVerdict.PassRuleObserved => "pass_rule_observed",
-        EdgeVerdict.BlockOperator => "block_operator",
-        EdgeVerdict.BlockEngine => "block_engine",
-        EdgeVerdict.BlockRule => "block_rule",
-        EdgeVerdict.GeoReject => "geo_reject",
-        EdgeVerdict.BlockRate => "block_rate",
-        _ => "unknown"
-    };
+    public static string LabelFor(EdgeVerdict verdict) => EdgeVerdictLabel.For(verdict);
 
     /// <summary>Every verdict the edge can answer with, in label form. The
     /// exposition emits all of them, including the zeros: a counter that is

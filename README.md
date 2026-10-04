@@ -389,6 +389,8 @@ GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=fals
 GET    /admin-api/countries/summary sources and refusals per country, from the aggregates
 GET    /admin-api/geo               which database is loaded and how old it is
 GET    /admin-api/state             snapshot age, tracked sources, counts, push state
+GET    /admin-api/decide?ip=&path=&country=   what the edge WOULD answer that request,
+                                    and which pillar said so
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -756,6 +758,51 @@ absolute http(s) URL or a 400, and the decision point ignores a target it cannot
 send and answers the block's own default instead, for a row that arrived by a
 restored backup or a hand edit.
 
+### Asking what the edge would answer, before it answers anyone
+
+`GET /admin-api/decide?ip=&path=&country=` runs the same `DecisionEngine` over
+the same snapshot the wire reads and answers the question every other admin
+surface cannot: what would happen to this request. Writing a path rule, an
+exemption or a country rule currently has one test — a real visitor getting the
+real refusal — and `Observe` mode is no help, because it switches the engine off
+for everything rather than answering one named request.
+
+```
+GET /admin-api/decide?ip=203.0.113.7&path=/wp-admin
+{ "verdict": "block_rule", "blocked": true, "status": 403,
+  "rule": { "id": 12, "pattern": "/wp-admin*", "action": "block", "note": "scan" },
+  "pillars": [
+    { "pillar": "alwaysPass",  "outcome": "did_not_match" },
+    { "pillar": "allowlist",   "outcome": "did_not_match" },
+    { "pillar": "requestRule", "outcome": "answered", "note": "a request rule blocked this path (rule_12)" },
+    { "pillar": "operatorBlock","outcome": "not_reached" },
+    { "pillar": "engineBan",   "outcome": "not_reached" },
+    { "pillar": "geo",         "outcome": "not_enforced_in_this_mode", "note": "the geo pillar is off" },
+    { "pillar": "rate",        "outcome": "not_evaluated", "note": "a preview does not consume the live counter" } ] }
+```
+
+The `pillars` list is the point. A verdict says what would happen; the trace says
+**which pillar to change**, and it keeps the three silences apart — `did_not_match`
+(asked, said no), `not_reached` (never asked, because an earlier pillar spoke),
+`not_enforced_in_this_mode` (this configuration does not run it) and
+`not_evaluated` (this question could not ask it). In `Observe` mode the engine line
+goes further and says whether a live ban for that source exists, because "nothing
+was known about this address" and "something was known and the mode chose not to
+act" are the two answers operators keep reading as one.
+
+What it cannot answer is stated in the body rather than left out: the **rate
+pillar** is a live counter this call must not spend, and the **streak** depends on
+responses the upstream has not produced yet. A bare `pass` without those two
+would be a wrong answer, not an incomplete one. It changes nothing — no counter,
+no streak, no budget, no alert — and the answer is labelled with the snapshot it
+was computed from (`snapshotAgeSeconds`, `snapshotTtlSeconds`, `snapshotStale`),
+because a block written a second ago lands when the snapshot refreshes.
+
+Input is refused, not guessed: an unknown query parameter is a 400 (the same
+guard every admin endpoint runs), and an `ip` that is not a full address is a 400
+naming the value. `IPAddress.TryParse` alone would accept `203.0.113` as
+`203.0.113.0`, which is exactly the typo that would otherwise be answered `pass`.
+
 ### The numbers leave the edge in Prometheus format
 
 `GET /metrics` answers the counters `/admin-api/state` shows a human, in the
@@ -993,9 +1040,9 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-schema upgrade on it: build 0 warnings / 0 errors, unit **250/250**, integration
-**236/236 in 32 s**, console **90 assertions, 0 failed**, smoke **passed 60,
-failed 0**, and compose **223 passed, 0 failed** against the built image at
+schema upgrade on it: build 0 warnings / 0 errors, unit **256/256**, integration
+**245/245 in 19 s**, console **90 assertions, 0 failed**, smoke **passed 65,
+failed 0**, and compose **229 passed, 0 failed** against the built image at
 261 MB. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
@@ -1236,10 +1283,10 @@ dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision, refusal page
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo, in-place schema upgrade
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      250 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
-  OpenWaf.Tests.Integration/  236 tests driving the real pipeline against a fake upstream
+  OpenWaf.Tests.Unit/      256 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
+  OpenWaf.Tests.Integration/  245 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           52 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     223 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     229 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    90 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
