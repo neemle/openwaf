@@ -819,9 +819,11 @@ have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
 retention window as configuration: build 0 warnings / 0 errors, unit **132/132**,
 integration **191/191 in 32 s**, console **78 assertions, 0 failed**, smoke
-**passed 28, failed 0**. Carried from the 2026-10-02 run and not re-measured
-since: compose **209 passed, 0 failed**, image 261 MB, 0 containers left behind,
-enforcement lag 33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
+**passed 28, failed 0**, and compose **209 passed, 0 failed** against the built
+image — re-run on this tree because the shared-streak store adds a table and two
+scope fields the shipped stack answers with. Carried from the 2026-10-02 run and
+not re-measured since: image 261 MB, 0 containers left behind, enforcement lag
+33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
 `/tmp/c26_int4.log`, `/tmp/c26_smoke.log`, `/tmp/c26_compose5.log`,
 `/tmp/c26_console4.log`). The integration count says how it was scheduled,
 because that changed the answer once: the suite as xUnit runs it — parallel test
