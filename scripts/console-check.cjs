@@ -457,6 +457,99 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the button that clears automatic bans says what the edge answered',
     /engine bans cleared: \d+/.test(clearedStatus), clearedStatus);
 
+  // The half of the same fix this gate had never asked about: an answer with no
+  // body at all. apiRaw called r.json(), watched it throw, and the caller's
+  // catch said "note() already said why" — when nothing had been said. The
+  // status line went quiet exactly when the edge had the worst news to report.
+  // The shape is not hypothetical: scripts/compose-smoke.sh measures
+  // GET /admin-api/blocks answering 500 with an empty body on the shipped image
+  // once its table is gone, and the same empty-5xx shape is what a storage
+  // failure leaves behind when the handler has no sentence to attach. The 5xx
+  // that does carry {error} is proven above through the 400 path (one shared
+  // handler); an empty one is the other half, and until now nothing in this file
+  // could tell a swallowed 5xx from a page that had simply decided to say
+  // "refreshed".
+  // The answer is served through a route rather than by breaking the stand: the
+  // block table has to stay readable for every assertion after this one, and the
+  // route intercepts only the one DELETE this click issues. What is proven here
+  // is the page's handling of that answer; that the edge really produces one is
+  // what the other gate proves with SQLite triggers on the real table.
+  {
+    const problemsBefore = jsProblems.length;
+    let stateFetches = 0;
+    const countLoad = (req) => { if (/\/admin-api\/state(\?|$)/.test(req.url())) stateFetches++; };
+    page.on('request', countLoad);
+    await page.route('**/admin-api/blocks*', (route) =>
+      route.request().method() === 'DELETE'
+        ? route.fulfill({ status: 503, contentType: 'application/json', body: '' })
+        : route.continue());
+    await page.evaluate(() => {
+      const b = document.createElement('button');
+      b.id = 'c26-empty5xx';
+      b.dataset.act = 'delblock';
+      b.dataset.k = '203.0.113.199';
+      document.body.appendChild(b);
+      // Every sentence the status line ever wears during this scene, in order.
+      // Reading the line once after the click cannot tell a held error from a
+      // success note that a later refresh already replaced — and the mutation
+      // that swallows the empty answer writes exactly such a note and then loses
+      // it under "refreshed". The observer is what lets the second assertion
+      // below fail for that regression instead of passing on the timing.
+      window.__c26Notes = [];
+      const s = document.getElementById('status');
+      new MutationObserver(() => window.__c26Notes.push(s.className + ': ' + s.textContent.trim()))
+        .observe(s, { childList: true, characterData: true, subtree: true });
+    });
+    await page.click('#c26-empty5xx');
+    await page.waitForFunction(
+      () => /no explanation/.test(document.getElementById('status').textContent),
+      null, { timeout: 10000 }).catch(() => {});
+    const notes = await page.evaluate(() => window.__c26Notes || []);
+    const emptyStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+    const emptyClass = await page.getAttribute('#status', 'class');
+    // Every row action ends with load(), and load() writes "refreshed" unless
+    // the action before it failed. So the sentence has to still be there AFTER a
+    // refresh has demonstrably run — counting the state fetches is what makes
+    // this non-vacuous: without it, "still there" could just mean the page never
+    // refreshed at all.
+    const until = Date.now() + 4000;
+    while (stateFetches === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+    const heldStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+    const heldClass = await page.getAttribute('#status', 'class');
+    // The hold is one-shot on purpose: a note that never clears is its own bug,
+    // because the operator then reads yesterday's failure under today's tables.
+    await page.waitForFunction(
+      () => /refreshed /.test(document.getElementById('status').textContent),
+      null, { timeout: 15000 }).catch(() => {});
+    const clearedStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+    const clearedClass = await page.getAttribute('#status', 'class');
+    await page.evaluate(() => { const b = document.getElementById('c26-empty5xx'); if (b) b.remove(); });
+    await page.unroute('**/admin-api/blocks*');
+    page.off('request', countLoad);
+    check('an answer with no body is said out loud instead of swallowed',
+      notes.some((n) => /^warn: the edge answered 503 with no explanation/.test(n))
+        && /no explanation/.test(emptyStatus) && emptyClass === 'warn',
+      `line now ${emptyClass}: ${emptyStatus} | notes ${JSON.stringify(notes)}`);
+    check('and it is not the success note that button would otherwise write',
+      !notes.some((n) => /deleted \d|deleted \?|block\(s\)/.test(n)),
+      JSON.stringify(notes));
+    check('the failed action keeps its reason across the refresh it triggers itself',
+      stateFetches >= 1 && /no explanation/.test(heldStatus) && heldClass === 'warn',
+      `${stateFetches} refresh(es) already ran; line is "${heldClass}: ${heldStatus}"`);
+    check('and the next refresh says "refreshed" again, so the page does not stay red forever',
+      /refreshed /.test(clearedStatus) && clearedClass !== 'warn',
+      `${clearedClass}: ${clearedStatus}`);
+    // "Threw" means pageerror. A 503 also arrives as a Chromium console.error
+    // ("Failed to load resource"), which is the browser reporting the failed
+    // fetch the page then handled — counting it here would make the assertion
+    // fail on the very thing it wants the page to answer, and the scenes above
+    // that listen for pageerror only already draw this line.
+    const newProblems = jsProblems.slice(problemsBefore);
+    const thrown = newProblems.filter((p) => p.startsWith('pageerror:'));
+    check('the page threw no javascript on that empty answer',
+      thrown.length === 0, newProblems.join(' | '));
+  }
+
   // The other honesty fix this round lives in the summary line: a pillar whose
   // table stopped being readable keeps its last good value (the right failure
   // posture) and used to do it invisibly — one log line, a snapshot age that
