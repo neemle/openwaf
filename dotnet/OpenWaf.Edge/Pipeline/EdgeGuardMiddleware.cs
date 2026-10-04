@@ -20,8 +20,27 @@ public sealed class EdgeGuardMiddleware(
     RequestDelegate next,
     EdgeStateStore state,
     IGeoIpLookup geo,
+    RuleMatchLedger ledger,
+    AlertWriter alerts,
     ILogger<EdgeGuardMiddleware> log)
 {
+    /// <summary>An observe-action rule matched and the request is going
+    /// through. Count it, and alert at most once per rule per interval — the
+    /// same storm rule the 5xx alerts learned.</summary>
+    private async Task ObserveRuleMatchAsync(EdgeDecision decision, string path, CancellationToken ct)
+    {
+        if (decision.Reason is not { Length: > 5 } reason) return;
+        if (!long.TryParse(reason[5..], out var ruleId)) return;
+
+        var report = ledger.RecordAndReport(ruleId, DateTimeOffset.UtcNow);
+        if (report is not (var matches, var since)) return;
+
+        await alerts.RaiseAsync(
+            "rule_match", decision.SourceKey ?? "unknown", matches, null, path,
+            $"an observe rule matched {matches} {(matches == 1 ? "time" : "times")} " +
+            $"since {since:O}: {decision.RulePattern} (action=observe, nothing was blocked)", ct);
+    }
+
     public async Task InvokeAsync(HttpContext ctx)
     {
         var snapshot = state.GetOrRefresh();
@@ -37,6 +56,8 @@ public sealed class EdgeGuardMiddleware(
 
         if (!decision.IsBlocked)
         {
+            if (decision.Verdict == EdgeVerdict.PassRuleObserved)
+                await ObserveRuleMatchAsync(decision, path, ctx.RequestAborted);
             await next(ctx);
             return;
         }
@@ -66,6 +87,20 @@ public sealed class EdgeGuardMiddleware(
                     decision.ExpiresAt?.ToString("O"),
                     "This decision was made automatically from the responses your source produced. " +
                     "If it is wrong, an operator can clear it."));
+                break;
+
+            case EdgeVerdict.BlockRule:
+                // The response names the rule by id, not by pattern. The id is
+                // enough for an operator — the page shows both side by side —
+                // while the pattern in a 403 body tells an anonymous visitor
+                // exactly which payload to change. The pattern goes to the log
+                // and to the alert, which are the operator's channels.
+                await ctx.Response.WriteAsJsonAsync(new BlockedBody(
+                    "blocked_by_rule",
+                    decision.Reason,
+                    null,
+                    "This path matches a rule written for this site. If it is wrong, " +
+                    "the operator who wrote it can remove it."));
                 break;
 
             case EdgeVerdict.GeoReject:

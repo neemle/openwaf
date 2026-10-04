@@ -62,6 +62,7 @@ builder.Services.AddSingleton(sp => new EdgeStateStore(
     RefreshTtl = EdgeStateStore.ParseRefreshTtl(builder.Configuration["OpenWaf:State:RefreshTtlSeconds"])
 });
 builder.Services.AddSingleton<BlockStore>();
+builder.Services.AddSingleton<OpenWaf.Edge.Pipeline.RuleMatchLedger>();
 builder.Services.AddSingleton<DurabilityHealth>();
 // Alerts used to end at a table: the row is correct and read by nobody until
 // someone opens the page. One optional endpoint pushes each raised alert

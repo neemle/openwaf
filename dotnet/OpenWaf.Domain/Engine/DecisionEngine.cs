@@ -11,11 +11,21 @@ namespace OpenWaf.Domain.Engine;
 ///      still be able to reach the admin API and undo it;
 ///   2. allowlist             — the exemption path, evaluated on the raw
 ///      address so a CIDR means what the operator wrote;
-///   3. operator block        — the human's list, which the toggle cannot
+///   3. request rules         — the only pillar that looks at the request
+///      itself; an operator's pattern, first live match wins, and an
+///      observe-action match does not stop the rest of the order from running;
+///   4. operator block        — the human's list, which the toggle cannot
 ///      switch off;
-///   4. engine ban            — enforced only in <see cref="EnforcementMode.Enforce"/>;
-///   5. geo policy            — last, so an allowlisted operator inside a
+///   5. engine ban            — enforced only in <see cref="EnforcementMode.Enforce"/>;
+///   6. geo policy            — last, so an allowlisted operator inside a
 ///      denied country gets one defined answer: through.
+///
+/// A request rule sits above the two source-level lists because it is the more
+/// specific claim about this request: "this path is refused" is what the request
+/// is being asked, while "this source is refused" is a claim about who is
+/// asking. It sits below the allowlist because the allowlist is the one thing
+/// that outranks every other pillar, and an exemption that a path pattern could
+/// override is not an exemption.
 ///
 /// Pure function over an <see cref="EdgeSnapshot"/>. No I/O, no clock of its
 /// own — <c>now</c> is passed in, which is what makes the expiry and streak
@@ -34,19 +44,46 @@ public static class DecisionEngine
 
         if (IsAlwaysPass(path, policy)) return new EdgeDecision(EdgeVerdict.PassBypassed);
 
-        if (string.IsNullOrWhiteSpace(clientIp)) return EdgeDecision.Pass;
-
-        foreach (var entry in snapshot.AllowEntries)
+        if (!string.IsNullOrWhiteSpace(clientIp))
         {
-            if (!entry.IsLive(now)) continue;
-            if (NetworkMatch.Matches(clientIp, entry.Match))
+            foreach (var entry in snapshot.AllowEntries)
             {
-                return new EdgeDecision(EdgeVerdict.PassAllowlisted, Reason: entry.Note);
+                if (!entry.IsLive(now)) continue;
+                if (NetworkMatch.Matches(clientIp, entry.Match))
+                {
+                    return new EdgeDecision(EdgeVerdict.PassAllowlisted, Reason: entry.Note);
+                }
             }
         }
 
-        var key = SourceKey.For(clientIp, policy);
-        if (key.Length == 0) return EdgeDecision.Pass;
+        var key = string.IsNullOrWhiteSpace(clientIp) ? string.Empty : SourceKey.For(clientIp, policy);
+
+        // The request itself, which needs no address to judge. An observe match
+        // is remembered and the order continues: a rule that watches must not
+        // become an exemption for a source that is banned two steps down.
+        EdgeDecision? observed = null;
+        foreach (var rule in snapshot.RequestRules)
+        {
+            if (!rule.IsLive(now)) continue;
+            if (!Security.PathPattern.Matches(rule.Pattern, path)) continue;
+            if (rule.Action == Security.RequestRuleAction.Block)
+            {
+                return new EdgeDecision(EdgeVerdict.BlockRule, 403,
+                    Reason: $"rule_{rule.Id}", SourceKey: key.Length == 0 ? null : key,
+                    RulePattern: rule.Pattern);
+            }
+            // First live match wins, whatever its action — the listing an
+            // operator reads is the evaluation order, so a rule above another
+            // is the answer. A later block rule does not get to override an
+            // earlier observe rule; that would make the order on the page a
+            // decoration.
+            observed ??= new EdgeDecision(EdgeVerdict.PassRuleObserved,
+                Reason: $"rule_{rule.Id}", SourceKey: key.Length == 0 ? null : key,
+                RulePattern: rule.Pattern);
+            break;
+        }
+
+        if (key.Length == 0) return observed ?? EdgeDecision.Pass;
 
         if (snapshot.OperatorBlocks.TryGetValue(key, out var manual) && manual.IsLive(now))
         {
@@ -77,7 +114,7 @@ public static class DecisionEngine
             }
         }
 
-        return EdgeDecision.Pass;
+        return observed ?? EdgeDecision.Pass;
     }
 
     /// <summary>Q6: a per-entry redirect overrides the kind's default. The

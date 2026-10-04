@@ -44,6 +44,22 @@ internal sealed record AllowDto(
 
 internal sealed record NewAllowRequest(string Match, string? Note, int? ExpiresInMinutes);
 
+/// <summary>An operator-written request rule, with what it has matched since it
+/// was last reported — an observe rule that reports nothing is indistinguishable
+/// from one that matches nothing, and the whole point of observe is to answer
+/// that question.</summary>
+internal sealed record RuleDto(
+    long Id,
+    string Pattern,
+    string Action,
+    string? Note,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? ExpiresAt,
+    bool Live,
+    int Matches);
+
+internal sealed record NewRuleRequest(string Pattern, string? Action, string? Note, int? ExpiresInMinutes);
+
 internal sealed record PolicyDto(
     string Mode,
     int StreakThreshold,

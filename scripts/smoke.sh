@@ -117,6 +117,35 @@ check 'a page of one is a page of one' 1 \
   "$(curl -s -H "X-Admin-Token: $TOKEN" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/allow?limit=1" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
 
+# A path rule is the one pillar about the request rather than about what the
+# upstream answered, so the smoke run asks the question the feature exists to
+# answer: does a refused path reach the origin or not.
+# Not $Bystander: the allowlist scene above exempted 198.51.100.0/24, and an
+# exempt address is the one answer a path rule must not override.
+RULE_IP=203.0.113.77
+RULE_JSON='{"pattern":"/gate-blocked*","action":"block","note":"smoke: the request itself"}'
+BAD_RULE_JSON='{"pattern":"gate-blocked","action":"block"}'
+echo '- a path rule refuses the request itself'
+check 'add a blocking path rule' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RULE_JSON" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/rules")"
+check 'the path is refused rather than proxied' 403 \
+  "$(code -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)")"
+check 'the refusal names the rule and not the pattern' yes \
+  "$(curl -s -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)" | grep -q blocked_by_rule && echo yes || echo no)"
+check 'a pattern that could never match is refused' 400 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$BAD_RULE_JSON" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/rules")"
+check 'the rules listing holds the rule' 1 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+RULE_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')"
+check 'the rule can be removed by id' 204 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules/$RULE_ID")"
+check 'and the path flows again once it is gone' 404 \
+  "$(code -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)")"
+
 echo '- expiry and clearing'
 sleep 7
 check 'the engine ban lifted itself' 404 "$(code -H "X-Forwarded-For: $SCANNER" "$(from wp-admin)")"

@@ -23,9 +23,24 @@ the design, not a side effect of registration order:
 |---|--------|--------|----------|
 | 1 | always-pass prefixes — `/admin-api`, `/admin`, `/healthz`, `/readyz`, `/openapi` | pass | the recovery hatch for an operator who blocked themselves |
 | 2 | **allowlist** (address or CIDR, matched on the raw peer address) | pass | wins over everything, including a geo deny |
-| 3 | **operator block** (`source=operator`) | 301 to `RedirectTo`, else a honey-pot list | never expires |
-| 4 | **engine ban** (`source=engine`) | 403 + `Retry-After` + a reason | expires on its own |
-| 5 | **geo policy** (deny list / allow list) | 451 + a note that says the inference is probabilistic | policy, not data |
+| 3 | **request rule** (a path pattern an operator wrote; `observe` or `block`) | 403 naming the rule id, or a counted match with the request passed through | operator's list, may expire |
+| 4 | **operator block** (`source=operator`) | 301 to `RedirectTo`, else a honey-pot list | never expires |
+| 5 | **engine ban** (`source=engine`) | 403 + `Retry-After` + a reason | expires on its own |
+| 6 | **geo policy** (deny list / allow list) | 451 + a note that says the inference is probabilistic | policy, not data |
+
+The request rule is the only pillar that looks at the request rather than at
+what the upstream answered or who sent it. Before it, a known-bad request always
+reached the origin and became a defence only if the origin's answer happened to
+fall in the refusal range three times in a row. A rule is a glob over the path —
+`*` and `?`, anchored at both ends, case-insensitive, `*` crossing `/` — not a
+regular expression, because the operator writes the pattern and an anonymous
+visitor writes the path. The first live rule that matches is the answer, in the
+order the listing shows them. `observe` counts matches and lets the request
+through (one alert per rule per 15 minutes, and the rules listing carries the
+tally), which is how an operator finds out what a rule would have blocked before
+it blocks anything; `block` refuses in `Observe` mode too, because the mode
+switches off what the edge decides by itself, not what a human wrote down — the
+same ruling that keeps an operator block live.
 
 A second middleware, `ResponseObservationMiddleware`, sits *inside* the guard:
 it awaits the upstream, classifies the status the application actually returned,
@@ -278,7 +293,10 @@ GET    /admin-api/allow?live[=false]&limit&offset   POST {"match","note","expire
 GET    /admin-api/policy            PUT  {"mode":"Enforce","streakThreshold":8,…}
 GET    /admin-api/observations      per-source streaks, durable — the maximum ever seen
 GET    /admin-api/streaks           the streak standing right now, in this process, with the threshold
-GET    /admin-api/alerts            server_error_streak | candidate_ban
+GET    /admin-api/alerts            server_error_streak | candidate_ban | rule_match
+GET    /admin-api/rules             path patterns, in the order they are enforced
+                                    POST {"pattern","action":"observe|block","note","expiresInMinutes"}
+                                    DELETE /admin-api/rules/{id}
 GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=false
 GET    /admin-api/countries/summary sources and refusals per country, from the aggregates
 GET    /admin-api/geo               which database is loaded and how old it is
@@ -686,6 +704,9 @@ running ×1` — because a pill that only appears when something is wrong makes
 "no alerts" and "alerts are not being written" look identical from the
 operator's chair, and because the ban case has to read differently: those two
 bans are not merely unrecorded, they are not in force anywhere.
+It lists the path rules in the order they are enforced, with the action, the
+expiry and how many times an observe rule has matched — and writing one from the
+page is the same call as writing it through the API.
 It shows the alerts the edge raises — `server_error_streak` (your upstream is
 failing, and the edge will not ban the visitor who saw it) and `candidate_ban`
 (the rule would have banned, but the mode is Observe). That table is the whole
@@ -825,12 +846,14 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-alert webhook on it: build 0 warnings / 0 errors, unit **151/151**, integration
-**194/194 in 28 s**, console **79 assertions, 0 failed**, smoke **passed 29,
+path rules on it: build 0 warnings / 0 errors, unit **195/195**, integration
+**208/208 in 25 s**, console **85 assertions, 0 failed**, smoke **passed 36,
 failed 0**, and compose **209 passed, 0 failed** against the built image at
-261 MB — re-run on this tree because the webhook is a second reader of the alert
-table, and the shipped stack has to stay exactly as quiet with no endpoint
-configured as it was before. Carried from the 2026-10-02 run and
+261 MB — re-run on this tree because a new pillar changes what the shipped stack
+enforces, and because the compose data volume outlives `compose down`: the run
+after a schema change starts against a database that has every table except the
+new one, which is the state the rules read is now written to survive and to say
+out loud. Carried from the 2026-10-02 run and
 not re-measured since: image 261 MB, 0 containers left behind, enforcement lag
 33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
 `/tmp/c26_int4.log`, `/tmp/c26_smoke.log`, `/tmp/c26_compose5.log`,
@@ -840,7 +863,7 @@ collections — answered **157 passed, 16 failed**, every one of them `Timed out
 waiting for the entry point to build the IHost after 00:05:00`
 (`/tmp/c26_int3.log`), and with `xunit.parallelizeTestCollections=false` the same
 tree answered **173/173 in 23 s** (`/tmp/c26_int4.log`). Re-measured 2026-10-04,
-the default parallel scheduling answered **194/194 in 28 s**, and the same tree
+the default parallel scheduling answered **208/208 in 25 s**, and the same tree
 run inside a filesystem-and-network sandbox failed **every** fixture with exactly
 that timeout — a test host that cannot bind a loopback socket hangs in this
 shape. Scheduling is one variable in that symptom; whether the test host can
@@ -1004,6 +1027,20 @@ Stated, because a defence that hides its failure modes is not a defence.
   with its own outage story. Alerts raised while the process was down are never
   pushed at all. The table is what an operator reads; the push is what makes a
   03:00 outage reach something that acts.
+* **A database that predates a table does not gain it.** The default schema
+  step is `EnsureCreated`: it creates a missing database and changes nothing
+  about an existing one. The migration set is there for the `migrate` path and
+  now covers `source_streaks` and `request_rules`, but an upgrade that keeps its
+  database can arrive with every table except the new one. That is why the
+  snapshot refresh reads the rules in a statement of their own: a missing
+  `request_rules` costs the rules pillar and says so — `requestRulesAvailable`
+  and `requestRulesError` on `/admin-api/state`, a NOT READ line over the rules
+  table — instead of freezing the operator's block list, which is the failure
+  this file keeps warning about.
+* **A path rule is matched on every request.** The scan is a linear walk over
+  the live rules, capped at 500 of them, and the pattern language is a glob
+  rather than a regex so no pattern can backtrack exponentially against a path
+  someone else chose. The cap is a request-path decision, not a UI one.
 * **Aggregates, not a request log.** `source_observations` keeps counters and
   the last-seen evidence per source, and ages out after
   `OpenWaf:Policy:ObservationRetentionDays` (default 7, 1–365). Raw IPs are not
@@ -1016,9 +1053,9 @@ dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      151 tests over the decision logic and the durability counters
-  OpenWaf.Tests.Integration/  194 tests driving the real pipeline against a fake upstream
-scripts/smoke.sh           29 assertions against a running edge + a real upstream
+  OpenWaf.Tests.Unit/      195 tests over the decision logic and the durability counters
+  OpenWaf.Tests.Integration/  208 tests driving the real pipeline against a fake upstream
+scripts/smoke.sh           36 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     209 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    75 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)

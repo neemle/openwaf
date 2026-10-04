@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using OpenWaf.Domain.Engine;
 using OpenWaf.Domain.Policy;
 using OpenWaf.Domain.Security;
+using OpenWaf.Edge.Pipeline;
 using OpenWaf.Infrastructure.Geo;
 using OpenWaf.Infrastructure.Persistence;
 
@@ -216,6 +217,90 @@ internal static class AdminEndpoints
             return n > 0
                 ? Results.NoContent()
                 : Results.NotFound(new { error = $"no allow entry with id {id}" });
+        });
+
+        // Request rules: the one pillar that looks at the request itself
+        // rather than at what the upstream answered or who sent it. Written by
+        // an operator, listed in the order the engine evaluates them, and
+        // capped — every request is checked against each live rule, so the
+        // listing size is a request-path cost and not only a page length.
+        group.MapGet("/rules", async (bool? live, int? limit, int? offset,
+            OpenWafDbContext db, RuleMatchLedger ledger, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var now = DateTimeOffset.UtcNow;
+            var liveOnly = live ?? true;
+            IQueryable<RequestRule> Query() =>
+                liveOnly
+                    ? db.RequestRules.AsNoTracking().Where(r => r.ExpiresAt == null || r.ExpiresAt > now)
+                    : db.RequestRules.AsNoTracking();
+            // Ordered by id, which is the order the engine evaluates them in.
+            // A listing sorted any other way would show the operator one order
+            // and enforce another.
+            var rows = await Query().OrderBy(r => r.Id).Skip(skip).Take(take).ToListAsync(ct);
+            var total = await Query().CountAsync(ct);
+            var matches = ledger.Snapshot();
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            return Results.Ok(rows.Select(r => new RuleDto(
+                r.Id, r.Pattern, r.Action.ToString().ToLowerInvariant(), r.Note, r.CreatedAt, r.ExpiresAt,
+                r.ExpiresAt == null || r.ExpiresAt > now,
+                matches.TryGetValue(r.Id, out var m) ? m : 0)).ToList());
+        });
+
+        group.MapPost("/rules", async (NewRuleRequest req, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            // A pattern that can never match is refused here rather than listed
+            // forever: a rule that silently does nothing is worse than a 400,
+            // because it reads like a defence that is in place.
+            var patternProblem = PathPattern.ExplainRejection(req.Pattern);
+            if (patternProblem is not null) return Results.BadRequest(new { error = patternProblem });
+            if (!EntryLimits.NoteOk(req.Note))
+                return Results.BadRequest(new { error = $"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}" });
+            if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
+                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+
+            var action = string.IsNullOrWhiteSpace(req.Action) ? "observe" : req.Action.Trim().ToLowerInvariant();
+            if (action is not ("observe" or "block"))
+                return Results.BadRequest(new { error = $"action must be observe|block; got \"{req.Action}\"" });
+
+            var pattern = req.Pattern.Trim();
+            var now = DateTimeOffset.UtcNow;
+            var clash = await db.RequestRules.AsNoTracking()
+                .Where(r => r.Pattern == pattern && (r.ExpiresAt == null || r.ExpiresAt > now))
+                .Select(r => r.Id).FirstOrDefaultAsync(ct);
+            if (clash != 0)
+                return Results.Conflict(new { error = $"rule {clash} already covers {pattern} — the listing is the evaluation order, so a second live rule for one pattern can never fire" });
+
+            var live = await db.RequestRules.AsNoTracking()
+                .CountAsync(r => r.ExpiresAt == null || r.ExpiresAt > now, ct);
+            if (live >= PathPattern.MaxRules)
+                return Results.BadRequest(new { error = $"at most {PathPattern.MaxRules} live rules; every request is checked against each of them" });
+
+            db.RequestRules.Add(new RequestRule
+            {
+                Pattern = pattern,
+                Action = action == "block" ? RequestRuleAction.Block : RequestRuleAction.Observe,
+                Note = req.Note,
+                ExpiresAt = req.ExpiresInMinutes is { } expiry ? DateTimeOffset.UtcNow.AddMinutes(expiry) : null
+            });
+            await db.SaveChangesAsync(ct);
+            await state.InvalidateAsync(ct);
+            return Results.NoContent();
+        });
+
+        group.MapDelete("/rules/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            var n = await db.RequestRules.Where(r => r.Id == id).ExecuteDeleteAsync(ct);
+            await state.InvalidateAsync(ct);
+            return n > 0
+                ? Results.NoContent()
+                : Results.NotFound(new { error = $"no request rule with id {id}" });
         });
 
         // The policy answer carries its provenance in headers, the same way a
@@ -572,6 +657,11 @@ internal static class AdminEndpoints
             // Which streak store this process registered, so the counts beside
             // it can be read as one edge's or the fleet's (OPEN-52).
             streakScope = policyProvider.Current.SharedStreaks ? "shared-database" : "this-process",
+            // Whether the rules pillar is reading anything at all. A database
+            // that predates the feature has every other table, and "no rules"
+            // and "the rules table is not there" have to be different answers.
+            requestRulesAvailable = state.RulesAvailable,
+            requestRulesError = state.RulesError,
             observationRetentionDays = (int)state.Current.Policy.ObservationRetention.TotalDays,
             banRetentionDays = (int)state.Current.Policy.BanRetention.TotalDays,
             mode = state.Current.Policy.Mode.ToString()

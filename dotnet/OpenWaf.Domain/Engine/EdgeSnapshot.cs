@@ -24,6 +24,12 @@ public sealed record EdgeSnapshot
     public IReadOnlyDictionary<string, CountryRule> Countries { get; init; }
         = new Dictionary<string, CountryRule>(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Operator-written request rules, in the order the operator wrote
+    /// them. The first live match wins, so the listing an operator reads is the
+    /// evaluation order — a list whose answer depended on insertion order
+    /// hidden inside a dictionary would be unreadable.</summary>
+    public IReadOnlyList<RequestRule> RequestRules { get; init; } = [];
+
     public static EdgeSnapshot Empty(EdgePolicy policy)
         => new() { GeneratedAt = DateTimeOffset.MinValue, Policy = policy };
 }

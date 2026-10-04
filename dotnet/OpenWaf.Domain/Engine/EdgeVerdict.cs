@@ -13,5 +13,13 @@ public enum EdgeVerdict
     PassBypassed = 2,
     BlockOperator = 3,
     BlockEngine = 4,
-    GeoReject = 5
+    GeoReject = 5,
+    /// <summary>Refused by an operator-written request rule. Fires in Observe
+    /// mode too: the mode switches off what the edge decides by itself, not
+    /// what a human wrote down.</summary>
+    BlockRule = 6,
+    /// <summary>Passed. An observe-action request rule matched, and the guard
+    /// records it — the verdict exists so "nothing matched" and "a rule matched
+    /// and was told to watch" are different answers.</summary>
+    PassRuleObserved = 7
 }

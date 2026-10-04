@@ -9,9 +9,14 @@ public sealed record EdgeDecision(
     string? Location = null,
     string? Reason = null,
     string? SourceKey = null,
-    DateTimeOffset? ExpiresAt = null)
+    DateTimeOffset? ExpiresAt = null,
+    /// <summary>The pattern that matched, for a rule verdict. The rule id is in
+    /// Reason; the pattern is what an operator reads in the log and the alert,
+    /// because an id means nothing without the page in front of them.</summary>
+    string? RulePattern = null)
 {
-    public bool IsBlocked => Verdict is EdgeVerdict.BlockOperator or EdgeVerdict.BlockEngine or EdgeVerdict.GeoReject;
+    public bool IsBlocked => Verdict is EdgeVerdict.BlockOperator or EdgeVerdict.BlockEngine
+        or EdgeVerdict.GeoReject or EdgeVerdict.BlockRule;
 
     public static readonly EdgeDecision Pass = new(EdgeVerdict.Pass);
 }

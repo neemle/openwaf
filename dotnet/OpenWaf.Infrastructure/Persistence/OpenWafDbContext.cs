@@ -5,7 +5,7 @@ using OpenWaf.Domain.Security;
 namespace OpenWaf.Infrastructure.Persistence;
 
 /// <summary>
-/// Seven tables, all small. The edge never queries them on the request path —
+/// Eight tables, all small. The edge never queries them on the request path —
 /// <see cref="EdgeStateStore"/> holds the snapshot it reads — so the schema is
 /// sized for operator inspection and for explaining a ban after the fact, not
 /// for throughput.
@@ -19,6 +19,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
     public DbSet<EdgeAlert> Alerts => Set<EdgeAlert>();
     public DbSet<PolicySetting> PolicySettings => Set<PolicySetting>();
     public DbSet<SourceStreak> Streaks => Set<SourceStreak>();
+    public DbSet<RequestRule> RequestRules => Set<RequestRule>();
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
@@ -99,6 +100,21 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
             e.Property(a => a.SourceKey).HasMaxLength(128).IsRequired();
             e.Property(a => a.Kind).HasMaxLength(64).IsRequired();
             e.Property(a => a.Detail).HasMaxLength(1024).IsRequired();
+        });
+
+        mb.Entity<RequestRule>(e =>
+        {
+            e.ToTable("request_rules");
+            e.HasKey(r => r.Id);
+            // Not unique: an expired rule keeps its row, and a unique index
+            // would let a rule that stopped being true last month refuse the
+            // same pattern forever. "Two live rules for one pattern" is the
+            // real mistake, and the API refuses that one by name.
+            e.HasIndex(r => r.Pattern);
+            e.HasIndex(r => r.ExpiresAt);
+            e.Property(r => r.Pattern).HasMaxLength(PathPattern.MaxLength).IsRequired();
+            e.Property(r => r.Note).HasMaxLength(512);
+            e.Property(r => r.Action).HasConversion<int>();
         });
 
         mb.Entity<PolicySetting>(e =>

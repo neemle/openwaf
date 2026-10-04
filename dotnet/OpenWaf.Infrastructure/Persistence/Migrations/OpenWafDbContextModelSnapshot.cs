@@ -182,6 +182,41 @@ namespace OpenWaf.Infrastructure.Persistence.Migrations
                     b.ToTable("edge_alerts", (string)null);
                 });
 
+            modelBuilder.Entity("OpenWaf.Domain.Security.RequestRule", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<int>("Action")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Note")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("Pattern")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("Pattern");
+
+                    b.ToTable("request_rules", (string)null);
+                });
+
             modelBuilder.Entity("OpenWaf.Domain.Security.SourceObservation", b =>
                 {
                     b.Property<string>("SourceKey")
@@ -231,6 +266,73 @@ namespace OpenWaf.Infrastructure.Persistence.Migrations
                     b.HasIndex("LastSeenAt");
 
                     b.ToTable("source_observations", (string)null);
+                });
+
+            modelBuilder.Entity("OpenWaf.Domain.Security.SourceStreak", b =>
+                {
+                    b.Property<string>("SourceKey")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("ConsecutiveRefusals")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("ConsecutiveServerErrors")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("LastAlertedRefusals")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("LastAlertedServerErrors")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("LastCity")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("LastCountryCode")
+                        .HasMaxLength(2)
+                        .HasColumnType("character varying(2)");
+
+                    b.Property<string>("LastPath")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTimeOffset?>("LastRefusalAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("LastRegion")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTimeOffset>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("LastStatusCode")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("LastUserAgent")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<int>("MaxConsecutiveRefusals")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("MaxConsecutiveServerErrors")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("TotalRefusals")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
+                    b.HasKey("SourceKey");
+
+                    b.HasIndex("LastSeenAt");
+
+                    b.ToTable("source_streaks", (string)null);
                 });
 
             modelBuilder.Entity("OpenWaf.Infrastructure.Persistence.PolicySetting", b =>

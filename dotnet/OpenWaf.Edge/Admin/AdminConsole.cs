@@ -103,6 +103,11 @@ internal static class AdminConsole
   <input id="allowNote" placeholder="note" autocomplete="off" size="14">
   <input id="allowTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
   <button id="addAllow">allow</button>
+  <input id="rulePattern" placeholder="path rule, e.g. /.env*" autocomplete="off" size="18">
+  <select id="ruleAction"><option value="observe">observe</option><option value="block">block</option></select>
+  <input id="ruleNote" placeholder="note" autocomplete="off" size="12">
+  <input id="ruleTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
+  <button id="addRule">add path rule</button>
 </div>
 
 <div id="summary" class="muted">—</div>
@@ -114,6 +119,10 @@ internal static class AdminConsole
 <h2>Allow entries</h2>
 <div id="allownote" class="muted"></div>
 <div class="scroll"><table id="allow"><thead><tr><th>match</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
+
+<h2>Path rules</h2>
+<div id="rulenote" class="muted"></div>
+<div class="scroll"><table id="pathrules"><thead><tr><th>pattern</th><th>action</th><th>note</th><th class="num">matches</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
 <div class="bar">
@@ -236,12 +245,13 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, alertsRes, geoRes] = await Promise.all([
+    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, alertsRes, geoRes] = await Promise.all([
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       apiRaw(withSrc('/admin-api/observations?limit=25')),
       apiRaw(withSrc('/admin-api/streaks')),
       apiRaw('/admin-api/countries/summary'), apiRaw('/admin-api/countries'),
-      apiRaw('/admin-api/allow?live=false&limit=500'), apiRaw('/admin-api/alerts?limit=25'),
+      apiRaw('/admin-api/allow?live=false&limit=500'),
+      apiRaw('/admin-api/rules?live=false&limit=500'), apiRaw('/admin-api/alerts?limit=25'),
       apiRaw('/admin-api/geo')
     ]);
     // The core read decides whether there is anything to draw. When the admin
@@ -257,7 +267,7 @@ async function load() {
     const obs = obsRes.body;
     const alerts = alertsRes.body;
     const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
-      allow = allowRes.body, geo = geoRes.body;
+      allow = allowRes.body, pathRules = pathRulesRes.body, geo = geoRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
@@ -370,6 +380,30 @@ async function load() {
         + (allowRes.truncated ? ' · showing ' + allow.length + ' of ' + allowRes.total + ' rows' : '')
         + (allowExpired ? ' · ' + allowExpired + ' EXPIRED: those rows no longer exempt anyone' : '')
       : 'nothing allowlisted';
+    // Path rules are the one pillar about the request rather than the response,
+    // and the two actions mean different things to the person reading: observe
+    // answers "what would this have blocked", block refuses the request before
+    // the application sees it. The order on the page is the order the engine
+    // evaluates, so the first row that matches is the answer.
+    const expiredRules = (pathRules || []).filter((r) => r.live === false).length;
+    el('pathrules').tBodies[0].innerHTML = (pathRules || []).map((r) => row([
+      { v: r.pattern },
+      { h: r.action === 'block' ? '<span class="warn">' + esc(r.action) + '</span>' : esc(r.action) },
+      { v: r.note },
+      { v: r.matches, n: true },
+      { v: r.live === false
+        ? (r.expiresAt || '').replace('T', ' ').slice(0, 19) + ' — EXPIRED, the edge no longer honours it'
+        : (r.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
+      { h: '<button data-act="delrule" data-k="' + esc(r.id) + '">remove</button>' }
+    ])).join('') || row([{ v: 'none — the edge judges responses, not requests' }]);
+    el('rulenote').textContent = state.requestRulesAvailable === false
+      ? 'NOT READ — this database has no request-rule table (' + (state.requestRulesError || 'no reason given')
+        + '), so no path rule is in force. Apply the schema migration; every other pillar is enforcing.'
+      : (pathRules || []).length
+      ? 'the first rule that matches is the answer, in this order · observe counts what it would have blocked, block refuses before the application sees the request'
+        + (pathRulesRes.truncated ? ' · showing ' + pathRules.length + ' of ' + pathRulesRes.total + ' rules' : '')
+        + (expiredRules ? ' · ' + expiredRules + ' EXPIRED: those rules enforce nothing' : '')
+      : 'no path rules — the edge reacts to what the upstream answered, never to the request itself';
     el('obs').tBodies[0].innerHTML = (obs || []).map((o) => row([
       { h: srcBtn(o.sourceKey) }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
       { v: o.lastStatusCode }, { v: o.lastPath }, { v: [o.lastCountryCode, o.lastCity].filter(Boolean).join(' / ') }
@@ -550,6 +584,31 @@ el('addAllow').onclick = async () => {
   }
 };
 
+el('addRule').onclick = async () => {
+  const pattern = el('rulePattern').value.trim();
+  if (!pattern) { note('a path pattern first, e.g. /.env*', true); return; }
+  // The same TTL field as the other two, with the same rule: empty means
+  // "never", and a 0 is refused rather than read as never. A path rule is the
+  // entry most likely to be right during a scan and wrong six weeks later, so
+  // the page nudges towards a number.
+  const rawTtl = el('ruleTtl').value.trim();
+  let ttl = null;
+  if (rawTtl !== '') {
+    const parsed = Number(rawTtl);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5256000) {
+      note('a TTL in minutes (1..5256000), or leave it empty for never', true);
+      return;
+    }
+    ttl = parsed;
+  }
+  if (await postJson('/admin-api/rules', { pattern, action: el('ruleAction').value,
+      note: el('ruleNote').value.trim() || 'written from the console', expiresInMinutes: ttl })) {
+    el('rulePattern').value = ''; el('ruleNote').value = ''; el('ruleTtl').value = '';
+    done(el('ruleAction').value + ' rule added for ' + pattern);
+    load();
+  }
+};
+
 // One delegated handler for every row button, so no key or country code is ever
 // spliced into an inline onclick string. The values live in data attributes,
 // which went through esc() on the way in.
@@ -566,6 +625,9 @@ document.addEventListener('click', async (e) => {
     } else if (b.dataset.act === 'delallow') {
       const r = await apiRaw('/admin-api/allow/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
       if (!failed(r)) done('allow entry removed');
+    } else if (b.dataset.act === 'delrule') {
+      const r = await apiRaw('/admin-api/rules/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      if (!failed(r)) done('path rule removed');
     } else if (b.dataset.act === 'country') {
       const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
       if (!failed(r)) done('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'));

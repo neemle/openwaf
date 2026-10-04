@@ -80,6 +80,18 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   // The allow table can hold several rows at once, so a delete has to be aimed at
   // one of them: "click the first remove button" deletes whatever the server
   // happened to sort first, which is not the row this assertion is about.
+  const removeRule = async (pattern) => {
+    await page.evaluate((pat) => {
+      const tr = [...document.querySelectorAll('#pathrules tbody tr')]
+        .find((r) => r.children[0].textContent === pat);
+      const b = tr && tr.querySelector('button[data-act="delrule"]');
+      if (b) b.click();
+    }, pattern);
+    await page.waitForFunction(
+      (pat) => ![...document.querySelectorAll('#pathrules tbody tr')].some((r) => r.children[0].textContent === pat),
+      pattern, { timeout: 15000 }).catch(() => {});
+  };
+
   const removeAllow = async (match) => {
     await page.evaluate((m) => {
       const tr = [...document.querySelectorAll('#allow tbody tr')]
@@ -377,6 +389,97 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     /EXPIRED/.test(allowNote), JSON.stringify(allowNote));
   await removeAllow(SEED_EXPIRED_CIDR);
   await removeAllow(WRITE_CIDR);
+
+  // A path rule is the one control that judges the request rather than the
+  // response the upstream gave, and it has two actions that mean opposite
+  // things. The gate writes one from the page, asks the edge for that path, and
+  // reads the answer back in both the table and the status code.
+  const RULE_PATH = '/gate-rule-probe';
+  // Its own address, and the engine ban is cleared before the last probe. Every
+  // probe here is a 404 refusal, and the seed set the streak threshold to 3 —
+  // so the gate itself would otherwise ban its own probe address and the last
+  // assertion would read a `blocked_by_policy` as "the rule is still in force".
+  const RULE_IP = '203.0.113.188';
+  const probePath = async (path, ip) => {
+    const r = await fetch(`${EDGE}${path}`, { headers: { 'X-Forwarded-For': ip }, redirect: 'manual' });
+    const text = await r.text();
+    return { status: r.status, text };
+  };
+  const clearEngineBan = async (ip) => {
+    const r = await fetch(`${EDGE}/admin-api/blocks?source=engine&key=${encodeURIComponent(ip)}`,
+      { method: 'DELETE', headers: { 'X-Admin-Token': TOKEN } });
+    await r.body.cancel();
+  };
+
+  await page.fill('#rulePattern', RULE_PATH + '*');
+  // A <select> is not an <input>: fill() waits for something that can be typed
+  // into and times out. selectOption is the selector's own verb.
+  await page.selectOption('#ruleAction', 'observe');
+  await page.fill('#ruleNote', 'console gate: path rule');
+  await page.fill('#ruleTtl', '60');
+  await page.click('#addRule');
+  await page.waitForFunction(
+    (pat) => [...document.querySelectorAll('#pathrules tbody tr')]
+      .some((r) => r.children[0].textContent === pat),
+    RULE_PATH + '*', { timeout: 15000 }).catch(() => {});
+  const ruleRows = await cells('#pathrules tbody tr');
+  check('the page can write a path rule and lists it with its action and expiry',
+    ruleRows.some((r) => r[0] === RULE_PATH + '*' && r[1] === 'observe'
+      && /console gate/.test(r[2] || '') && /\d{4}-\d{2}-\d{2}/.test(r[4] || '')),
+    JSON.stringify(ruleRows.map((r) => [r[0], r[1], r[4]])));
+
+  const observed = await probePath(RULE_PATH, RULE_IP);
+  await page.click('#refresh');
+  await page.waitForFunction(
+    (pat) => {
+      const tr = [...document.querySelectorAll('#pathrules tbody tr')]
+        .find((r) => r.children[0].textContent === pat);
+      return !!tr && Number(tr.children[3].textContent) >= 1;
+    },
+    RULE_PATH + '*', { timeout: 15000 }).catch(() => {});
+  const countedRows = await cells('#pathrules tbody tr');
+  check('an observe rule lets the request through and counts the match on the row',
+    observed.status === 404
+      && countedRows.some((r) => r[0] === RULE_PATH + '*' && Number(r[3]) >= 1),
+    `${observed.status} ${JSON.stringify(countedRows.map((r) => [r[0], r[1], r[3]]))}`);
+
+  const ruleNote = (await page.textContent('#rulenote')).replace(/\s+/g, ' ').trim();
+  check('the line under the rules table says the order is the answer and what each action does',
+    /first rule that matches/.test(ruleNote) && /observe counts/.test(ruleNote),
+    JSON.stringify(ruleNote));
+
+  await removeRule(RULE_PATH + '*');
+  await page.fill('#rulePattern', RULE_PATH + '*');
+  await page.selectOption('#ruleAction', 'block');
+  await page.fill('#ruleNote', 'console gate: blocking rule');
+  await page.click('#addRule');
+  await page.waitForFunction(
+    (pat) => [...document.querySelectorAll('#pathrules tbody tr')]
+      .some((r) => r.children[0].textContent === pat),
+    RULE_PATH + '*', { timeout: 15000 }).catch(() => {});
+  const blocked = await probePath(RULE_PATH, RULE_IP);
+  check('a block rule refuses the path, and the answer names the rule not the pattern',
+    blocked.status === 403 && /blocked_by_rule/.test(blocked.text) && !blocked.text.includes(RULE_PATH),
+    `${blocked.status} ${JSON.stringify(blocked.text.slice(0, 160))}`);
+  const ruleActionRows = await cells('#pathrules tbody tr');
+  check('a blocking rule is marked, not only printed',
+    ruleActionRows.some((r) => r[0] === RULE_PATH + '*' && r[1] === 'block'),
+    JSON.stringify(ruleActionRows.map((r) => [r[0], r[1]])));
+
+  await removeRule(RULE_PATH + '*');
+  // Asked again, with waits. The row can leave the table a moment before the
+  // guard's snapshot is rebuilt — the delete commits, the listing stops showing
+  // it, and the snapshot refresh lands milliseconds later. That is the same
+  // staleness the TTL documents, so the gate waits for the state to agree rather
+  // than pretending the two reads are one.
+  let flowed = (await probePath(RULE_PATH, RULE_IP)).status;
+  for (let i = 0; i < 10 && flowed !== 404; i++) {
+    await clearEngineBan(RULE_IP);
+    await new Promise((r) => setTimeout(r, 500));
+    flowed = (await probePath(RULE_PATH, RULE_IP)).status;
+  }
+  check('removing the rule from the page lets the path flow again',
+    flowed === 404, `after removal: ${flowed}`);
 
   // The failure mode worth asserting on a write form is the quiet one: the
   // operator believes they blocked an address and did not. A typo in the field

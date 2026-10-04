@@ -65,6 +65,16 @@ public sealed class EdgeStateStore
     private int _refreshFailures;
     private string? _lastRefreshError;
 
+    /// <summary>Whether the last refresh could read the request-rule table.
+    /// False means the edge is enforcing everything except the rules, and says
+    /// so — see <see cref="RefreshAsync"/>.</summary>
+    public bool RulesAvailable { get; private set; } = true;
+
+    /// <summary>Why the rules could not be read, for the operator surface.</summary>
+    public string? RulesError => Volatile.Read(ref _rulesError);
+
+    private string? _rulesError;
+
     /// <summary>
     /// Reads the configured TTL. The TTL is the bound on how stale the block
     /// list may be, which makes it a security setting: an unparseable or
@@ -119,6 +129,32 @@ public sealed class EdgeStateStore
             var blocks = await db.Blocks.AsNoTracking().ToListAsync(ct);
             var allow = await db.AllowEntries.AsNoTracking().ToListAsync(ct);
             var countries = await db.CountryRules.AsNoTracking().ToListAsync(ct);
+            // The rules read stands alone, on purpose. `request_rules` is the
+            // newest table in the schema, and a database created before the
+            // feature has every other table — so reading it in the same block
+            // as the rest would let one missing table stop a ban written a
+            // minute ago from ever being enforced, which is exactly the failure
+            // this file warns about two paragraphs down. When it fails, the
+            // snapshot is still the operator's list and the surface says the
+            // rules pillar is reading nothing.
+            IReadOnlyList<RequestRule> rules;
+            try
+            {
+                // Ordered by id: the listing an operator reads and the order the
+                // engine evaluates are the same thing, so "which rule wins" has
+                // one answer that is visible on the page.
+                rules = await db.RequestRules.AsNoTracking().OrderBy(r => r.Id).ToListAsync(ct);
+                RulesAvailable = true;
+                Volatile.Write(ref _rulesError, null);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                rules = [];
+                RulesAvailable = false;
+                Volatile.Write(ref _rulesError, ex.Message);
+                _log.LogWarning(ex,
+                    "EdgeStateStore: the request-rule table could not be read; enforcing the rest of the list without it.");
+            }
 
             var operatorBlocks = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
             var engineBans = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
@@ -141,7 +177,8 @@ public sealed class EdgeStateStore
                 OperatorBlocks = operatorBlocks,
                 EngineBans = engineBans,
                 AllowEntries = allow,
-                Countries = countryMap
+                Countries = countryMap,
+                RequestRules = rules
             };
         }
         catch (Exception ex)

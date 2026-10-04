@@ -36,6 +36,12 @@ cleanup() {
   admin -X PUT -H 'Content-Type: application/json' \
     -d '{"mode":"Enforce","geo":"Off","streakThreshold":10,"trustProxyHeaders":false}' "$EDGE/admin-api/policy" >/dev/null 2>&1
   admin -X DELETE "$EDGE/admin-api/blocks?source=operator" >/dev/null 2>&1
+  # The gate probes 404 paths, and the seed sets the streak threshold to 3, so
+  # the gate can ban its own probe address. An engine ban lives in the data
+  # volume and outlives `compose down`, and the next run's first assertion is
+  # "before the block, this address reaches the upstream" — which a leftover ban
+  # answers with 403 for the whole ban duration.
+  admin -X DELETE "$EDGE/admin-api/blocks?source=engine" >/dev/null 2>&1
   # The page can write allow entries. The gate removes the one it added, but if
   # it failed before that step the entry would outlive the run inside the data
   # volume and quietly change the next run — so clear them here too.
@@ -49,6 +55,12 @@ cleanup() {
   # the rule out, which matters because the row lives in the data volume and
   # outlives `compose down`.
   admin -X DELETE "$EDGE/admin-api/countries/US" >/dev/null 2>&1
+  # The page can write path rules, and a rule outlives `compose down` in the
+  # data volume — where a leftover block rule would refuse a path for every run
+  # after this one. live=false so an expired rule is cleared too.
+  for id in $(admin "$EDGE/admin-api/rules?live=false&limit=2000" | tr ',' '\n' | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); do
+    admin -X DELETE "$EDGE/admin-api/rules/$id" >/dev/null 2>&1
+  done
   [ "${KEEP_UP:-0}" = 1 ] || docker compose down >/dev/null 2>&1
 }
 trap cleanup EXIT
