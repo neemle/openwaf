@@ -174,12 +174,17 @@ warning naming the key and the value, and `DecisionEngine` refuses to put a
 status the wire cannot carry (outside 100–999) on a response at all, answering
 403 instead. The ranges live in one file, `OpenWaf.Domain/Policy/PolicyBounds.cs`.
 
-One key is not policy and cannot be changed at runtime, because it decides how
-long this process may keep enforcing a list that is already out of date:
+Three keys are not policy and cannot be changed at runtime. One decides how long
+this process may keep enforcing a list that is already out of date; the other two
+decide how long the data behind the privacy promise sits in storage, and are
+startup-time because widening a retention window is a deployment decision, not
+something a request should be able to do:
 
 | key | default | meaning |
 |-----|---------|---------|
 | `OpenWaf:State:RefreshTtlSeconds` | `30` | how stale the in-memory block list may get. On a single edge this is invisible; behind a load balancer it **is** the propagation delay — 23.7 s measured at ~36 req/s in `research/2026-10-01-multi-instance/`. Anything outside 1–300 aborts startup: the process exits non-zero and the log names the key. In Docker the container stays `Up` with nothing listening until the image `HEALTHCHECK` marks it unhealthy — that is what any startup failure in this image looks like, not a special case. `/healthz` reports the value an operator actually got, as `snapshotTtlSeconds`. |
+| `OpenWaf:Policy:ObservationRetentionDays` | `7` | how long a `source_observations` row survives past its last request. 1–365 whole days; anything else aborts startup naming the key, exactly as `RefreshTtlSeconds` does rather than falling back to 7 — a silently widened window keeps rows longer than the deployment asked for and nothing would say so. Surfaced as `observationRetentionDays` on `/admin-api/state` and `/admin-api/policy`, and as `rows are pruned after Nd` on the console. |
+| `OpenWaf:Policy:BanRetentionDays` | `7` | how long an expired engine ban and an alert stay readable after they stopped being live. Same 1–365 bound, same startup refusal, surfaced as `banRetentionDays` and `alerts are pruned after Nd`. Two keys rather than one because the two windows answer different questions, and their sharing 7 days was coincidence. Operator-written rows are never pruned by either window. |
 
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
@@ -795,17 +800,24 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
-into one green line. macOS host, this tree: build 0 warnings / 0 errors, unit
-**132/132**, integration **173/173**, smoke **passed 28, failed 0**, compose **209
-passed, 0 failed**, console **75 assertions, 0 failed**, image 261 MB, 0
-containers left behind, enforcement lag 33 ms (`/tmp/c26_build.log`,
-`/tmp/c26_unit.log`, `/tmp/c26_int4.log`, `/tmp/c26_smoke.log`,
-`/tmp/c26_compose5.log`, `/tmp/c26_console4.log`). The integration count says
-how it was scheduled, because that changed the answer: the suite as xUnit runs
-it — parallel test collections — answered **157 passed, 16 failed**, every one
-of them `Timed out waiting for the entry point to build the IHost after
-00:05:00` (`/tmp/c26_int3.log`), and with `xunit.parallelizeTestCollections=false`
-the same tree answered **173/173 in 23 s** (`/tmp/c26_int4.log`). Earlier in the
+into one green line. macOS host, this tree, re-measured 2026-10-04 with the
+retention window as configuration: build 0 warnings / 0 errors, unit **132/132**,
+integration **181/181 in 20 s**, console **76 assertions, 0 failed**, smoke
+**passed 28, failed 0**. Carried from the 2026-10-02 run and not re-measured
+since: compose **209 passed, 0 failed**, image 261 MB, 0 containers left behind,
+enforcement lag 33 ms (`/tmp/c26_build.log`, `/tmp/c26_unit.log`,
+`/tmp/c26_int4.log`, `/tmp/c26_smoke.log`, `/tmp/c26_compose5.log`,
+`/tmp/c26_console4.log`). The integration count says how it was scheduled,
+because that changed the answer once: the suite as xUnit runs it — parallel test
+collections — answered **157 passed, 16 failed**, every one of them `Timed out
+waiting for the entry point to build the IHost after 00:05:00`
+(`/tmp/c26_int3.log`), and with `xunit.parallelizeTestCollections=false` the same
+tree answered **173/173 in 23 s** (`/tmp/c26_int4.log`). Re-measured 2026-10-04,
+the default parallel scheduling answered **181/181 in 20 s**, and the same tree
+run inside a filesystem-and-network sandbox failed **every** fixture with exactly
+that timeout — a test host that cannot bind a loopback socket hangs in this
+shape. Scheduling is one variable in that symptom; whether the test host can
+open a socket at all is another, and it is the one that decided the run today. Earlier in the
 same cycle two overlapping runs of the suite produced the older OPEN-47 symptom
 on `PillarFailureVisibilityTests.The_snapshot_age_is_measured_against_the_ttl_it_is_supposed_to_respect`
 — a real `Assert.False`, not a timeout — while that test passed on its own. The
@@ -954,8 +966,9 @@ Stated, because a defence that hides its failure modes is not a defence.
   list is already shared through the database; the streak map is not. Numbers,
   method and caveats: `research/2026-10-01-multi-instance/RESULTS.md`.
 * **Aggregates, not a request log.** `source_observations` keeps counters and
-  the last-seen evidence per source, and ages out after `ObservationRetention`.
-  Raw IPs are not logged.
+  the last-seen evidence per source, and ages out after
+  `OpenWaf:Policy:ObservationRetentionDays` (default 7, 1–365). Raw IPs are not
+  logged.
 
 ## Shape
 

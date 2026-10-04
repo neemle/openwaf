@@ -27,6 +27,8 @@ internal sealed class EdgeFixture : IAsyncDisposable
         string banDuration = "01:00:00",
         string geo = "Off",
         int? refreshTtlSeconds = null,
+        int? observationRetentionDays = null,
+        int? banRetentionDays = null,
         string? adminToken = AdminToken)
     {
         Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
@@ -47,6 +49,12 @@ internal sealed class EdgeFixture : IAsyncDisposable
             builder.UseSetting("OpenWaf:Policy:TrustProxyHeaders", "true");
             if (refreshTtlSeconds is { } ttl)
                 builder.UseSetting("OpenWaf:State:RefreshTtlSeconds", ttl.ToString());
+            // The retention window is configuration as of OPEN-19, so a test can
+            // ask for a short window instead of backdating rows past a constant.
+            if (observationRetentionDays is { } ord)
+                builder.UseSetting("OpenWaf:Policy:ObservationRetentionDays", ord.ToString());
+            if (banRetentionDays is { } brd)
+                builder.UseSetting("OpenWaf:Policy:BanRetentionDays", brd.ToString());
             builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
         });
     }

@@ -117,7 +117,7 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   // 1000 rows back, no total and no flag.
   const obsNote = (await page.textContent('#obsnote')).replace(/\s+/g, ' ').trim();
   check('the observation table states how many sources were recorded, not only the rows it shows',
-    /^\d+ sources? the edge has recorded$/.test(obsNote) || /^newest \d+ of \d+ recorded sources/.test(obsNote),
+    /^\d+ sources? the edge has recorded( \u00b7 rows are pruned after \d+d)?$/.test(obsNote) || /^newest \d+ of \d+ recorded sources/.test(obsNote),
     obsNote);
   const streakNote = (await page.textContent('#streaknote')).replace(/\s+/g, ' ').trim();
   const standing = streakNote.match(/(\d+) of (\d+) standing streaks listed/);
@@ -162,6 +162,13 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   const alertnote = (await page.textContent('#alertnote')).replace(/\s+/g, ' ').trim();
   check('the page says a server error is never a reason to ban',
     /will not ban/.test(alertnote), alertnote);
+  // The window the rows age out at, printed on the tables it governs
+  // (OPEN-19). "3 sources recorded" reads the same whether this edge keeps them
+  // a week or a year, and the window is the answer to "how far back can this
+  // incident still be explained" — so it is asserted, not just printed.
+  check('both tables state the retention window they age out at',
+    /rows are pruned after \d+d/.test(obsNote) && /alerts are pruned after \d+d/.test(alertnote),
+    JSON.stringify([obsNote, alertnote]));
   const warnCells = await page.$$eval('#alerts tbody tr .warn', (els) => els.map((e) => e.textContent));
   check('the kind an operator has to act on is marked, not only printed',
     warnCells.includes('server_error_streak'), JSON.stringify(warnCells));
@@ -757,7 +764,7 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     const emptyObsRow = await srcCells();
     const emptyStreakNote = await noteOf('#streaknote');
     check('a source with nothing recorded is named in words, with a total of zero',
-      emptyObsNote === 'no recorded observations for ' + NO_MATCH
+      emptyObsNote === 'no recorded observations for ' + NO_MATCH + ' · rows are pruned after 7d'
         && emptyObsRow.length === 1 && emptyObsRow[0] === 'nothing recorded for ' + NO_MATCH,
       `${JSON.stringify(emptyObsNote)} row=${JSON.stringify(emptyObsRow)}`);
     check('and the streak line says nothing is standing for that source',
@@ -779,7 +786,7 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     const markupTitle = await page.title();
     check('a filter value containing markup is printed as text and creates no element',
       markupInjected === 0 && markupTitle.indexOf('XSS3') === -1
-        && markupNote === 'no recorded observations for ' + MARKUP_KEY,
+        && markupNote === 'no recorded observations for ' + MARKUP_KEY + ' · rows are pruned after 7d',
       `${markupInjected} injected elements, title ${JSON.stringify(markupTitle)}, note ${JSON.stringify(markupNote)}`);
 
     // And back out. Clearing has to restore the unfiltered totals, not leave a

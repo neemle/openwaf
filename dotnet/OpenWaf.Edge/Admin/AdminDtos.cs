@@ -57,7 +57,9 @@ internal sealed record PolicyDto(
     int Ipv6KeyPrefixLength,
     int EngineBlockStatus,
     int OperatorBlockStatus,
-    IReadOnlyList<string> DefaultRedirectTargets);
+    IReadOnlyList<string> DefaultRedirectTargets,
+    int ObservationRetentionDays,
+    int BanRetentionDays);
 
 /// <summary>Every field is optional and null means "leave it alone" — a
 /// partial update is the only sane shape for a live policy knob.</summary>

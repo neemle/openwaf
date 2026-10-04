@@ -537,6 +537,11 @@ internal static class AdminEndpoints
             retentionPruneFailures = durability.Get(DurabilityHealth.Retention).Failures,
             retentionLastError = durability.Get(DurabilityHealth.Retention).LastError,
             retentionLastPruneAt = durability.Get(DurabilityHealth.Retention).LastSuccessAt,
+            // The window itself, next to the counter that says whether it is
+            // running. "Nothing was pruned" and "nothing is due for 300 days"
+            // look identical without the number the promise is measured against.
+            observationRetentionDays = (int)state.Current.Policy.ObservationRetention.TotalDays,
+            banRetentionDays = (int)state.Current.Policy.BanRetention.TotalDays,
             mode = state.Current.Policy.Mode.ToString()
             });
         });
@@ -715,7 +720,8 @@ internal static class AdminEndpoints
         p.Mode.ToString(), p.StreakThreshold, p.StreakWindow.TotalMinutes, p.BanDuration.TotalMinutes,
         p.RefusalRange.ToString(), p.ServerErrorRange.ToString(), p.Geo.ToString(), p.TrustProxyHeaders,
         p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
-        p.OperatorBlockStatus, p.DefaultRedirectTargets);
+        p.OperatorBlockStatus, p.DefaultRedirectTargets,
+        (int)p.ObservationRetention.TotalDays, (int)p.BanRetention.TotalDays);
 
     /// <summary>
     /// The provenance filter, parsed honestly. The old shape mapped any unrecognised

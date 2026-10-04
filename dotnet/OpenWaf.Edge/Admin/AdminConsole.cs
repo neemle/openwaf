@@ -279,6 +279,12 @@ async function load() {
       : obsRes.truncated
         ? 'newest ' + obs.length + ' of ' + obsRes.total + ' recorded sources — the rest are older and this table is not the whole window'
         : obsRes.total + ' ' + plural(Number(obsRes.total), 'source') + ' the edge has recorded';
+    // The window these rows age out at, printed on the table it applies to.
+    // Without the number, "3 sources recorded" reads the same whether the edge
+    // keeps them a week or a year — and the window is the answer to "how far
+    // back can this incident still be explained" (OPEN-19).
+    if (state.observationRetentionDays != null)
+      el('obsnote').textContent += ' · rows are pruned after ' + state.observationRetentionDays + 'd';
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     // A failed write is not a stale read: the row never existed, and the
     // listing kept answering 200 with the count it already had. Measured on the
@@ -422,6 +428,8 @@ async function load() {
       ? 'server_error_streak = your upstream is failing, and the edge will not ban the visitor who saw it; candidate_ban = the rule would have banned, mode is Observe. '
         + (alertsRes.truncated ? 'Newest ' + alerts.length + ' of ' + alertsRes.total + ' alerts.' : 'All ' + alertsRes.total + ' alerts are listed.')
       : 'no alerts. server_error_streak means the upstream is failing; candidate_ban means a dry run would have banned.';
+    if (state.banRetentionDays != null)
+      el('alertnote').textContent += ' · alerts are pruned after ' + state.banRetentionDays + 'd';
 
     el('countries').tBodies[0].innerHTML = seen.map((c) => row([
       { v: c.code }, { v: c.sources, n: true }, { v: c.refusals, n: true },

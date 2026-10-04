@@ -30,6 +30,24 @@ internal sealed class EdgePolicyOptions
     // leave a duplicate target in every deployment.
     public string[] DefaultRedirectTargets { get; set; } = [];
 
+    // Retention is the privacy promise this project makes: aggregates about a
+    // source outlive the traffic that produced them by exactly this long
+    // (OPEN-19). It used to be a constant on the domain record, so the operator
+    // who wanted either end of that promise — a shorter window, or an incident
+    // from nine days ago that is still explainable — had no lever at all.
+    // Two keys, not one: an observation ages out a fact about a source, while a
+    // ban's evidence row stays readable after the ban itself stopped being
+    // live. They shared 7 days by coincidence, not by design.
+    // Out-of-range refuses startup rather than falling back to 7. A silently
+    // widened window keeps rows a month longer than the deployment asked for,
+    // and nothing on any surface would say so — the same class of lie this
+    // project keeps chasing elsewhere.
+    public int ObservationRetentionDays { get; set; } = 7;
+    public int BanRetentionDays { get; set; } = 7;
+
+    public const int RetentionDaysFloor = 1;
+    public const int RetentionDaysCeiling = 365;
+
     public EdgePolicy ToPolicy() => new()
     {
         Mode = Enum.TryParse<EnforcementMode>(Mode, true, out var m) ? m : EnforcementMode.Observe,
@@ -47,8 +65,21 @@ internal sealed class EdgePolicyOptions
         OperatorBlockStatus = OperatorBlockStatus,
         DefaultRedirectTargets = DefaultRedirectTargets.Length == 0
             ? new[] { "https://www.iana.org/help/example-domains" }
-            : DefaultRedirectTargets
+            : DefaultRedirectTargets,
+        ObservationRetention = RetentionDays(ObservationRetentionDays, "OpenWaf:Policy:ObservationRetentionDays"),
+        BanRetention = RetentionDays(BanRetentionDays, "OpenWaf:Policy:BanRetentionDays")
     };
+
+    /// <summary>Whole days, 1..365. Anything else is a deployment mistake and
+    /// is named as one at startup.</summary>
+    private static TimeSpan RetentionDays(int days, string configKey)
+    {
+        if (days < RetentionDaysFloor || days > RetentionDaysCeiling)
+            throw new InvalidOperationException(
+                $"{configKey} must be a whole number of days between {RetentionDaysFloor} and "
+                + $"{RetentionDaysCeiling}; got {days}");
+        return TimeSpan.FromDays(days);
+    }
 
     /// <summary>Accepts both <c>00:05:00</c> and a bare number of minutes.</summary>
     private static TimeSpan ParseWindow(string value, TimeSpan fallback)
