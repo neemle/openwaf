@@ -4,6 +4,7 @@ using OpenWaf.Domain.Engine;
 using OpenWaf.Domain.Policy;
 using OpenWaf.Domain.Security;
 using OpenWaf.Edge.Pipeline;
+using OpenWaf.Edge.Startup;
 using OpenWaf.Infrastructure.Geo;
 using OpenWaf.Infrastructure.Persistence;
 
@@ -615,7 +616,7 @@ internal static class AdminEndpoints
             });
         });
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, HttpContext ctx) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -715,6 +716,17 @@ internal static class AdminEndpoints
             // and "the rules table is not there" have to be different answers.
             requestRulesAvailable = state.RulesAvailable,
             requestRulesError = state.RulesError,
+            // The schema this edge is serving against (OPEN-55). A database that
+            // predates a table used to be invisible: the pillar it needs answered
+            // as if there were nothing to see. These four fields say which step
+            // ran, what it had to add, and — the invariant — whether anything is
+            // still missing. Non-empty here names a pillar this build can run
+            // with no storage behind it.
+            schemaStrategy = schema.Strategy,
+            schemaTablesAdded = schema.TablesAdded,
+            schemaMigrationsBaselined = schema.MigrationsBaselined,
+            schemaMigrationsApplied = schema.MigrationsApplied,
+            schemaMissingTables = schema.MissingTables,
             // The volume pillar (OPEN-56): what the budget is, and whether this
             // process is counting anything. "No source is over budget" and "the
             // pillar is off" look identical in a listing, and only one of them is

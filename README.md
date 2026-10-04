@@ -327,6 +327,24 @@ default — there the schema is created from the model at startup. `OPENWAF_SCHE
 overrides the choice: `migrate`, `ensurecreated`, or `none` when an operator
 manages the schema themselves.
 
+Both automatic strategies now **finish an upgrade**, because neither used to.
+`EnsureCreated` creates a missing database and changes nothing about an existing
+one, and `Migrate` cannot help a database that has no `__EFMigrationsHistory` —
+it would begin by creating tables that are already there. So an operator who
+upgraded kept a schema with every table except the new ones, and the pillar
+behind them answered as if there were nothing to see. At startup the edge now
+lists the tables the model describes and the database lacks, creates exactly
+those from the model through the provider in use — indexes included, and never a
+table that already exists, so an upgrade cannot lose a block list — and on the
+`migrate` path it first baselines a database with no history table: a migration
+is claimed as applied only when every table its target model describes is
+already present, and the claim stops at the first one it cannot confirm. What
+happened is on `/admin-api/state`: `schemaStrategy`, `schemaTablesAdded`,
+`schemaMigrationsBaselined`, `schemaMigrationsApplied`, and `schemaMissingTables`
+— the last one is the invariant, and a non-empty answer names a pillar this build
+can run with no storage behind it. `none` changes nothing and reports all of it
+the same way.
+
 ## Admin API
 
 Requires `X-Admin-Token` (or `?token=`). **No token configured means the admin
@@ -912,9 +930,9 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-refusal page on it: build 0 warnings / 0 errors, unit **227/227**, integration
-**225/225 in 20 s**, console **90 assertions, 0 failed**, smoke **passed 52,
-failed 0**, and compose **209 passed, 0 failed** against the built image at
+schema upgrade on it: build 0 warnings / 0 errors, unit **240/240**, integration
+**230/230 in 22 s**, console **90 assertions, 0 failed**, smoke **passed 52,
+failed 0**, and compose **216 passed, 0 failed** against the built image at
 261 MB. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
@@ -1112,16 +1130,19 @@ Stated, because a defence that hides its failure modes is not a defence.
   with its own outage story. Alerts raised while the process was down are never
   pushed at all. The table is what an operator reads; the push is what makes a
   03:00 outage reach something that acts.
-* **A database that predates a table does not gain it.** The default schema
-  step is `EnsureCreated`: it creates a missing database and changes nothing
-  about an existing one. The migration set is there for the `migrate` path and
-  now covers `source_streaks` and `request_rules`, but an upgrade that keeps its
-  database can arrive with every table except the new one. That is why the
-  snapshot refresh reads the rules in a statement of their own: a missing
-  `request_rules` costs the rules pillar and says so — `requestRulesAvailable`
-  and `requestRulesError` on `/admin-api/state`, a NOT READ line over the rules
-  table — instead of freezing the operator's block list, which is the failure
-  this file keeps warning about.
+* **An upgrade adds tables; it never changes one.** The startup step creates the
+  tables a database predates, but it recognises a table by its name, so a
+  migration that *alters* an existing table is not something it can perform or
+  baseline honestly — that still needs a human decision, and the edge refuses to
+  guess one rather than applying a migration whose effect it cannot check. The
+  baseline rule is exact while this project's migrations only add tables, which
+  both of the ones that exist do; the day one changes a column, the claim has to
+  be made by hand. Reading a table that is there but unreadable is still reported
+  rather than papered over: the snapshot refresh reads the rules in a statement
+  of their own, so a `request_rules` that cannot be read costs the rules pillar
+  and says so — `requestRulesAvailable` and `requestRulesError` on
+  `/admin-api/state`, a NOT READ line over the rules table — instead of freezing
+  the operator's block list, which is the failure this file keeps warning about.
 * **A browser gets a page, and the page is not the operator's.** The wording is
   ours, one template, fixed per verdict. An operator who wants their own brand
   and their own sentence on a block page cannot have one yet — the extension
@@ -1142,12 +1163,12 @@ Stated, because a defence that hides its failure modes is not a defence.
 ```
 dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision, refusal page
-  OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
+  OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo, in-place schema upgrade
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      227 tests over the decision logic, the budget window, the refusal wording and the durability counters
-  OpenWaf.Tests.Integration/  225 tests driving the real pipeline against a fake upstream
+  OpenWaf.Tests.Unit/      240 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
+  OpenWaf.Tests.Integration/  230 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           52 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     209 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     216 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    90 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push

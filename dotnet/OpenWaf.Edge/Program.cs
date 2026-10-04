@@ -96,6 +96,8 @@ if (string.IsNullOrWhiteSpace(geoPath)) geoPath = Environment.GetEnvironmentVari
 builder.Services.AddSingleton<IGeoIpLookup>(sp => new MaxMindGeoIpLookup(
     geoPath, sp.GetRequiredService<ILogger<MaxMindGeoIpLookup>>()));
 
+// What the schema step did at startup, read back on /admin-api/state (OPEN-55).
+builder.Services.AddSingleton<SchemaUpgradeReport>();
 builder.Services.AddHostedService<EdgeStateWarmer>();
 // Registered as themselves as well as hosted services: the admin surface and
 // the tests need to reach the writer to force a flush, and AddHostedService

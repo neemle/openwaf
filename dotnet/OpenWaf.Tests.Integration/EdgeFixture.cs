@@ -42,7 +42,8 @@ internal sealed class EdgeFixture : IAsyncDisposable
         int? alertWebhookTimeoutSeconds = null,
         string rate = "Off",
         int rateLimitPerWindow = 100,
-        double rateWindowSeconds = 60)
+        double rateWindowSeconds = 60,
+        string? schema = null)
     {
         _sharedDb = dbPath is not null;
         _dbPath = dbPath ?? Path.Combine(Path.GetTempPath(), $"openwaf-test-{Guid.NewGuid():N}.db");
@@ -90,7 +91,12 @@ internal sealed class EdgeFixture : IAsyncDisposable
             builder.UseSetting("OpenWaf:Policy:Rate", rate);
             builder.UseSetting("OpenWaf:Policy:RateLimitPerWindow", rateLimitPerWindow.ToString());
             builder.UseSetting("OpenWaf:Policy:RateWindowSeconds", rateWindowSeconds.ToString());
-            builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
+            // How the schema is brought up. Unset is the shipped default for the
+            // provider under test; a test that asks about an upgrade has to be
+            // able to name the other strategy without touching process-wide
+            // environment variables that parallel tests share.
+            if (schema is not null) builder.UseSetting("OPENWAF_SCHEMA", schema);
+                        builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
         });
     }
 

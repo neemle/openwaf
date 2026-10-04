@@ -21,6 +21,8 @@ internal sealed class EdgeStateWarmer(
     EdgeStateStore state,
     IStreakTracker streaks,
     RateTracker rates,
+    SchemaUpgradeReport schema,
+    IConfiguration configuration,
     ILogger<EdgeStateWarmer> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -33,24 +35,49 @@ internal sealed class EdgeStateWarmer(
         // SQL, so it is not applied to the SQLite default; there the schema is
         // created from the model instead. OPENWAF_SCHEMA=none leaves both alone
         // when an operator manages the schema themselves.
+        // Read through configuration rather than the environment directly: an
+        // environment variable still sets it (ASP.NET Core puts the environment
+        // in the configuration), and a test can now ask for a strategy instead of
+        // mutating process-wide state that parallel tests share.
         var isSqlite = string.Equals(
-            Environment.GetEnvironmentVariable("Database__Provider") ?? "sqlite",
-            "sqlite", StringComparison.OrdinalIgnoreCase);
-        var strategy = Environment.GetEnvironmentVariable("OPENWAF_SCHEMA")
+            configuration["Database:Provider"] ?? "sqlite", "sqlite", StringComparison.OrdinalIgnoreCase);
+        var strategy = configuration["OPENWAF_SCHEMA"]
             ?? (isSqlite ? "ensurecreated" : "migrate");
 
+        schema.Strategy = strategy;
         switch (strategy.ToLowerInvariant())
         {
             case "ensurecreated":
                 await CreateSchemaAsync(db, migrate: false, cancellationToken);
+                // EnsureCreated is the step that creates a missing database, and
+                // the step that changes nothing about an existing one. The second
+                // half is what an upgrade needs: the tables this build expects
+                // and this database predates, created in place.
+                schema.TablesAdded = (await SchemaUpgrader.AddMissingTablesAsync(db, log, cancellationToken)).Count;
                 break;
             case "migrate":
+                // A database that has tables but no history table cannot be
+                // migrated: the migration set would start by creating tables that
+                // are already there. Claim the ones that demonstrably ran, then
+                // run the rest.
+                schema.MigrationsBaselined = await SchemaUpgrader.BaselineIfUntrackedAsync(db, log, cancellationToken);
+                schema.MigrationsApplied = await SchemaUpgrader.PendingMigrationsAsync(db, cancellationToken);
                 await CreateSchemaAsync(db, migrate: true, cancellationToken);
                 break;
             default:
                 log.LogInformation("edge: schema management left to the operator (OPENWAF_SCHEMA={Strategy})", strategy);
                 break;
         }
+
+        // Asked after the step rather than instead of it, because the operator
+        // who manages the schema themselves needs the same answer: a pillar this
+        // build can run either has its table or it does not.
+        schema.MissingTables = await SchemaUpgrader.MissingTablesAsync(db, cancellationToken);
+        if (schema.MissingTables.Count > 0)
+            log.LogError(
+                "edge: the database is still missing {Tables} — the pillars that need them report themselves "
+                + "unavailable on /admin-api/state instead of answering with nothing.",
+                string.Join(", ", schema.MissingTables));
 
         await state.WarmUpAsync(cancellationToken);
 

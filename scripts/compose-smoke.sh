@@ -1318,6 +1318,57 @@ check 'putting the table back brings readiness back' '200' "$OPEN26_READY_BACK"
 check 'and the listing answers again' '200' \
   "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/blocks")"
 
+echo '- a database that predates a table gains it when the edge restarts'
+# OPEN-55. The default schema step is EnsureCreated: it creates a missing
+# database and changes nothing about an existing one. So an operator who
+# upgrades keeps a database with every table except the new ones, and the pillar
+# those tables back answers as if there were nothing to see. This stack is that
+# state by construction — its data volume outlives `compose down`, which is how
+# the gap was first noticed here. The table is dropped from the volume, the edge
+# restarts, and the question is whether the pillar works afterwards.
+EDGE_CID=$(docker compose ps -q edge)
+sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+c.execute("DROP TABLE request_rules")
+c.execute("DROP TABLE source_streaks")
+print("dropped; tables now:", sorted(r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")))
+PYSQL
+docker compose restart edge >/dev/null 2>&1
+OPEN55_READY='000'
+for _ in $(seq 1 12); do
+  code "$EDGE/no-such-page" >/dev/null
+  OPEN55_READY=$(code "$EDGE/readyz")
+  [ "$OPEN55_READY" = "200" ] && break
+  sleep 3
+done
+check 'the restarted edge is ready again' '200' "$OPEN55_READY"
+OPEN55_STATE=$(admin "$EDGE/admin-api/state")
+OPEN55_ADDED=$(printf '%s' "$OPEN55_STATE" | jval schemaTablesAdded)
+printf '  info tables this start had to create: %s\n' "${OPEN55_ADDED:-none}"
+check 'the state names the tables it had to add' 'yes' \
+  "$([ "${OPEN55_ADDED:-0}" -ge 2 ] && echo yes || echo no)"
+check 'and says nothing the build needs is missing now' '[]' \
+  "$(printf '%s' "$OPEN55_STATE" | jval schemaMissingTables)"
+check 'the rules pillar is reading again' 'true' \
+  "$(printf '%s' "$OPEN55_STATE" | jval requestRulesAvailable)"
+# A table that exists is worth nothing unless the pillar behind it answers. The
+# rule is written after the upgrade, so it can only work if the table it lands in
+# is the one the guard reads.
+OPEN55_IP="203.0.113.$(( 60 + RANDOM % 30 ))"
+OPEN55_RULE_WRITE=$(admin -X POST -H 'Content-Type: application/json' \
+  -d "{\"pattern\":\"/upgrade-check*\",\"action\":\"block\",\"note\":\"compose: written after the upgrade\"}" \
+  -w '\nCODE%{http_code}' "$EDGE/admin-api/rules")
+OPEN55_RULE_CODE=$(printf '%s' "$OPEN55_RULE_WRITE" | sed -n 's/.*CODE//p')
+printf '  info the rule write answered: %s %s\n' "$OPEN55_RULE_CODE" \
+  "$(printf '%s' "$OPEN55_RULE_WRITE" | sed -n '1s/.*/&/p' | cut -c1-120)"
+check 'a rule can be written into the table that was added' '204' "$OPEN55_RULE_CODE"
+check 'and it refuses the path on the restarted edge' '403' \
+  "$(code -H "X-Forwarded-For: $OPEN55_IP" "$EDGE/upgrade-check")"
+OPEN55_RULE=$(admin "$EDGE/admin-api/rules" | jget "o['pattern']=='/upgrade-check*'" id)
+check 'and the rule is removable again, so the volume is left clean' '204' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/rules/$OPEN55_RULE")"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
