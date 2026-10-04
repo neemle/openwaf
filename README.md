@@ -23,7 +23,7 @@ the design, not a side effect of registration order:
 |---|--------|--------|----------|
 | 1 | always-pass prefixes — `/admin-api`, `/admin`, `/healthz`, `/readyz`, `/openapi` | pass | the recovery hatch for an operator who blocked themselves |
 | 2 | **allowlist** (address or CIDR, matched on the raw peer address) | pass | wins over everything, including a geo deny |
-| 3 | **request rule** (a path pattern an operator wrote; `observe` or `block`) | 403 naming the rule id, or a counted match with the request passed through | operator's list, may expire |
+| 3 | **request rule** (OPEN-54) — a path pattern an operator wrote; `observe` or `block` | 403 naming the rule id, or a counted match with the request passed through | operator's list, may expire |
 | 4 | **operator block** (`source=operator`) | 301 to `RedirectTo`, else a honey-pot list | never expires |
 | 5 | **engine ban** (`source=engine`) | 403 + `Retry-After` + a reason | expires on its own |
 | 6 | **geo policy** (deny list / allow list) | 451 + a note that says the inference is probabilistic | policy, not data |

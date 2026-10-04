@@ -20,7 +20,7 @@ public enum RequestRuleAction
 /// A rule about the request itself: a path pattern the edge refuses (or
 /// records) before the request reaches the application.
 ///
-/// Until this existed the edge only ever reacted to what the upstream
+/// (OPEN-54.) Until this existed the edge only ever reacted to what the upstream
 /// answered — a streak of 4xx/5xx from one source, a country, an operator's
 /// list. It never looked at the request. That leaves the part of a WAF's job
 /// nobody else in this design does: refusing a known-bad request before it
