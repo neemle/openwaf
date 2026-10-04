@@ -26,6 +26,14 @@ internal sealed class EdgePolicyOptions
     public int EngineBlockStatus { get; set; } = 403;
     public int OperatorBlockStatus { get; set; } = 301;
 
+    // The volume pillar (OPEN-56). Off by default, and the limit is validated
+    // at startup rather than defaulted: a deployment that writes
+    // rateLimitPerWindow=0 meant something, and reading it as "100" or as
+    // "refuse everything" are both a lie about what was asked for.
+    public string Rate { get; set; } = "Off";
+    public int RateLimitPerWindow { get; set; } = 100;
+    public double RateWindowSeconds { get; set; } = 60;
+
     // Where the streak counters live. Not a runtime knob: it selects which
     // store the process registers at startup, so changing it is a redeploy.
     // Off by default — the in-process map costs nothing on the request path,
@@ -70,12 +78,31 @@ internal sealed class EdgePolicyOptions
         EngineBlockStatus = EngineBlockStatus,
         OperatorBlockStatus = OperatorBlockStatus,
         SharedStreaks = SharedStreaks,
+        Rate = Enum.TryParse<RateMode>(Rate, true, out var rm) ? rm : RateMode.Off,
+        RateLimitPerWindow = RateWindowLimit(RateLimitPerWindow),
+        RateWindow = TimeSpan.FromSeconds(RateWindow(RateWindowSeconds)),
         DefaultRedirectTargets = DefaultRedirectTargets.Length == 0
             ? new[] { "https://www.iana.org/help/example-domains" }
             : DefaultRedirectTargets,
         ObservationRetention = RetentionDays(ObservationRetentionDays, "OpenWaf:Policy:ObservationRetentionDays"),
         BanRetention = RetentionDays(BanRetentionDays, "OpenWaf:Policy:BanRetentionDays")
     };
+
+    private static int RateWindowLimit(int v)
+    {
+        if (v < PolicyBounds.RateLimitPerWindowMin || v > PolicyBounds.RateLimitPerWindowMax)
+            throw new InvalidOperationException(
+                $"OpenWaf:Policy:RateLimitPerWindow must be {PolicyBounds.RangeOf("rateLimitPerWindow")}; got {v}");
+        return v;
+    }
+
+    private static double RateWindow(double v)
+    {
+        if (v < PolicyBounds.RateWindowSecondsMin || v > PolicyBounds.RateWindowSecondsMax)
+            throw new InvalidOperationException(
+                $"OpenWaf:Policy:RateWindowSeconds must be {PolicyBounds.RangeOf("rateWindowSeconds")}; got {v}");
+        return v;
+    }
 
     /// <summary>Whole days, 1..365. Anything else is a deployment mistake and
     /// is named as one at startup.</summary>

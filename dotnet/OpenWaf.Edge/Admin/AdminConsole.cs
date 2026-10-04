@@ -108,6 +108,10 @@ internal static class AdminConsole
   <input id="ruleNote" placeholder="note" autocomplete="off" size="12">
   <input id="ruleTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
   <button id="addRule">add path rule</button>
+  <select id="rateMode"><option value="off">budget: off</option><option value="observe">budget: observe</option><option value="enforce">budget: enforce</option></select>
+  <input id="rateLimit" placeholder="requests" size="7" inputmode="numeric">
+  <input id="rateWindow" placeholder="window s" size="7" inputmode="numeric">
+  <button id="setRate">set budget</button>
 </div>
 
 <div id="summary" class="muted">—</div>
@@ -123,6 +127,10 @@ internal static class AdminConsole
 <h2>Path rules</h2>
 <div id="rulenote" class="muted"></div>
 <div class="scroll"><table id="pathrules"><thead><tr><th>pattern</th><th>action</th><th>note</th><th class="num">matches</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
+
+<h2>Request budget</h2>
+<div id="ratenote" class="muted"></div>
+<div class="scroll"><table id="ratetable"><thead><tr><th>source</th><th class="num">requests in window</th><th class="num">budget</th><th>window ends</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
 <div class="bar">
@@ -245,13 +253,14 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, alertsRes, geoRes] = await Promise.all([
+    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, alertsRes, geoRes] = await Promise.all([
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       apiRaw(withSrc('/admin-api/observations?limit=25')),
       apiRaw(withSrc('/admin-api/streaks')),
       apiRaw('/admin-api/countries/summary'), apiRaw('/admin-api/countries'),
       apiRaw('/admin-api/allow?live=false&limit=500'),
-      apiRaw('/admin-api/rules?live=false&limit=500'), apiRaw('/admin-api/alerts?limit=25'),
+      apiRaw('/admin-api/rules?live=false&limit=500'), apiRaw('/admin-api/rate?limit=25'),
+      apiRaw('/admin-api/alerts?limit=25'),
       apiRaw('/admin-api/geo')
     ]);
     // The core read decides whether there is anything to draw. When the admin
@@ -267,7 +276,7 @@ async function load() {
     const obs = obsRes.body;
     const alerts = alertsRes.body;
     const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
-      allow = allowRes.body, pathRules = pathRulesRes.body, geo = geoRes.body;
+      allow = allowRes.body, pathRules = pathRulesRes.body, rate = rateRes.body, geo = geoRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
@@ -404,6 +413,35 @@ async function load() {
         + (pathRulesRes.truncated ? ' · showing ' + pathRules.length + ' of ' + pathRulesRes.total + ' rules' : '')
         + (expiredRules ? ' · ' + expiredRules + ' EXPIRED: those rules enforce nothing' : '')
       : 'no path rules — the edge reacts to what the upstream answered, never to the request itself';
+
+    // The volume pillar (OPEN-56). The table is the live counter, so it says
+    // plainly when the pillar is off: an empty table and a disabled budget look
+    // identical otherwise, and only one of them means nothing is being counted.
+    const rateRows = (rate && rate.sources) || [];
+    el('ratetable').tBodies[0].innerHTML = rateRows.length
+      ? rateRows.map((r) => row([
+          { v: r.sourceKey },
+          // The number stays the number; the marking is the colour. A cell that
+          // reads "3 over" cannot be compared against the budget by anyone.
+          { h: r.overBudget ? '<span class="warn">' + esc(r.count) + '</span>' : esc(r.count) },
+          { v: rate.limitPerWindow, n: true },
+          { v: r.windowEnd ? new Date(r.windowEnd).toLocaleTimeString() : '-' }
+        ])).join('')
+      : row([{ v: 'nothing counted' }]);
+    el('ratenote').textContent = rate && rate.mode && rate.mode !== 'Off'
+      ? rate.mode.toLowerCase() + ' · ' + rate.limitPerWindow + ' requests per '
+        + rate.windowSeconds + ' s per source, counted in this process (' + rate.trackedSources
+        + ' sources tracked) · behind more than one edge each edge counts its own traffic'
+      : 'off — the edge never refuses a request for asking too often; nothing is being counted';
+    // The select follows the server, unless the operator is holding it right
+    // now — a five-second refresh that overwrites a half-made choice is how a
+    // page convinces someone they never clicked anything.
+    if (document.activeElement !== el('rateMode'))
+      el('rateMode').value = (rate && rate.mode ? rate.mode.toLowerCase() : 'off');
+    // Placeholders, not values: they say what an empty box means, and an empty
+    // box is "keep what is set".
+    el('rateLimit').placeholder = rate ? 'budget ' + rate.limitPerWindow : 'budget';
+    el('rateWindow').placeholder = rate ? 'window ' + rate.windowSeconds + ' s' : 'window s';
     el('obs').tBodies[0].innerHTML = (obs || []).map((o) => row([
       { h: srcBtn(o.sourceKey) }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
       { v: o.lastStatusCode }, { v: o.lastPath }, { v: [o.lastCountryCode, o.lastCity].filter(Boolean).join(' / ') }
@@ -670,6 +708,26 @@ el('setMode').onclick = async () => {
   if (!failed(r)) done('mode → ' + wanted);
   load();
 };
+el('setRate').onclick = async () => {
+  // The budget is a policy write, not a data write, and the two number fields
+  // are optional: leaving them empty means "keep what is set", because a PUT
+  // that sends 0 would be refused and an operator who only wants to switch the
+  // mode on should not have to retype both numbers.
+  const body = { rateMode: el('rateMode').value };
+  const limit = el('rateLimit').value.trim();
+  const window = el('rateWindow').value.trim();
+  if (limit && !/^\d+$/.test(limit)) { note('the budget must be a whole number of requests'); return; }
+  if (window && !/^\d+$/.test(window)) { note('the window must be a whole number of seconds'); return; }
+  if (limit) body.rateLimitPerWindow = parseInt(limit, 10);
+  if (window) body.rateWindowSeconds = parseInt(window, 10);
+  rateHold = true;
+  const r = await apiRaw('/admin-api/policy', { method: 'PUT',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!failed(r)) done('budget → ' + body.rateMode
+    + (limit ? ', ' + limit + ' requests' : '') + (window ? ' per ' + window + ' s' : ''));
+  load();
+};
+
 el('clearEngine').onclick = async () => {
   // The most destructive button on the page, and it used to fire the DELETE and
   // read nothing back: whatever the edge answered — cleared 7, cleared 0, or

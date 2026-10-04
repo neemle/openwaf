@@ -76,7 +76,13 @@ public sealed class BlockStore
     /// </summary>
     public sealed record PendingBan(
         string SourceKey, int ConsecutiveRefusals, int StatusCode, string? Path, string? UserAgent,
-        string? CountryCode, string? City, string? Region, DateTimeOffset DecidedAt)
+        string? CountryCode, string? City, string? Region, DateTimeOffset DecidedAt,
+        /// <summary>Set when the ban was not decided by a streak. The default
+        /// wording below says "consecutive refusals", which is true of the
+        /// streak and a lie about a volume breach, and an operator reading a
+        /// ban's reason is reading the explanation of why they are locked
+        /// out.</summary>
+        string? ReasonText = null)
     {
         public static PendingBan From(StreakSnapshot s, int statusCode, DateTimeOffset now) => new(
             s.SourceKey, s.MaxConsecutiveRefusals, statusCode, s.LastPath, s.LastUserAgent,
@@ -127,13 +133,33 @@ public sealed class BlockStore
         return written;
     }
 
+    /// <summary>
+    /// Issue or refresh an engine ban decided by the volume pillar (OPEN-56).
+    ///
+    /// The refusal itself is answered by the guard, immediately, with a 429 —
+    /// this write is what makes the stop outlast the window it was counted in:
+    /// it is a row, so the other edges see it and a restart does not forget
+    /// it, and it appears on the blocks listing where an operator can see and
+    /// clear it. It goes through the same gate and the same "a live ban is not
+    /// extended" rule as a streak ban, because a flood that keeps arriving must
+    /// not be able to lengthen its own sentence.
+    /// </summary>
+    public Task<BlockEntry?> BanForRateAsync(
+        string sourceKey, int count, int limit, TimeSpan window,
+        string? path, string? userAgent, string? countryCode, string? city, string? region,
+        DateTimeOffset now, CancellationToken ct = default)
+        => WriteBanAsync(new PendingBan(
+            sourceKey, 0, 429, path, userAgent, countryCode, city, region, now,
+            $"{count} requests from this source in {window.TotalSeconds:0.#} s against a budget of "
+            + $"{limit}; the {limit + 1}th was refused (rate policy)"), now, ct);
+
     private async Task<BlockEntry?> WriteBanAsync(PendingBan ban, DateTimeOffset now, CancellationToken ct)
     {
         var policy = _policy.Current;
         // From when the ban was decided, not from when a retry landed: a write
         // that arrives late must not silently lengthen the sentence.
         var expiresAt = ban.DecidedAt + policy.BanDuration;
-        var reason = $"{ban.ConsecutiveRefusals} consecutive refusals " +
+        var reason = ban.ReasonText ?? $"{ban.ConsecutiveRefusals} consecutive refusals " +
                      $"({policy.RefusalRange}) within {policy.StreakWindow.TotalMinutes:0.#} min; " +
                      $"last {ban.StatusCode} {(ban.Path is null ? "" : ban.Path)}";
 
@@ -158,7 +184,7 @@ public sealed class BlockStore
                     CreatedAt = now,
                     ExpiresAt = expiresAt,
                     Reason = reason,
-                    ConsecutiveRefusals = ban.ConsecutiveRefusals
+                    ConsecutiveRefusals = ban.ConsecutiveRefusals > 0 ? ban.ConsecutiveRefusals : null
                 };
                 db.Blocks.Add(existing);
             }
@@ -167,7 +193,7 @@ public sealed class BlockStore
                 existing.CreatedAt = now;
                 existing.ExpiresAt = expiresAt;
                 existing.Reason = reason;
-                existing.ConsecutiveRefusals = ban.ConsecutiveRefusals;
+                if (ban.ConsecutiveRefusals > 0) existing.ConsecutiveRefusals = ban.ConsecutiveRefusals;
             }
 
             existing.LastStatusCode = ban.StatusCode;

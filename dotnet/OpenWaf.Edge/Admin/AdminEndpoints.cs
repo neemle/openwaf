@@ -318,7 +318,8 @@ internal static class AdminEndpoints
             return Results.Ok(ToDto(policy.Current));
         });
 
-        group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state,
+            IStreakTracker streaks, RateTracker rates, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var overrides = new Dictionary<string, string?>();
@@ -333,6 +334,12 @@ internal static class AdminEndpoints
                 if (!Enum.TryParse<GeoMode>(req.Geo, true, out var geo))
                     return Results.BadRequest(new { error = "geo must be Off|DenyList|AllowList" });
                 overrides["geo"] = geo.ToString();
+            }
+            if (req.RateMode is not null)
+            {
+                if (!Enum.TryParse<RateMode>(req.RateMode, true, out var rateMode))
+                    return Results.BadRequest(new { error = "rateMode must be one of Off|Observe|Enforce" });
+                overrides["rateMode"] = rateMode.ToString();
             }
             // A field that is present but out of range is a 400, not a silent
             // no-op. The old shape — `if (req.X is > 0)` — answered 200 with the
@@ -356,6 +363,8 @@ internal static class AdminEndpoints
             if (req.EngineBlockStatus is { } engineStatus) overrides["engineBlockStatus"] = engineStatus.ToString();
             if (req.OperatorBlockStatus is { } operatorStatus) overrides["operatorBlockStatus"] = operatorStatus.ToString();
             if (req.DefaultRedirectTargets is { Length: > 0 }) overrides["redirectTargets"] = string.Join(',', req.DefaultRedirectTargets);
+            if (req.RateLimitPerWindow is { } rateLimit) overrides["rateLimitPerWindow"] = rateLimit.ToString();
+            if (req.RateWindowSeconds is { } rateWindow) overrides["rateWindowSeconds"] = rateWindow.ToString();
 
             // The toggle is a policy change, never a data change: switching
             // automatic banning off must leave every row — manual or engine —
@@ -372,7 +381,51 @@ internal static class AdminEndpoints
             // it without refreshing the snapshot would leave the toggle
             // appearing to work in the API and not on the wire.
             await state.InvalidateAsync(ct);
+            // maxTrackedSources bounds the two live maps, and both read the
+            // bound once rather than per request — so a policy write that
+            // changes it has to be pushed into them here, or the new number
+            // would only take effect on the next restart while the API already
+            // answers with it.
+            streaks.Configure(policy.Current);
+            rates.Configure(policy.Current);
             return Results.Ok(ToDto(policy.Current));
+        });
+
+        group.MapGet("/rate", (RateTracker rates, IStreakTracker streaks, EdgePolicyProvider policyProvider,
+            HttpContext ctx, int? limit, int? offset, string? source) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new { error = unknown });
+            if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            if (source is not null && string.IsNullOrWhiteSpace(source))
+                return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+
+            var now = DateTimeOffset.UtcNow;
+            var policy = policyProvider.Current;
+            var rows = rates.LiveRates(now, policy, take, skip, source, out var live);
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < live).ToString().ToLowerInvariant();
+            return Results.Ok(new
+            {
+                // The budget the numbers below are measured against, in the same
+                // answer. A count without the limit it is compared to is a
+                // number an operator cannot read, and the mode says whether
+                // anything is being done about it at all.
+                mode = policy.Rate.ToString(),
+                limitPerWindow = policy.RateLimitPerWindow,
+                windowSeconds = policy.RateWindow.TotalSeconds,
+                // Counted here, in this process. The budget is per edge — the
+                // README says so plainly — and a listing that did not name the
+                // scope would read like the fleet's.
+                scope = "this-process",
+                trackedSources = rates.TrackedCount,
+                liveWindows = live,
+                sourceFilter = source,
+                maxTrackedSources = policy.MaxTrackedSources,
+                trackedIdleMinutes = policy.StateIdleTtl.TotalMinutes,
+                sources = rows.Select(r => new RateSourceDto(
+                    r.SourceKey, r.Count, r.WindowStart, r.WindowEnd, r.OverBudget))
+            });
         });
 
         group.MapGet("/observations", async (OpenWafDbContext db, string? source, int? limit, int? offset,
@@ -562,7 +615,7 @@ internal static class AdminEndpoints
             });
         });
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, HttpContext ctx) =>
+        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -662,6 +715,14 @@ internal static class AdminEndpoints
             // and "the rules table is not there" have to be different answers.
             requestRulesAvailable = state.RulesAvailable,
             requestRulesError = state.RulesError,
+            // The volume pillar (OPEN-56): what the budget is, and whether this
+            // process is counting anything. "No source is over budget" and "the
+            // pillar is off" look identical in a listing, and only one of them is
+            // a defence.
+            rateMode = state.Current.Policy.Rate.ToString(),
+            rateLimitPerWindow = state.Current.Policy.RateLimitPerWindow,
+            rateWindowSeconds = state.Current.Policy.RateWindow.TotalSeconds,
+            rateTrackedSources = rateTracker.TrackedCount,
             observationRetentionDays = (int)state.Current.Policy.ObservationRetention.TotalDays,
             banRetentionDays = (int)state.Current.Policy.BanRetention.TotalDays,
             mode = state.Current.Policy.Mode.ToString()
@@ -806,6 +867,10 @@ internal static class AdminEndpoints
             return $"streakWindowMinutes must be {PolicyBounds.RangeOf("streakWindowMinutes")}; got {m}";
         if (req.BanDurationMinutes is { } b && !PolicyBounds.BanDurationMinutesOk(b))
             return $"banDurationMinutes must be {PolicyBounds.RangeOf("banDurationMinutes")}; got {b}";
+        if (req.RateLimitPerWindow is { } rl && !PolicyBounds.RateLimitPerWindowOk(rl))
+            return $"rateLimitPerWindow must be {PolicyBounds.RangeOf("rateLimitPerWindow")}; got {rl}";
+        if (req.RateWindowSeconds is { } rw && !PolicyBounds.RateWindowSecondsOk(rw))
+            return $"rateWindowSeconds must be {PolicyBounds.RangeOf("rateWindowSeconds")}; got {rw}";
         if (req.MaxTrackedSources is { } t && !PolicyBounds.MaxTrackedSourcesOk(t))
             return $"maxTrackedSources must be {PolicyBounds.RangeOf("maxTrackedSources")}; got {t}";
         if (req.Ipv4KeyPrefixLength is { } v4 && !PolicyBounds.Ipv4KeyPrefixLengthOk(v4))
@@ -843,7 +908,8 @@ internal static class AdminEndpoints
         p.RefusalRange.ToString(), p.ServerErrorRange.ToString(), p.Geo.ToString(), p.TrustProxyHeaders,
         p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
         p.OperatorBlockStatus, p.DefaultRedirectTargets,
-        (int)p.ObservationRetention.TotalDays, (int)p.BanRetention.TotalDays);
+        (int)p.ObservationRetention.TotalDays, (int)p.BanRetention.TotalDays,
+        p.Rate.ToString(), p.RateLimitPerWindow, p.RateWindow.TotalSeconds);
 
     /// <summary>
     /// The provenance filter, parsed honestly. The old shape mapped any unrecognised

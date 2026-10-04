@@ -76,7 +76,10 @@ internal sealed record PolicyDto(
     int OperatorBlockStatus,
     IReadOnlyList<string> DefaultRedirectTargets,
     int ObservationRetentionDays,
-    int BanRetentionDays);
+    int BanRetentionDays,
+    string RateMode,
+    int RateLimitPerWindow,
+    double RateWindowSeconds);
 
 /// <summary>Every field is optional and null means "leave it alone" — a
 /// partial update is the only sane shape for a live policy knob.</summary>
@@ -94,7 +97,19 @@ internal sealed record PolicyUpdateRequest(
     int? Ipv6KeyPrefixLength,
     int? EngineBlockStatus,
     int? OperatorBlockStatus,
-    string[]? DefaultRedirectTargets);
+    string[]? DefaultRedirectTargets,
+    string? RateMode,
+    int? RateLimitPerWindow,
+    double? RateWindowSeconds);
+
+/// <summary>One source's live volume window, as the limiter is counting it
+/// right now (OPEN-56).</summary>
+internal sealed record RateSourceDto(
+    string SourceKey,
+    int Count,
+    DateTimeOffset WindowStart,
+    DateTimeOffset WindowEnd,
+    bool OverBudget);
 
 internal sealed record ObservationDto(
     string SourceKey,

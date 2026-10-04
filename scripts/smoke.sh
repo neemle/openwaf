@@ -21,6 +21,17 @@ TOKEN=smoketoken
 BIN="$ROOT/dotnet/OpenWaf.Edge/bin/Release/net10.0/OpenWaf.Edge.dll"
 [ -f "$BIN" ] || BIN="$ROOT/dotnet/OpenWaf.Edge/bin/Debug/net10.0/OpenWaf.Edge.dll"
 
+# The content root is the directory that holds appsettings.json, and ASP.NET
+# Core takes it from the current directory — which here is the repository root,
+# where there is no appsettings.json. Measured: started this way the edge loaded
+# no ReverseProxy section at all, logged "Request reached the end of the
+# middleware pipeline without being handled by application code" for every
+# request, and answered 404 for a path the upstream was serving with 200. Every
+# smoke assertion below expects 404 or a refusal, so the gate kept passing on an
+# edge that never proxied anything. Naming the content root is what makes the
+# first line of this file's comment — "proxies to a real upstream" — true.
+BIN_DIR="$(dirname "$BIN")"
+
 export HEALTHCHECK_PORT="$EDGE_PORT"
 
 SCANNER=203.0.113.66
@@ -33,6 +44,11 @@ Bystander=198.51.100.99
 BLOCK_JSON='{"ip":"198.51.100.7","reason":"confirmed scraper","redirectTo":"https://honeypot.example.org/"}'
 ALLOW_JSON='{"match":"198.51.100.0/24","note":"office"}'
 POLICY_OFF_JSON='{"mode":"Off"}'
+# The volume pillar (OPEN-56). A window long enough that the scene below cannot
+# race it, and a budget small enough to cross in three requests.
+RATE_ON_JSON='{"rateMode":"enforce","rateLimitPerWindow":2,"rateWindowSeconds":120}'
+RATE_OFF_JSON='{"rateMode":"Off"}'
+RATE_BAD_JSON='{"rateLimitPerWindow":0}'
 
 
 cleanup() {
@@ -55,7 +71,7 @@ OpenWaf__Policy__Mode=Enforce \
 OpenWaf__Policy__BanDuration="00:00:06" \
 OpenWaf__Policy__TrustProxyHeaders=true \
 ReverseProxy__Clusters__upstream__Destinations__upstream1__Address="http://127.0.0.1:$UP_PORT/" \
-  dotnet "$BIN" >/tmp/openwaf-smoke.log 2>&1 &
+  dotnet "$BIN" --contentRoot "$BIN_DIR" >/tmp/openwaf-smoke.log 2>&1 &
 EDGE_PID=$!
 
 for _ in $(seq 1 60); do
@@ -77,6 +93,17 @@ echo '- streak ban'
 for i in 1 2 3; do
   check "probe $i from the scanner reaches the upstream" 404 \
     "$(code -H "X-Forwarded-For: $SCANNER" "$(from wp-admin)")"
+done
+# The ban is written out of band, after the response that proved it has been
+# sent, and the snapshot the guard reads is refreshed by that write. So the
+# gate has to wait for the row to exist before it asks the wire whether the ban
+# is enforced — otherwise it is racing a durable write and the answer depends on
+# how busy the disk is. The wait is bounded, and a timeout leaves the ban
+# missing, which is exactly what the assertion below then reports.
+for _ in $(seq 1 40); do
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
+    | grep -q "$SCANNER" && break
+  sleep 0.25
 done
 check '4th request from the scanner is refused by the edge' 403 \
   "$(code -H "X-Forwarded-For: $SCANNER" "$(from anything)")"
@@ -145,6 +172,49 @@ check 'the rule can be removed by id' 204 \
   "$(code -X DELETE -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules/$RULE_ID")"
 check 'and the path flows again once it is gone' 404 \
   "$(code -H "X-Forwarded-For: $RULE_IP" "$(from gate-blocked)")"
+
+# The volume pillar, and the one claim it exists to make: the origin is happy to
+# serve this traffic, so no streak, no rule and no list says anything about it —
+# only the count does. index.html is the 200 this upstream will give.
+echo 'openwaf smoke' > /tmp/openwaf-upstream/index.html
+RATE_IP=203.0.113.88
+echo '- volume budget'
+STATE0_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"
+check 'the budget is off until an operator writes one' Off \
+  "$(printf '%s' "$STATE0_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["rateMode"])')"
+check 'a written budget is live without a restart' Enforce \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RATE_ON_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["rateMode"])')"
+check 'a budget outside its range is refused by name' 400 \
+  "$(code -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RATE_BAD_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy")"
+check 'the first request inside the budget is proxied' 200 \
+  "$(code -H "X-Forwarded-For: $RATE_IP" "$(from index.html)")"
+check 'so is the second' 200 \
+  "$(code -H "X-Forwarded-For: $RATE_IP" "$(from index.html)")"
+check 'the third crosses the budget and is answered by the edge' 429 \
+  "$(code -H "X-Forwarded-For: $RATE_IP" "$(from index.html)")"
+check 'the refusal says when the pause ends' yes \
+  "$(curl -s -D- -o /dev/null -H "X-Forwarded-For: $RATE_IP" "$(from index.html)" \
+      | grep -qi '^retry-after:' && echo yes || echo no)"
+check 'the breach wrote an engine ban the operator can see' 1 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
+      | python3 -c "import sys,json;print(len([b for b in json.load(sys.stdin) if b['sourceKey']=='$RATE_IP']))")"
+check 'and the ban says volume, not refusals' rate \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
+      | python3 -c "import sys,json;print('rate' if any('rate policy' in (b.get('reason') or '') for b in json.load(sys.stdin) if b['sourceKey']=='$RATE_IP') else 'none')")"
+check 'the listing says what the limiter counted' 3 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate?source=$RATE_IP" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["sources"][0]["count"])')"
+check 'the operator can clear the ban the breach wrote' '{"deleted":1}' \
+  "$(curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine&key=$RATE_IP" | tr -d ' ')"
+check 'the budget can be switched off again' Off \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RATE_OFF_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["rateMode"])')"
+rm -f /tmp/openwaf-upstream/index.html
 
 echo '- expiry and clearing'
 sleep 7

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using OpenWaf.Domain.Engine;
 using OpenWaf.Infrastructure.Persistence;
 
 namespace OpenWaf.Edge.Startup;
@@ -18,6 +19,8 @@ namespace OpenWaf.Edge.Startup;
 internal sealed class EdgeStateWarmer(
     IServiceScopeFactory scopeFactory,
     EdgeStateStore state,
+    IStreakTracker streaks,
+    RateTracker rates,
     ILogger<EdgeStateWarmer> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -50,6 +53,14 @@ internal sealed class EdgeStateWarmer(
         }
 
         await state.WarmUpAsync(cancellationToken);
+
+        // The map bounds come from the policy, and both trackers read them once
+        // rather than dereferencing the policy record per request. The streak
+        // tracker's cap used to be set by nobody outside its own tests, so
+        // maxTrackedSources bounded nothing in a running edge — the map grew to
+        // the built-in 10 000 whatever the operator had asked for.
+        streaks.Configure(state.Current.Policy);
+        rates.Configure(state.Current.Policy);
         log.LogInformation(
             "edge: warmed up — {Operator} operator blocks, {Engine} engine bans, {Allow} allow entries",
             state.Current.OperatorBlocks.Count, state.Current.EngineBans.Count, state.Current.AllowEntries.Count);

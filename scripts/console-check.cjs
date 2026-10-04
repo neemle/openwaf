@@ -481,6 +481,56 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('removing the rule from the page lets the path flow again',
     flowed === 404, `after removal: ${flowed}`);
 
+  // The volume pillar (OPEN-56). Its own address, and the budget is switched
+  // back off at the end: a left-behind budget of two requests would refuse the
+  // probes every later scene makes, and the failure would read as a page bug.
+  const RATE_IP = '203.0.113.199';
+  const rateNoteOf = async () => (await page.textContent('#ratenote')).replace(/\s+/g, ' ').trim();
+  const offNote = await rateNoteOf();
+  check('the budget line says off means nothing is counted',
+    /^off/.test(offNote) && /nothing is being counted/.test(offNote), JSON.stringify(offNote));
+
+  await page.selectOption('#rateMode', 'enforce');
+  await page.fill('#rateLimit', '2');
+  await page.fill('#rateWindow', '120');
+  await page.click('#setRate');
+  await page.waitForFunction(
+    () => /enforce · 2 requests per 120 s/.test(document.getElementById('ratenote').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+  const onNote = await rateNoteOf();
+  check('the page can write a budget and the line reads back what is in force',
+    /enforce · 2 requests per 120 s per source/.test(onNote) && /this process/.test(onNote),
+    JSON.stringify(onNote));
+
+  const rateProbe1 = await probePath('/gate-rate-probe', RATE_IP);
+  const rateProbe2 = await probePath('/gate-rate-probe', RATE_IP);
+  const rateProbe3 = await probePath('/gate-rate-probe', RATE_IP);
+  check('the request that crosses the budget is answered by the edge, not the application',
+    rateProbe3.status === 429 && /rate_limited/.test(rateProbe3.text)
+      && rateProbe1.status === 404 && rateProbe2.status === 404,
+    `${rateProbe1.status} ${rateProbe2.status} ${rateProbe3.status} `
+    + JSON.stringify(rateProbe3.text.slice(0, 120)));
+
+  await page.click('#refresh');
+  await page.waitForFunction(
+    (ip) => [...document.querySelectorAll('#ratetable tbody tr')]
+      .some((r) => r.children[0].textContent === ip),
+    RATE_IP, { timeout: 15000 }).catch(() => {});
+  const rateRows = await cells('#ratetable tbody tr');
+  check('the budget table counts the source and marks it over budget',
+    rateRows.some((r) => r[0] === RATE_IP && Number(r[1]) >= 3 && r[2] === '2'),
+    JSON.stringify(rateRows.map((r) => [r[0], r[1], r[2]])));
+
+  await page.selectOption('#rateMode', 'off');
+  await page.click('#setRate');
+  await page.waitForFunction(
+    () => /^off/.test(document.getElementById('ratenote').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+  await clearEngineBan(RATE_IP);
+  const backOff = await rateNoteOf();
+  check('the budget can be switched off from the page',
+    /^off/.test(backOff), JSON.stringify(backOff));
+
   // The failure mode worth asserting on a write form is the quiet one: the
   // operator believes they blocked an address and did not. A typo in the field
   // must come back as the API's own error, not as a status line that says

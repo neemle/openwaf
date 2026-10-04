@@ -59,6 +59,23 @@ public sealed record EdgePolicy
     /// in the store the old setting chose.</summary>
     public bool SharedStreaks { get; init; }
 
+    /// <summary>What the edge does with a source that asked more often than the
+    /// budget allows (OPEN-56). Off by default: a limit nobody wrote is a
+    /// defence nobody asked for, and a false positive here locks out a whole
+    /// office behind one address.</summary>
+    public RateMode Rate { get; init; } = RateMode.Off;
+
+    /// <summary>The budget. Requests per source per window; the request that
+    /// crosses it is the breach. Meaningful only when
+    /// <see cref="Rate"/> is not Off, but kept valid regardless so a policy
+    /// that is switched on later cannot come up with a limit of zero, which
+    /// would refuse every request.</summary>
+    public int RateLimitPerWindow { get; init; } = 100;
+
+    /// <summary>How long a source's budget lasts. The window starts at that
+    /// source's first request, not on a global clock.</summary>
+    public TimeSpan RateWindow { get; init; } = TimeSpan.FromMinutes(1);
+
     /// <summary>How long a ban's evidence row survives after it stops being live.</summary>
     public TimeSpan BanRetention { get; init; } = TimeSpan.FromDays(7);
 

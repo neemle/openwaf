@@ -39,7 +39,10 @@ internal sealed class EdgeFixture : IAsyncDisposable
         string? dbPath = null,
         bool sharedStreaks = false,
         string? alertWebhookPath = null,
-        int? alertWebhookTimeoutSeconds = null)
+        int? alertWebhookTimeoutSeconds = null,
+        string rate = "Off",
+        int rateLimitPerWindow = 100,
+        double rateWindowSeconds = 60)
     {
         _sharedDb = dbPath is not null;
         _dbPath = dbPath ?? Path.Combine(Path.GetTempPath(), $"openwaf-test-{Guid.NewGuid():N}.db");
@@ -81,6 +84,12 @@ internal sealed class EdgeFixture : IAsyncDisposable
                     Upstream.Address.TrimEnd('/') + alertWebhookPath);
             if (alertWebhookTimeoutSeconds is { } wts)
                 builder.UseSetting("OpenWaf:Alerts:WebhookTimeoutSeconds", wts.ToString());
+            // The volume pillar (OPEN-56). Off by default here exactly as in the
+            // shipped default, so every other test in this suite proves the
+            // counter costs nothing when the pillar is not asked for.
+            builder.UseSetting("OpenWaf:Policy:Rate", rate);
+            builder.UseSetting("OpenWaf:Policy:RateLimitPerWindow", rateLimitPerWindow.ToString());
+            builder.UseSetting("OpenWaf:Policy:RateWindowSeconds", rateWindowSeconds.ToString());
             builder.UseSetting("ReverseProxy:Clusters:upstream:Destinations:upstream1:Address", Upstream.Address);
         });
     }

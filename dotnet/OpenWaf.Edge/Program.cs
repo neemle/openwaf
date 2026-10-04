@@ -63,6 +63,13 @@ builder.Services.AddSingleton(sp => new EdgeStateStore(
 });
 builder.Services.AddSingleton<BlockStore>();
 builder.Services.AddSingleton<OpenWaf.Edge.Pipeline.RuleMatchLedger>();
+// The volume counter (OPEN-56). One per process, on purpose: the budget is a
+// count of requests this edge saw, and there is no shared implementation to
+// choose the way there is for the streak — sharing a counter would mean a
+// round trip on a path whose measured p95 is ~3 ms, for every request, not
+// only the observed ones. The stop a breach writes IS shared, because it is a
+// ban row.
+builder.Services.AddSingleton<OpenWaf.Domain.Engine.RateTracker>();
 builder.Services.AddSingleton<DurabilityHealth>();
 // Alerts used to end at a table: the row is correct and read by nobody until
 // someone opens the page. One optional endpoint pushes each raised alert

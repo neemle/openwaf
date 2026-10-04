@@ -27,6 +27,7 @@ the design, not a side effect of registration order:
 | 4 | **operator block** (`source=operator`) | 301 to `RedirectTo`, else a honey-pot list | never expires |
 | 5 | **engine ban** (`source=engine`) | 403 + `Retry-After` + a reason | expires on its own |
 | 6 | **geo policy** (deny list / allow list) | 451 + a note that says the inference is probabilistic | policy, not data |
+| 7 | **request budget** (OPEN-56) — N requests per source per window; `observe` or `enforce` | 429 + `Retry-After` for the rest of the window, then an engine ban | counted in this process, window restarts on its own |
 
 The request rule is the only pillar that looks at the request rather than at
 what the upstream answered or who sent it. Before it, a known-bad request always
@@ -41,6 +42,24 @@ tally), which is how an operator finds out what a rule would have blocked before
 it blocks anything; `block` refuses in `Observe` mode too, because the mode
 switches off what the edge decides by itself, not what a human wrote down — the
 same ruling that keeps an operator block live.
+
+The budget is the pillar about *how often*, and it runs last — after every
+other pillar has already answered — because it is the only one that needs live
+state rather than the snapshot: a count has to be kept while the requests are
+arriving. Sitting below the whole ordered list is also what makes its exemptions
+exact. An always-pass prefix, an allowlisted address, a matched rule, a block or
+a geo refusal never reaches the counter, so the budget counts exactly the
+requests that would have cost the origin.
+
+It exists because every other defence reads something that already happened. A
+source asking for a cheap path two hundred times a minute produces no refusal,
+so no streak matures, no rule names it, and the application serves all two
+hundred. `observe` counts and raises one `rate_breach` alert per source per
+window; `enforce` answers the request that crosses with **429 + `Retry-After`**
+and writes an engine ban, so the stop outlives the window, is visible on the
+blocks listing, and is shared with the other edges. The 429 is the answer while
+the window is running; once the ban lands the answer is the ban's own 403. The
+budget is off until an operator writes one.
 
 A second middleware, `ResponseObservationMiddleware`, sits *inside* the guard:
 it awaits the upstream, classifies the status the application actually returned,
@@ -156,6 +175,9 @@ runtime through `PUT /admin-api/policy`, which persists to `policy_settings`.
 | `Ipv4KeyPrefixLength` / `Ipv6KeyPrefixLength` | `32` / `64` | source-key granularity |
 | `EngineBlockStatus` / `OperatorBlockStatus` | `403` / `301` | what a block answers |
 | `DefaultRedirectTargets` | iana example | honey-pot targets for operator blocks |
+| `Rate` | `Off` | the volume budget: `Off` / `Observe` / `Enforce` (OPEN-56) |
+| `RateLimitPerWindow` | `100` | requests one source may make per window |
+| `RateWindowSeconds` | `60` | how long that budget lasts |
 
 A `PUT` whose value is outside its range is a **400 that names the key and the
 range**, not a 200 that quietly keeps the old value. Both halves of that matter,
@@ -181,6 +203,9 @@ addresses were refused on their first request.
 | `engineBlockStatus` | 400–599 | a block must answer with a status that means blocked |
 | `operatorBlockStatus` | 301 or 400–599 | 301 is the redirect; any other 3xx is a redirect with no Location |
 | `refusalRange` / `serverErrorRange` | `low-high` inside 100–599 | a range matching nothing is a pillar switched off by a typo |
+| `rateMode` | `off` / `observe` / `enforce` | off is the default: a limit nobody wrote is a defence nobody asked for, and a false positive here locks out a whole office behind one address |
+| `rateLimitPerWindow` | 1–100000 | 0 is not "no limit" — that is `rateMode: Off`; past 100000 the pillar is switched off by arithmetic while still reading Enforce |
+| `rateWindowSeconds` | 1–3600 | below a second the counter is stale before it is read (the snapshot TTL is 30 s); past an hour it is a quota, and the lever for a longer sentence is `banDurationMinutes` |
 | `defaultRedirectTargets` | absolute http(s) URLs | they are written into a `Location` header |
 
 Two more layers for a value that arrives without the API — a restored backup, a
@@ -293,7 +318,8 @@ GET    /admin-api/allow?live[=false]&limit&offset   POST {"match","note","expire
 GET    /admin-api/policy            PUT  {"mode":"Enforce","streakThreshold":8,…}
 GET    /admin-api/observations      per-source streaks, durable — the maximum ever seen
 GET    /admin-api/streaks           the streak standing right now, in this process, with the threshold
-GET    /admin-api/alerts            server_error_streak | candidate_ban | rule_match
+GET    /admin-api/alerts            server_error_streak | candidate_ban | rule_match | rate_breach
+GET    /admin-api/rate              what the volume counter holds right now, biggest first
 GET    /admin-api/rules             path patterns, in the order they are enforced
                                     POST {"pattern","action":"observe|block","note","expiresInMinutes"}
                                     DELETE /admin-api/rules/{id}
@@ -674,7 +700,12 @@ restored backup or a hand edit.
 live bans with their reasons, the streak standing in this process right now
 (current count against the threshold, not the historical maximum), the sources
 being watched, and the countries seen — counted per ISO code, with a bar per
-country sized against the busiest one. That bar is the honest limit of the word
+country sized against the busiest one. The request budget (OPEN-56) is written
+from the same page: a mode select, the two numbers, and a table of what the
+counter holds right now, with the over-budget count marked. The line under it
+says which of the two answers an empty table is — "off, nothing is being
+counted" or "counting, nobody is over budget yet" — and says plainly that the
+counting is this process's. That bar is the honest limit of the word
 "map" here: the admin API exposes counts per country code, not coordinates, and
 the runtime image is distroless with no external assets, so there is no world
 outline and no tile server. A geographic map would be a decoration this page
@@ -846,10 +877,18 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-path rules on it: build 0 warnings / 0 errors, unit **195/195**, integration
-**208/208 in 25 s**, console **85 assertions, 0 failed**, smoke **passed 36,
+request budget on it: build 0 warnings / 0 errors, unit **207/207**, integration
+**219/219 in 20 s**, console **90 assertions, 0 failed**, smoke **passed 48,
 failed 0**, and compose **209 passed, 0 failed** against the built image at
-261 MB — re-run on this tree because a new pillar changes what the shipped stack
+261 MB. The smoke count moved by more than its new scene: the edge was being
+started from the repository root, where there is no `appsettings.json`, so it
+loaded no `ReverseProxy` section, logged "Request reached the end of the
+middleware pipeline without being handled by application code" for every request,
+and answered 404 for a path the upstream was serving with 200 — the gate had been
+passing on an edge that never proxied anything, because every assertion in it
+expects a 404 or a refusal. Naming the content root is what makes the first line
+of `scripts/smoke.sh` true, and the streak scene now waits for the ban row to
+exist before asking the wire whether it is enforced — re-run on this tree because a new pillar changes what the shipped stack
 enforces, and because the compose data volume outlives `compose down`: the run
 after a schema change starts against a database that has every table except the
 new one, which is the state the rules read is now written to survive and to say
@@ -998,6 +1037,17 @@ is pinned with a checksum in the workflow.
 
 Stated, because a defence that hides its failure modes is not a defence.
 
+* **The request budget is counted per edge.** The counter is in the process, so
+  N edges behind one load balancer allow N times the budget — the same shape the
+  streak had before `SharedStreaks` (OPEN-52), and the same trade: sharing the
+  count would cost a round trip on every request, not only the observed ones.
+  What *is* shared is the consequence: the breach writes an engine ban, so the
+  stop lands on every edge and survives a restart.
+* **The budget window is fixed, not sliding.** A sliding counter needs one entry
+  per request, which is a map that grows at attack rate. The cost of a fixed
+  window is the seam: a source can spend the budget at the end of one window and
+  again at the start of the next, so the worst sustained rate is twice the limit
+  across one boundary. `rateWindowSeconds` is the lever, not a smarter counter.
 * **One shared IPv4 egress is one source.** An office behind one address can
   accumulate a ban. Mitigations: the streak is *consecutive* (one honest click
   resets it), the allowlist outranks every pillar, and the ban explains itself
@@ -1053,9 +1103,9 @@ dotnet/
   OpenWaf.Domain/          pure decision core: source key, streak, ordered decision
   OpenWaf.Infrastructure/  EF Core (sqlite/postgres), snapshot store, writers, MMDB geo
   OpenWaf.Edge/            the deployable: guard, observer, admin API, healthcheck mode
-  OpenWaf.Tests.Unit/      195 tests over the decision logic and the durability counters
-  OpenWaf.Tests.Integration/  208 tests driving the real pipeline against a fake upstream
-scripts/smoke.sh           36 assertions against a running edge + a real upstream
+  OpenWaf.Tests.Unit/      207 tests over the decision logic, the budget window and the durability counters
+  OpenWaf.Tests.Integration/  219 tests driving the real pipeline against a fake upstream
+scripts/smoke.sh           48 assertions against a running edge + a real upstream
 scripts/compose-smoke.sh     209 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    75 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)

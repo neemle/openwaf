@@ -53,6 +53,21 @@ public static class PolicyBounds
     public const int Ipv4KeyPrefixLengthMin = 8, Ipv4KeyPrefixLengthMax = 32;
     public const int Ipv6KeyPrefixLengthMin = 32, Ipv6KeyPrefixLengthMax = 128;
 
+    /// <summary>The volume budget, requests per source per window (OPEN-56).
+    /// The floor is 1, not 0: 0 is not "no limit", it is "refuse every
+    /// request", and the way to say no limit is rateMode=Off. The ceiling is
+    /// the same argument the streak threshold uses — a number no source will
+    /// ever reach is the pillar switched off by arithmetic, with the mode still
+    /// reading Enforce.</summary>
+    public const int RateLimitPerWindowMin = 1, RateLimitPerWindowMax = 100_000;
+
+    /// <summary>How long that budget lasts, in seconds. Below a second the
+    /// window is shorter than the snapshot's own propagation delay, so the
+    /// limit is enforced by a counter that is already stale when it is read.
+    /// Above an hour it is not a rate limit but a quota, and the lever for a
+    /// longer sentence is the ban duration the breach already writes.</summary>
+    public const double RateWindowSecondsMin = 1, RateWindowSecondsMax = 3_600;
+
     /// <summary>The status the edge answers for a ban. It has to be a status
     /// that means "you are not getting this": 400-599. Anything else is either
     /// unsendable (1000 closed the connection) or a lie (200 says the request
@@ -81,6 +96,9 @@ public static class PolicyBounds
     public static bool MaxTrackedSourcesOk(int v) => v is >= MaxTrackedSourcesMin and <= MaxTrackedSourcesMax;
     public static bool Ipv4KeyPrefixLengthOk(int v) => v is >= Ipv4KeyPrefixLengthMin and <= Ipv4KeyPrefixLengthMax;
     public static bool Ipv6KeyPrefixLengthOk(int v) => v is >= Ipv6KeyPrefixLengthMin and <= Ipv6KeyPrefixLengthMax;
+    public static bool RateLimitPerWindowOk(int v) => v is >= RateLimitPerWindowMin and <= RateLimitPerWindowMax;
+    public static bool RateWindowSecondsOk(double v) => v is >= RateWindowSecondsMin and <= RateWindowSecondsMax;
+
     public static bool EngineBlockStatusOk(int v) => v is >= BlockStatusMin and <= BlockStatusMax;
     public static bool OperatorBlockStatusOk(int v) =>
         v == OperatorRedirectStatus || (v is >= BlockStatusMin and <= BlockStatusMax);
@@ -96,6 +114,9 @@ public static class PolicyBounds
         "ipv4KeyPrefixLength" => $"{Ipv4KeyPrefixLengthMin}..{Ipv4KeyPrefixLengthMax}",
         "ipv6KeyPrefixLength" => $"{Ipv6KeyPrefixLengthMin}..{Ipv6KeyPrefixLengthMax}",
         "engineBlockStatus" => $"{BlockStatusMin}..{BlockStatusMax}",
+        "rateLimitPerWindow" => $"{RateLimitPerWindowMin}..{RateLimitPerWindowMax}",
+        "rateWindowSeconds" => $"{RateWindowSecondsMin}..{RateWindowSecondsMax}",
+
         "operatorBlockStatus" => $"{OperatorRedirectStatus} or {BlockStatusMin}..{BlockStatusMax}",
         "refusalRange" or "serverErrorRange" =>
             $"low-high with {ClassifiableStatusMin} <= low <= high <= {ClassifiableStatusMax}",
@@ -113,6 +134,9 @@ public static class PolicyBounds
         "ipv4KeyPrefixLength" => int.TryParse(value, out var v) && Ipv4KeyPrefixLengthOk(v),
         "ipv6KeyPrefixLength" => int.TryParse(value, out var v) && Ipv6KeyPrefixLengthOk(v),
         "engineBlockStatus" => int.TryParse(value, out var v) && EngineBlockStatusOk(v),
+        "rateLimitPerWindow" => int.TryParse(value, out var v) && RateLimitPerWindowOk(v),
+        "rateWindowSeconds" => double.TryParse(value, out var v) && RateWindowSecondsOk(v),
+
         "operatorBlockStatus" => int.TryParse(value, out var v) && OperatorBlockStatusOk(v),
         "refusalRange" or "serverErrorRange" => StatusRange.TryParse(value, out var r)
             && r.Low >= ClassifiableStatusMin && r.High <= ClassifiableStatusMax,

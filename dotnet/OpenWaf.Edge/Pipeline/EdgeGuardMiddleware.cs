@@ -21,6 +21,8 @@ public sealed class EdgeGuardMiddleware(
     EdgeStateStore state,
     IGeoIpLookup geo,
     RuleMatchLedger ledger,
+    RateTracker rates,
+    BlockStore blocks,
     AlertWriter alerts,
     ILogger<EdgeGuardMiddleware> log)
 {
@@ -41,6 +43,69 @@ public sealed class EdgeGuardMiddleware(
             $"since {since:O}: {decision.RulePattern} (action=observe, nothing was blocked)", ct);
     }
 
+    /// <summary>
+    /// Count this source's request and, over the budget, answer it here.
+    /// True means the answer is already written and the request must not reach
+    /// the origin; false means it may go through.
+    /// </summary>
+    private async Task<bool> RatePillarAsync(
+        HttpContext ctx, EdgePolicy policy, string key, string path, string? country, DateTimeOffset now)
+    {
+        var rate = rates.Record(key, policy, now);
+        if (!rate.OverBudget) return false;
+
+        if (policy.Rate == RateMode.Observe)
+        {
+            // The dry run says so once per source per window, and lets the
+            // request through. This is how an operator finds out whether the
+            // budget is a defence or a denial of their own traffic before it
+            // refuses anything.
+            if (rate.BreachStarted)
+                await alerts.RaiseAsync(
+                    "rate_breach", key, rate.Count, null, path,
+                    $"{rate.Count} requests in {policy.RateWindow.TotalSeconds:0.#} s against a budget of "
+                    + $"{policy.RateLimitPerWindow} (mode=Observe, nothing was blocked)", ctx.RequestAborted);
+            return false;
+        }
+
+        ctx.Response.StatusCode = 429;
+        var seconds = Math.Max(1, (int)Math.Ceiling((rate.WindowEnd - now).TotalSeconds));
+        ctx.Response.Headers.RetryAfter = seconds.ToString();
+        await ctx.Response.WriteAsJsonAsync(new BlockedBody(
+            "rate_limited",
+            $"rate_{rate.Count}_of_{policy.RateLimitPerWindow}",
+            rate.WindowEnd.ToString("O"),
+            "This source asked more often than this site allows. The pause ends on its own; "
+            + "if it is wrong, an operator can raise the budget or allowlist the address."));
+
+        if (!rate.BreachStarted) return true;
+
+        // One breach, one alert, one ban. Everything else in the same window is
+        // the same news, and a write per request is how a defence turns into
+        // write amplification for the attacker to aim at the database.
+        var userAgent = ctx.Request.Headers.UserAgent.ToString();
+        if (userAgent.Length > 256) userAgent = userAgent[..256];
+
+        // Deliberately not ctx.RequestAborted: the 429 has already been
+        // written, so the client is free to hang up at this exact moment, and a
+        // cancelled token would drop the one row that makes the stop outlast the
+        // window. Same ruling as the streak ban in ResponseObservationMiddleware.
+        await alerts.RaiseAsync(
+            "rate_breach", key, rate.Count, null, path,
+            $"{rate.Count} requests in {policy.RateWindow.TotalSeconds:0.#} s against a budget of "
+            + $"{policy.RateLimitPerWindow} (mode=Enforce, 429 for the rest of the window)",
+            CancellationToken.None);
+
+        var ban = await blocks.BanForRateAsync(
+            key, rate.Count, policy.RateLimitPerWindow, policy.RateWindow,
+            path.Length == 0 ? null : path, userAgent.Length == 0 ? null : userAgent,
+            country, null, null, now, CancellationToken.None);
+        if (ban is not null)
+            log.LogWarning("edge: rate ban {Key} until {Until} — {Count} over a budget of {Limit}",
+                key, ban.ExpiresAt, rate.Count, policy.RateLimitPerWindow);
+        return true;
+    }
+
     public async Task InvokeAsync(HttpContext ctx)
     {
         var snapshot = state.GetOrRefresh();
@@ -58,6 +123,27 @@ public sealed class EdgeGuardMiddleware(
         {
             if (decision.Verdict == EdgeVerdict.PassRuleObserved)
                 await ObserveRuleMatchAsync(decision, path, ctx.RequestAborted);
+
+            // 7. rate — the volume pillar (OPEN-56), and the last thing that
+            // runs before the origin is asked. It sits here rather than inside
+            // DecisionEngine for one reason: every other pillar reads the
+            // snapshot, which is built off the request path, while a count has
+            // to be kept while the requests are arriving. Sitting below the
+            // whole ordered list is also what makes the exemptions exact — an
+            // always-pass prefix, an allowlisted address, a matched rule, a
+            // block or a geo refusal has already been answered, so it never
+            // reaches the counter and the budget counts exactly the requests
+            // that would have cost the origin.
+            if (snapshot.Policy.Rate != RateMode.Off && decision.Verdict == EdgeVerdict.Pass)
+            {
+                var rateKey = string.IsNullOrWhiteSpace(ip)
+                    ? string.Empty
+                    : SourceKey.For(ip, snapshot.Policy);
+                if (rateKey.Length > 0
+                    && await RatePillarAsync(ctx, snapshot.Policy, rateKey, path, country, now))
+                    return;
+            }
+
             await next(ctx);
             return;
         }
