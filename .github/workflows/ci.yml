@@ -210,10 +210,28 @@ jobs:
       - name: docker build and image size
         run: ./scripts/ci-gates.sh image
 
+      # The nginx config reaches the upstream container through a named volume
+      # here, not through a workspace path — docker-compose.ci.yml explains why
+      # (the host daemon cannot see the job container's workspace). Compose names
+      # the volume after the project, so the name is built, not guessed.
+      - name: Put the upstream config where the host daemon can see it
+        env:
+          COMPOSE_PROJECT_NAME: openwafci-image
+        run:
+          set -eu
+          VOL="${COMPOSE_PROJECT_NAME}_openwaf-upstream-conf"
+          docker volume create "$VOL" >/dev/null
+          docker run --rm -i -v "$VOL:/conf" busybox:1.37 sh -c 'cat > /conf/default.conf' < deploy/upstream.conf
+          docker run --rm -v "$VOL:/conf" busybox:1.37 sh -c 'wc -c /conf/default.conf'
+
       # Brings up edge + nginx, waits for the image's own HEALTHCHECK, asserts
       # over a socket, and tears the stack down on exit.
       - name: Compose smoke — the deployed image
         env:
+          # The CI overlay: the upstream config comes from the volume the step
+          # above filled. Compose reads COMPOSE_FILE itself, so the gate script
+          # stays the one an operator runs.
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
           # Its own compose project and its own host port. The console job below
           # brings up the same file, and on any machine where two jobs share one
           # docker daemon (a self-hosted runner, a local act run) the default
@@ -304,6 +322,20 @@ jobs:
           npx playwright install --with-deps chromium
           echo "PLAYWRIGHT_CORE=$(node -e 'console.log(require.resolve("playwright-core"))')" >> "$GITHUB_ENV"
 
+      # The nginx config reaches the upstream container through a named volume
+      # here, not through a workspace path — docker-compose.ci.yml explains why
+      # (the host daemon cannot see the job container's workspace). Compose names
+      # the volume after the project, so the name is built, not guessed.
+      - name: Put the upstream config where the host daemon can see it
+        env:
+          COMPOSE_PROJECT_NAME: openwafci-console
+        run:
+          set -eu
+          VOL="${COMPOSE_PROJECT_NAME}_openwaf-upstream-conf"
+          docker volume create "$VOL" >/dev/null
+          docker run --rm -i -v "$VOL:/conf" busybox:1.37 sh -c 'cat > /conf/default.conf' < deploy/upstream.conf
+          docker run --rm -v "$VOL:/conf" busybox:1.37 sh -c 'wc -c /conf/default.conf'
+
       - name: Console smoke — the page, not only its endpoints
         env:
           # Written into the job's workspace so the next step can publish it.
@@ -314,6 +346,7 @@ jobs:
           # See the compose-smoke step: a separate project and port, so the two
           # jobs cannot tear down each other's stack.
           COMPOSE_PROJECT_NAME: openwafci-console
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
           EDGE_PORT: "8090"
           EDGE: http://127.0.0.1:8090
         run: ./scripts/ci-gates.sh console
