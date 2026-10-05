@@ -394,6 +394,38 @@ internal static partial class AdminEndpoints
             });
         });
 
+        group.MapGet("/netblocks", async (NetblockWatcher watcher, EdgePolicyProvider policyProvider,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            var policy = policyProvider.Current;
+            // A surface read is not news: the scan runs without raising alerts,
+            // so refreshing this page cannot manufacture alert rows.
+            var candidates = await watcher.ScanAsync(false, ct);
+            return Results.Ok(new
+            {
+                // The rules the numbers below were produced with, in the same
+                // answer. A candidate count without its threshold is a number an
+                // operator cannot read, and 0 means the watch is off rather than
+                // that this edge has no netblocks.
+                threshold = policy.NetblockCandidateBans,
+                prefixV4 = policy.NetblockPrefixV4,
+                prefixV6 = policy.NetblockPrefixV6,
+                scannedAt = watcher.LastScanAt,
+                scanError = watcher.LastError,
+                // Counted on this edge, from this edge's bans. Two edges behind a
+                // load balancer see different halves of an attack, and a listing
+                // that did not name its scope would read like the fleet's.
+                scope = "this-edge",
+                note = policy.NetblockCandidateBans <= 0
+                    ? "the watch is off: netblockCandidateBans is 0, so nothing is grouped and nothing is offered"
+                    : "candidates only: nothing here is banned and nothing here bans anything. "
+                      + "POST /admin-api/blocks with the CIDR is the operator's decision",
+                netblocks = candidates.Select(c => new NetblockDto(
+                    c.Match, c.Prefix, c.Bans, c.FirstBanAt, c.LastBanAt, c.Sample, c.AlreadyBanned))
+            });
+        });
+
         group.MapGet("/observations", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
@@ -743,7 +775,7 @@ note = t.Note
             return Results.Ok(rows);
         });
 
-        group.MapGet("/state", async (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
+        group.MapGet("/state", async (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, NetblockWatcher netblocks, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -875,6 +907,17 @@ note = t.Note
             requestRulesAvailable = state.RulesAvailable,
             operatorRangesAvailable = state.RangesAvailable,
             requestRulesError = state.RulesError,
+            // The netblock watch (OPEN-67). Three answers, not one: whether the
+            // watch is switched on at all, what it last saw, and whether the scan
+            // that produced that number actually ran. "0 candidates" from a watch
+            // that is off, from one that failed and from one that genuinely found
+            // nothing are three different situations.
+            netblockCandidateBans = policyProvider.Current.NetblockCandidateBans,
+            netblockPrefixV4 = policyProvider.Current.NetblockPrefixV4,
+            netblockPrefixV6 = policyProvider.Current.NetblockPrefixV6,
+            netblockCandidates = netblocks.LastCandidates().Count,
+            netblockLastScanAt = netblocks.LastScanAt,
+            netblockScanError = netblocks.LastError,
             // The schema this edge is serving against (OPEN-55). A database that
             // predates a table used to be invisible: the pillar it needs answered
             // as if there were nothing to see. These four fields say which step
@@ -1075,6 +1118,12 @@ note = t.Note
             return $"engineBlockStatus must be {PolicyBounds.RangeOf("engineBlockStatus")}; got {e}";
         if (req.OperatorBlockStatus is { } o && !PolicyBounds.OperatorBlockStatusOk(o))
             return $"operatorBlockStatus must be {PolicyBounds.RangeOf("operatorBlockStatus")}; got {o}";
+        if (req.NetblockCandidateBans is { } ncb && !PolicyBounds.NetblockCandidateBansOk(ncb))
+            return $"netblockCandidateBans must be {PolicyBounds.RangeOf("netblockCandidateBans")}; got {ncb}";
+        if (req.NetblockPrefixV4 is { } np4 && !PolicyBounds.NetblockPrefixV4Ok(np4))
+            return $"netblockPrefixV4 must be {PolicyBounds.RangeOf("netblockPrefixV4")}; got {np4}";
+        if (req.NetblockPrefixV6 is { } np6 && !PolicyBounds.NetblockPrefixV6Ok(np6))
+            return $"netblockPrefixV6 must be {PolicyBounds.RangeOf("netblockPrefixV6")}; got {np6}";
         if (req.RefusalRange is not null && !StatusRangeUsable(req.RefusalRange))
             return $"refusalRange must be {PolicyBounds.RangeOf("refusalRange")}; got \"{req.RefusalRange}\"";
         if (req.ServerErrorRange is not null && !StatusRangeUsable(req.ServerErrorRange))
@@ -1103,7 +1152,8 @@ note = t.Note
         p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
         p.OperatorBlockStatus, p.DefaultRedirectTargets,
         (int)p.ObservationRetention.TotalDays, (int)p.BanRetention.TotalDays,
-        p.Rate.ToString(), p.RateLimitPerWindow, p.RateWindow.TotalSeconds);
+        p.Rate.ToString(), p.RateLimitPerWindow, p.RateWindow.TotalSeconds,
+        p.NetblockCandidateBans, p.NetblockPrefixV4, p.NetblockPrefixV6);
 
     /// <summary>
     /// The provenance filter, parsed honestly. The old shape mapped any unrecognised

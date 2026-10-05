@@ -28,7 +28,7 @@ SEED_ERROR="203.0.113.$(( 140 + RANDOM % 60 ))"
 # still in the table, the edge stopped honouring it a minute ago. Chosen per run,
 # so a leftover row in the data volume cannot satisfy the assertion.
 SEED_EXPIRED_CIDR="203.0.113.$(( 240 + RANDOM % 10 ))/32"
-export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR SEED_MARKUP_PATH SEED_MARKUP_BLOCK SEED_EXPIRED_CIDR
+export EDGE_URL="$EDGE" SEED_SOURCE SEED_BLOCK SEED_ERROR SEED_MARKUP_PATH SEED_MARKUP_BLOCK SEED_EXPIRED_CIDR SEED_NETBLOCK SEED_NETBLOCK_FRESH
 
 admin() { curl -s -m 10 -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$@"; }
 
@@ -108,6 +108,19 @@ admin -X POST -H 'Content-Type: application/json' \
   -d "{\"ip\":\"$SEED_MARKUP_BLOCK\",\"reason\":\"<svg onload=document.title='XSS2'> probe\"}" \
   "$EDGE/admin-api/blocks" >/dev/null
 
+# The netblock watch (OPEN-67): two engine bans inside one /24, produced the only
+# way they can be produced — by traffic — and the watch threshold lowered to two,
+# so that two of them are a candidate. The block is TEST-NET-1 rather than the
+# /24 the rest of this gate probes, because taking the offer means banning a
+# whole block for the length of the scene.
+SEED_NETBLOCK=192.0.2.0/24
+SEED_NETBLOCK_FRESH=192.0.2.203
+curl -s -X PUT -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"netblockCandidateBans":2}' "$EDGE/admin-api/policy" >/dev/null
+for src in 192.0.2.201 192.0.2.202; do
+  for _ in 1 2 3; do curl -s -o /dev/null -H "X-Forwarded-For: $src" "$EDGE/probe"; done
+done
+
 # An alert the page must show. /boom answers 502 (deploy/upstream.conf), and this
 # gate already set the threshold to 3, so four of them from one address write
 # server_error_streak rows. The alert is written after the response is, hence the
@@ -129,8 +142,8 @@ if [ "${SEED_ONLY:-0}" = 1 ]; then
   # page in a browser image), so it cannot inherit these values. Writing them out
   # is what keeps the alert assertion honest: SEED_ERROR is chosen per run, and an
   # empty one on the driver side would silently weaken the check to "any alert".
-  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\nSEED_MARKUP_PATH=%s\nSEED_MARKUP_BLOCK=%s\nSEED_EXPIRED_CIDR=%s\n' \
-    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" "$SEED_MARKUP_PATH" "$SEED_MARKUP_BLOCK" "$SEED_EXPIRED_CIDR" > "${SEED_FILE:-console-seed.env}"
+  printf 'EDGE_URL=%s\nSEED_SOURCE=%s\nSEED_BLOCK=%s\nSEED_ERROR=%s\nSEED_MARKUP_PATH=%s\nSEED_MARKUP_BLOCK=%s\nSEED_EXPIRED_CIDR=%s\nSEED_NETBLOCK=%s\nSEED_NETBLOCK_FRESH=%s\n' \
+    "$EDGE" "$SEED_SOURCE" "$SEED_BLOCK" "$SEED_ERROR" "$SEED_MARKUP_PATH" "$SEED_MARKUP_BLOCK" "$SEED_EXPIRED_CIDR" "$SEED_NETBLOCK" "$SEED_NETBLOCK_FRESH" > "${SEED_FILE:-console-seed.env}"
   echo "- SEED_ONLY=1: stack is up and seeded at $EDGE; seed values in ${SEED_FILE:-console-seed.env}"
   trap - EXIT
   exit 0

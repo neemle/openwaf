@@ -213,6 +213,8 @@ runtime through `PUT /admin-api/policy`, which persists to `policy_settings`.
 | `Rate` | `Off` | the volume budget: `Off` / `Observe` / `Enforce` (OPEN-56) |
 | `RateLimitPerWindow` | `100` | requests one source may make per window |
 | `RateWindowSeconds` | `60` | how long that budget lasts |
+| `NetblockCandidateBans` | `5` | how many live engine bans inside one block make the edge offer that block to the operator; `0` is the watch off (OPEN-67) |
+| `NetblockPrefixV4` / `NetblockPrefixV6` | `24` / `48` | the block a candidate is written as |
 
 A `PUT` whose value is outside its range is a **400 that names the key and the
 range**, not a 200 that quietly keeps the old value. Both halves of that matter,
@@ -238,6 +240,9 @@ addresses were refused on their first request.
 | `engineBlockStatus` | 400–599 | a block must answer with a status that means blocked |
 | `operatorBlockStatus` | 301 or 400–599 | 301 is the redirect; any other 3xx is a redirect with no Location |
 | `refusalRange` / `serverErrorRange` | `low-high` inside 100–599 | a range matching nothing is a pillar switched off by a typo |
+| `netblockCandidateBans` | 0–1000 | 0 is off and says so; past 1000 the watch is off by arithmetic while the surface still answers |
+| `netblockPrefixV4` | 8–31 | below /8 a "block" is most of the internet — the same reason the block form refuses `0.0.0.0/0`; /32 is an address, and the list already has a row for that |
+| `netblockPrefixV6` | 29–127 | /29 is about the smallest allocation a registry hands out; /127 is one address again |
 | `rateMode` | `off` / `observe` / `enforce` | off is the default: a limit nobody wrote is a defence nobody asked for, and a false positive here locks out a whole office behind one address |
 | `rateLimitPerWindow` | 1–100000 | 0 is not "no limit" — that is `rateMode: Off`; past 100000 the pillar is switched off by arithmetic while still reading Enforce |
 | `rateWindowSeconds` | 1–3600 | below a second the counter is stale before it is read (the snapshot TTL is 30 s); past an hour it is a quota, and the lever for a longer sentence is `banDurationMinutes` |
@@ -397,7 +402,10 @@ GET    /admin-api/policy            PUT  {"mode":"Enforce","streakThreshold":8,�
 GET    /admin-api/observations      per-source streaks, durable — the maximum ever seen
 GET    /admin-api/streaks           the streak standing right now, in this process, with the threshold
 GET    /admin-api/alerts            server_error_streak | candidate_ban | rule_match | rate_breach
+                                    | netblock_candidate
 GET    /admin-api/rate              what the volume counter holds right now, biggest first
+GET    /admin-api/netblocks         the blocks the edge's own bans point at, with the threshold
+                                    they were measured against — an offer, never a ban
 GET    /admin-api/rules             path patterns, in the order they are enforced
                                     POST {"pattern","action":"observe|block","note","expiresInMinutes"}
                                     DELETE /admin-api/rules/{id}
@@ -1024,6 +1032,59 @@ What the record deliberately does **not** do:
   `/admin-api/state` — because "the config changed and the record of it did not
   land" has to be a sentence an operator can read.
 
+### The edge notices the netblock behind its bans
+
+OPEN-66 made a range enforceable. This is the half that decides an operator
+should write one. A scanner farm inside one /24 is twenty engine bans and twenty
+operator decisions: the streak rule works per source, so the edge bans each
+address it sees and nothing connects them. `GET /admin-api/netblocks` groups the
+edge's **live engine bans** by the block they sit under and returns the blocks
+with at least `netblockCandidateBans` of them (default 5, `0` is off), each with
+its ban count, its oldest and newest ban, three of the keys inside it, and
+whether a range the operator already wrote covers it.
+
+The rulings:
+
+* **The evidence is the edge's own bans.** An operator's row is a decision
+  already taken, and an expired ban is a row the edge stopped honouring — neither
+  is evidence about a netblock. Nothing new is observed and nothing new is
+  stored.
+* **An offer is not a ban.** A candidate changes nothing on the wire: the
+  operator's call — `POST /admin-api/blocks` with the CIDR — is what enforces
+  it, and the console button is that same call. Twenty honest visitors of one
+  provider and one farm inside one rented block produce the same number, and
+  only a human can tell them apart.
+* **The grouping is one allocation up from the key.** v4 groups to /24, the unit
+  most providers hand out; v6 groups to /48, because the streak key is already a
+  /64 and grouping at /64 would only repeat the key. Both are keys, because a
+  host that hands out /22s should be shown the block it can actually act on.
+* **A ban keyed on a wider block is not evidence about one netblock.** With
+  `ipv4KeyPrefixLength` below the netblock prefix, one row already claims more
+  than a /24, and counting it as one ban inside a /24 would invent a candidate.
+* **Reading the list is not news.** The scan that answers the surface raises no
+  alert, so refreshing a page cannot manufacture alert rows. The timer's scan
+  raises `netblock_candidate` — through the same durable alert table and push
+  queue as every other kind — at most once per block per six hours, and not at
+  all for a block the operator has already banned.
+* **A failed scan retires the offers.** The last answer is dropped rather than
+  repeated, and `/admin-api/state` says which of the three situations this is:
+  `netblockCandidateBans` (0 is off), `netblockCandidates`, `netblockLastScanAt`,
+  `netblockScanError`.
+
+```bash
+curl -s -H "X-Admin-Token: $TOKEN" 'http://edge:8080/admin-api/netblocks'
+# {"threshold":5,"prefixV4":24,"prefixV6":48,"scannedAt":"…","scanError":null,
+#  "scope":"this-edge","note":"candidates only: nothing here is banned …",
+#  "netblocks":[{"match":"203.0.113.0/24","prefix":24,"bans":11,
+#                "firstBanAt":"…","lastBanAt":"…",
+#                "sample":["203.0.113.10","203.0.113.11","203.0.113.12"],
+#                "alreadyBanned":false}]}
+```
+
+What it costs: one scan every five minutes over a table the edge already keeps,
+off the request path. Nothing on the request path changed — a candidate is read
+by a surface, not by a guard.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1082,6 +1143,15 @@ nobody is told about never fires at 3am either. With an endpoint configured the
 page says `pushed to <host>`, with how many landed, how many failed and how many
 are still owed; without one it says `not pushed anywhere: each row waits for someone to open this page`,
 so "no alerts" and "alerts go nowhere" stay two different sentences.
+It shows the netblocks the edge noticed (OPEN-67) — the blocks its own live
+engine bans point at, each with the count inside it, the span of those bans and a
+few of the keys, with one button that writes the range through the same block
+call the form above uses. A block the operator has already banned says
+`already banned` instead of offering again, the note under the table says plainly
+that a candidate is an offer and not a ban, and the summary carries
+`netblock offers N` apart from `ranges N` — what the edge is suggesting and what
+this edge is enforcing are two numbers, and mixing them would make a suggestion
+look like a decision.
 It shows what changed on this edge — the record of every deliberate config
 change (OPEN-64) as a table of when, section, action, target, the note somebody
 typed and the surface it came through, with the log's two bounds (`pruned after
@@ -1218,9 +1288,9 @@ On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
 alert-push queue, the config transfer, the second token, the startup refusals, the change
-log and that log on the console, and the operator's ranges: build 0 warnings /
-0 errors, unit **334/334**, integration **312/312 in 31 s**,
-console **105 assertions, 0 failed**, smoke **passed 137, failed 0**, and compose **285 passed,
+log and that log on the console, the operator's ranges and the netblock watch:
+build 0 warnings / 0 errors, unit **353/353**, integration **326/326 in 31 s**,
+console **114 assertions, 0 failed**, smoke **passed 149, failed 0**, and compose **293 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the

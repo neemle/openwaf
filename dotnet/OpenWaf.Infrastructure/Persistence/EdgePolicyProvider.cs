@@ -145,6 +145,9 @@ public sealed class EdgePolicyProvider
         if (Usable("ipv4KeyPrefixLength") && map.TryGetValue("ipv4KeyPrefixLength", out var p4) && int.TryParse(p4, out var p4v)) p = p with { Ipv4KeyPrefixLength = p4v };
         if (Usable("engineBlockStatus") && map.TryGetValue("engineBlockStatus", out var ebs) && int.TryParse(ebs, out var ebsv)) p = p with { EngineBlockStatus = ebsv };
         if (Usable("operatorBlockStatus") && map.TryGetValue("operatorBlockStatus", out var obs) && int.TryParse(obs, out var obsv)) p = p with { OperatorBlockStatus = obsv };
+        if (Usable("netblockCandidateBans") && map.TryGetValue("netblockCandidateBans", out var ncb) && int.TryParse(ncb, out var ncbv)) p = p with { NetblockCandidateBans = ncbv };
+        if (Usable("netblockPrefixV4") && map.TryGetValue("netblockPrefixV4", out var np4) && int.TryParse(np4, out var np4v)) p = p with { NetblockPrefixV4 = np4v };
+        if (Usable("netblockPrefixV6") && map.TryGetValue("netblockPrefixV6", out var np6) && int.TryParse(np6, out var np6v)) p = p with { NetblockPrefixV6 = np6v };
         if (map.TryGetValue("redirectTargets", out var rt) && !string.IsNullOrWhiteSpace(rt))
             p = p with { DefaultRedirectTargets = rt.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) };
 

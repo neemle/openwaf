@@ -1651,6 +1651,50 @@ check 'the range is removable by its name, so the volume stays clean' '404' \
   "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
        "$EDGE/admin-api/blocks?source=operator&key=$RANGE_NET" >/dev/null; \
      code -H "X-Forwarded-For: $RANGE_INSIDE" "$EDGE/anything")"
+echo '- the shipped edge notices a netblock behind its bans'
+# The watch (OPEN-67) on the deployed image: the edge groups its own live engine
+# bans into the block they sit under and offers that block, and taking the offer
+# is the same call as any other block. Aligned base chosen per run, so a row the
+# named volume kept from an earlier run cannot answer for this one.
+NET_BASE=$(( 192 + (RANDOM % 4) * 4 ))
+NET_A="203.0.113.$NET_BASE"
+NET_B="203.0.113.$(( NET_BASE + 1 ))"
+NET_FRESH="203.0.113.$(( NET_BASE + 2 ))"
+NET_RANGE="203.0.113.0/24"
+NET_ON_JSON="{\"streakThreshold\":2,\"netblockCandidateBans\":2}"
+NET_OFF_JSON="{\"streakThreshold\":10,\"netblockCandidateBans\":0}"
+NET_RANGE_JSON="{\"ip\":\"$NET_RANGE\",\"reason\":\"the netblock the shipped edge noticed\"}"
+check 'the watch threshold is a policy key on the shipped image' '2' \
+  "$(admin -X PUT -H 'Content-Type: application/json' --data-binary "$NET_ON_JSON" \
+      "$EDGE/admin-api/policy" | python3 -c 'import sys,json;print(json.load(sys.stdin)["netblockCandidateBans"])')"
+# The named volume outlives the run, and an engine ban an earlier scene wrote
+# inside this /24 would be counted by the watch as evidence. Clearing the
+# engine's list first is what makes the count below this scene's own.
+admin -X DELETE "$EDGE/admin-api/blocks?source=engine" >/dev/null
+for src in "$NET_A" "$NET_B"; do
+  code -H "X-Forwarded-For: $src" "$EDGE/anything" >/dev/null
+  code -H "X-Forwarded-For: $src" "$EDGE/anything" >/dev/null
+done
+check 'the shipped edge offers the block its bans sit inside' "$NET_RANGE" \
+  "$(admin "$EDGE/admin-api/netblocks" | python3 -c "import sys,json;print(next((n['match'] for n in json.load(sys.stdin)['netblocks'] if n['match']=='$NET_RANGE'), 'none'))")"
+check 'the offer counts only the bans inside that block' '2' \
+  "$(admin "$EDGE/admin-api/netblocks" | python3 -c "import sys,json;print(next(n['bans'] for n in json.load(sys.stdin)['netblocks'] if n['match']=='$NET_RANGE'))")"
+check 'an offer is not a ban: a fresh source inside it is served' '404' \
+  "$(code -H "X-Forwarded-For: $NET_FRESH" "$EDGE/anything")"
+check 'the shipped edge takes the offer with the block form' '204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$NET_RANGE_JSON" "$EDGE/admin-api/blocks")"
+check 'the taken range refuses a source the engine never saw' '301' \
+  "$(code -H "X-Forwarded-For: $NET_FRESH" "$EDGE/anything")"
+check 'the shipped state says what the watch is running on' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | python3 -c "import sys,json;d=json.load(sys.stdin);print('yes' if d.get('netblockCandidateBans')==2 and d.get('netblockPrefixV4')==24 and d.get('netblockScanError') is None else 'no')")"
+check 'the range and the bans that produced it are cleaned, so the volume stays clean' '404' \
+  "$(admin -X DELETE "$EDGE/admin-api/blocks?source=operator&key=$NET_RANGE" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/blocks?source=engine" >/dev/null; \
+     admin -X PUT -H 'Content-Type: application/json' --data-binary "$NET_OFF_JSON" \
+       "$EDGE/admin-api/policy" >/dev/null; \
+     code -H "X-Forwarded-For: $NET_FRESH" "$EDGE/anything")"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

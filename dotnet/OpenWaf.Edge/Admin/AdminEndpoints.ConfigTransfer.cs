@@ -114,7 +114,8 @@ internal static partial class AdminEndpoints
                     p.RefusalRange.ToString(), p.ServerErrorRange.ToString(), p.Geo.ToString(), p.TrustProxyHeaders,
                     p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
                     p.OperatorBlockStatus, p.DefaultRedirectTargets.ToArray(), p.Rate.ToString(),
-                    p.RateLimitPerWindow, p.RateWindow.TotalSeconds),
+                    p.RateLimitPerWindow, p.RateWindow.TotalSeconds,
+                    p.NetblockCandidateBans, p.NetblockPrefixV4, p.NetblockPrefixV6),
                 blocks = blockRows.Select(b => new ExportedBlock(b.SourceKey, b.Reason, b.RedirectTo, b.ExpiresAt))
                     .Concat(rangeRows.Select(b => new ExportedBlock(b.Match, b.Reason, b.RedirectTo, b.ExpiresAt))),
                 allow = allowRows.Select(a => new ExportedAllow(a.Match, a.Note, a.ExpiresAt)),
@@ -459,6 +460,12 @@ internal static partial class AdminEndpoints
         if (before.Rate != after.Rate) moved.Add($"rate {before.Rate}->{after.Rate}");
         if (before.RateLimitPerWindow != after.RateLimitPerWindow)
             moved.Add($"rateLimitPerWindow {before.RateLimitPerWindow}->{after.RateLimitPerWindow}");
+        if (before.NetblockCandidateBans != after.NetblockCandidateBans)
+            moved.Add($"netblockCandidateBans {before.NetblockCandidateBans}->{after.NetblockCandidateBans}");
+        if (before.NetblockPrefixV4 != after.NetblockPrefixV4)
+            moved.Add($"netblockPrefixV4 {before.NetblockPrefixV4}->{after.NetblockPrefixV4}");
+        if (before.NetblockPrefixV6 != after.NetblockPrefixV6)
+            moved.Add($"netblockPrefixV6 {before.NetblockPrefixV6}->{after.NetblockPrefixV6}");
         if (!before.DefaultRedirectTargets.SequenceEqual(after.DefaultRedirectTargets))
             moved.Add("redirectTargets changed");
         return moved.Count == 0 ? "no field changed" : string.Join(", ", moved);
@@ -527,6 +534,9 @@ internal static partial class AdminEndpoints
         if (req.DefaultRedirectTargets is { Length: > 0 }) overrides["redirectTargets"] = string.Join(',', req.DefaultRedirectTargets);
         if (req.RateLimitPerWindow is { } rateLimit) overrides["rateLimitPerWindow"] = rateLimit.ToString();
         if (req.RateWindowSeconds is { } rateWindow) overrides["rateWindowSeconds"] = rateWindow.ToString();
+        if (req.NetblockCandidateBans is { } netblockBans) overrides["netblockCandidateBans"] = netblockBans.ToString();
+        if (req.NetblockPrefixV4 is { } netblockV4) overrides["netblockPrefixV4"] = netblockV4.ToString();
+        if (req.NetblockPrefixV6 is { } netblockV6) overrides["netblockPrefixV6"] = netblockV6.ToString();
         return true;
     }
 }

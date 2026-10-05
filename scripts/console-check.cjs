@@ -410,6 +410,69 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       && rangeWire2.status === 404,
     `probe from ${RANGE_INSIDE} answered ${rangeWire2.status}`);
 
+  // --- the netblock watch (OPEN-67) -----------------------------------------
+  // The seed wrote two engine bans inside one /24 and set the watch threshold to
+  // two, so the offer asserted here is this run's and not a residue of the named
+  // volume. The point of the scene is the difference between an offer and a ban:
+  // the block is on the page, nothing is enforced, one button changes that, and
+  // the change is the same call the block form makes.
+  const NETBLOCK = process.env.SEED_NETBLOCK || '192.0.2.0/24';
+  const NET_FRESH = process.env.SEED_NETBLOCK_FRESH || '192.0.2.203';
+
+  const netRows = await cells('#netblocks tbody tr');
+  const offered = netRows.find((r) => (r[0] || '').startsWith(NETBLOCK));
+  check('the page offers the block the edge points at by its own bans',
+    !!offered, JSON.stringify(netRows.map((r) => r[0])));
+  check('the offer says how many bans sit inside that block',
+    !!offered && Number(offered[1]) >= 2, offered ? offered[1] : 'no row');
+  const netNote = (await page.textContent('#netblocknote')).replace(/\s+/g, ' ').trim();
+  check('the page says an offer is not a ban',
+    /nothing here is in force|a candidate is an offer, not a ban/.test(netNote), netNote);
+  const beforeTaken = await probe(NET_FRESH);
+  check('an address inside the offered block is still served',
+    beforeTaken.status === 404, `probe from ${NET_FRESH} answered ${beforeTaken.status}`);
+
+  await page.click(`#netblocks tbody button[data-act="banrange"][data-k="${NETBLOCK}"]`);
+  await page.waitForFunction((net) => [...document.querySelectorAll('#blocks tbody tr')]
+      .some((tr) => tr.children[0].textContent.startsWith(net) && /range/.test(tr.children[0].textContent)),
+    NETBLOCK, { timeout: 15000 }).catch(() => {});
+  const blocksAfterOffer = await cells('#blocks tbody tr');
+  check('one button writes the offered range through the same block form',
+    blocksAfterOffer.some((r) => r[0].startsWith(NETBLOCK) && /range/.test(r[0])
+      && /netblock the edge noticed/.test(r[2] || '')),
+    JSON.stringify(blocksAfterOffer.filter((r) => r[0].startsWith(NETBLOCK)).map((r) => [r[0], r[2]])));
+
+  const netRowsAfter = await cells('#netblocks tbody tr');
+  const offeredAfter = netRowsAfter.find((r) => (r[0] || '').startsWith(NETBLOCK));
+  check('the offer is then marked taken rather than repeated',
+    !!offeredAfter && /already banned/.test(offeredAfter.join(' ')), JSON.stringify(offeredAfter));
+
+  let takenWire = await probe(NET_FRESH);
+  for (let i = 0; i < 10 && takenWire.status === 404; i++) {
+    await new Promise((r) => setTimeout(r, 1000)); takenWire = await probe(NET_FRESH);
+  }
+  check('the range the page took is enforced on the wire for a source inside it',
+    takenWire.status === 301 || takenWire.status === 403,
+    `probe from ${NET_FRESH} answered ${takenWire.status}`);
+  const pillsAfterOffer = await page.$$eval('#summary .pill', (els) => els.map((e) => e.textContent.trim()));
+  check('the summary counts the offers apart from what is in force',
+    pillsAfterOffer.some((p) => /^netblock offers \d+$/.test(p)), JSON.stringify(pillsAfterOffer));
+
+  // Clean up: the range, and the engine bans that produced it, so the scenes
+  // after this one run on the stack they expect.
+  const adminDelete = async (path) => {
+    const r = await fetch(`${EDGE}${path}`, { method: 'DELETE', headers: { 'X-Admin-Token': TOKEN } });
+    await r.body.cancel();
+  };
+  await adminDelete(`/admin-api/blocks?source=operator&key=${encodeURIComponent(NETBLOCK)}`);
+  await adminDelete('/admin-api/blocks?source=engine');
+  let cleanedWire = await probe(NET_FRESH);
+  for (let i = 0; i < 10 && cleanedWire.status !== 404; i++) {
+    await new Promise((r) => setTimeout(r, 1000)); cleanedWire = await probe(NET_FRESH);
+  }
+  check('the range and the bans that produced it are cleaned, so the stack stays clean',
+    cleanedWire.status === 404, `probe from ${NET_FRESH} answered ${cleanedWire.status}`);
+
 
   await page.fill('#allowMatch', WRITE_CIDR);
   await page.fill('#allowNote', 'console gate: allow entry');

@@ -136,8 +136,13 @@ builder.Services.AddHostedService<EdgeStateWarmer>();
 // alone does not make the implementation resolvable.
 builder.Services.AddSingleton<ObservationWriter>();
 builder.Services.AddSingleton<RetentionWorker>();
+// The netblock watch (OPEN-67) is reachable as itself as well as hosted: the
+// admin surface reads its last scan, and the tests force a scan rather than
+// waiting five minutes for the timer.
+builder.Services.AddSingleton<NetblockWatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ObservationWriter>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<RetentionWorker>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<NetblockWatcher>());
 builder.Services.AddHostedService<PendingBanRetryWorker>();
 
 builder.Services.AddReverseProxy()

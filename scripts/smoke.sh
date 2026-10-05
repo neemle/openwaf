@@ -595,6 +595,67 @@ check 'and the range is removable by its name' 404 \
        "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$RANGE_NET" >/dev/null; \
      code -H "X-Forwarded-For: $RANGE_INSIDE" "$(from anything)")"
 
+echo '- the edge notices a netblock behind its bans'
+# The watch (OPEN-67): the edge groups its own live engine bans into the block
+# they sit under and offers that block to the operator. The bans are produced the
+# only way they can be produced — by traffic — and the ban window is widened for
+# the scene, because this edge runs a six-second sentence and a scan that arrives
+# after it would be reading rows that are no longer live.
+NET_A=203.0.113.201
+NET_B=203.0.113.202
+NET_FRESH=203.0.113.203
+NET_RANGE=203.0.113.0/24
+NET_ON_JSON='{"streakThreshold":2,"netblockCandidateBans":2,"banDurationMinutes":5}'
+NET_OFF_JSON='{"streakThreshold":3,"netblockCandidateBans":0,"banDurationMinutes":0.01}'
+NET_RANGE_JSON='{"ip":"203.0.113.0/24","reason":"the netblock the edge noticed"}'
+check 'the watch threshold is a policy key' 2 \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$NET_ON_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" \
+    | python3 -c 'import sys,json;print(json.load(sys.stdin)["netblockCandidateBans"])')"
+check 'a netblock prefix outside its bounds is refused by name' yes \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      -d '{"netblockPrefixV4":33}' "http://127.0.0.1:$EDGE_PORT/admin-api/policy" \
+    | grep -q 'netblockPrefixV4 must be 8..31' && echo yes || echo no)"
+for src in "$NET_A" "$NET_B"; do
+  code -H "X-Forwarded-For: $src" "$(from wp-admin)" >/dev/null
+  code -H "X-Forwarded-For: $src" "$(from wp-admin)" >/dev/null
+done
+check 'the two bans the edge wrote are inside one block' 2 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
+    | python3 -c "import sys,json;print(len([b for b in json.load(sys.stdin) if b['sourceKey'].startswith('203.0.113.2')]))")"
+check 'the edge offers that block as a range' "$NET_RANGE" \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/netblocks" \
+    | python3 -c "import sys,json;print(next(n['match'] for n in json.load(sys.stdin)['netblocks'] if n['match']=='$NET_RANGE'))")"
+check 'and it says how many bans sit inside it' 2 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/netblocks" \
+    | python3 -c "import sys,json;print(next(n['bans'] for n in json.load(sys.stdin)['netblocks'] if n['match']=='$NET_RANGE'))")"
+check 'an offer is not a ban: a fresh address inside it is served' 404 \
+  "$(code -H "X-Forwarded-For: $NET_FRESH" "$(from wp-admin)")"
+check 'the operator takes the offer with the same call as any other block' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$NET_RANGE_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'the offer is then marked taken rather than repeated' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/netblocks" \
+    | python3 -c "import sys,json;print('yes' if next(n['alreadyBanned'] for n in json.load(sys.stdin)['netblocks'] if n['match']=='$NET_RANGE') else 'no')")"
+check 'the taken range refuses a source the engine never saw' 301 \
+  "$(code -H "X-Forwarded-For: $NET_FRESH" "$(from wp-admin)")"
+check 'and it answers ahead of the engine ban it replaces' 301 \
+  "$(code -H "X-Forwarded-For: $NET_A" "$(from wp-admin)")"
+check 'the state says the watch ran and what it saw' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state" \
+    | python3 -c "import sys,json;d=json.load(sys.stdin);print('yes' if d['netblockCandidateBans']==2 and d['netblockPrefixV4']==24 and d['netblockScanError'] is None else 'no')")"
+# Clean up: the range, the bans that produced it, and the policy the rest of the
+# gate runs on.
+curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$NET_RANGE" >/dev/null
+curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" >/dev/null
+curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary "$NET_OFF_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null
+check 'the watch is off again and offers nothing' 0 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/netblocks" \
+    | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["netblocks"]))')"
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

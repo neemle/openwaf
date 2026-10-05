@@ -85,7 +85,10 @@ internal sealed record PolicyDto(
     int BanRetentionDays,
     string RateMode,
     int RateLimitPerWindow,
-    double RateWindowSeconds);
+    double RateWindowSeconds,
+    int NetblockCandidateBans,
+    int NetblockPrefixV4,
+    int NetblockPrefixV6);
 
 /// <summary>Every field is optional and null means "leave it alone" — a
 /// partial update is the only sane shape for a live policy knob.</summary>
@@ -106,7 +109,23 @@ internal sealed record PolicyUpdateRequest(
     string[]? DefaultRedirectTargets,
     string? RateMode,
     int? RateLimitPerWindow,
-    double? RateWindowSeconds);
+    double? RateWindowSeconds,
+    int? NetblockCandidateBans,
+    int? NetblockPrefixV4,
+    int? NetblockPrefixV6);
+
+/// <summary>A block the edge's own bans point at (OPEN-67), as the surface
+/// shows it. Nothing here is a decision: the row says how many live engine bans
+/// sit inside the block and whether the operator already banned it.</summary>
+internal sealed record NetblockDto(
+    /// <summary>The block, in the CIDR spelling the block form takes.</summary>
+    string Match,
+    int Prefix,
+    int Bans,
+    DateTimeOffset FirstBanAt,
+    DateTimeOffset LastBanAt,
+    IReadOnlyList<string> Sample,
+    bool AlreadyBanned);
 
 /// <summary>One source's live volume window, as the limiter is counting it
 /// right now (OPEN-56).</summary>

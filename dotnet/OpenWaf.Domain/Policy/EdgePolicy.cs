@@ -94,6 +94,26 @@ public sealed record EdgePolicy
     /// readable.</summary>
     public int ChangeLogMaxRows { get; init; } = 5000;
 
+    /// <summary>How many live engine bans inside one block make that block worth
+    /// showing the operator as a range they could ban instead (OPEN-67). 0 turns
+    /// the watch off, and 0 is the honest way to say off: a threshold no edge
+    /// will ever reach is the same switch thrown with arithmetic while the
+    /// surface still answers. Nothing is banned by this number — it decides only
+    /// what is offered, and the operator decides the rest.</summary>
+    public int NetblockCandidateBans { get; init; } = 5;
+
+    /// <summary>The block a v4 ban is grouped into while looking for a
+    /// candidate. /24 is the allocation unit most providers hand out, so it is
+    /// the block an operator can act on with one row; a deployment whose host
+    /// hands out a /22 writes a smaller number and sees the bigger block.</summary>
+    public int NetblockPrefixV4 { get; init; } = 24;
+
+    /// <summary>The same for v6. The streak key is already a /64, so a candidate
+    /// at /64 would only ever repeat the key the ban is stored under; /48 is the
+    /// allocation one size up, which is where a rotating v6 farm first looks
+    /// like one thing rather than sixty-four rows.</summary>
+    public int NetblockPrefixV6 { get; init; } = 48;
+
     public GeoMode Geo { get; init; } = GeoMode.Off;
 
     /// <summary>Whether X-Forwarded-For / CF-Connecting-IP may define the

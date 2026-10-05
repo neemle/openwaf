@@ -120,6 +120,10 @@ internal static class AdminConsole
 <div id="blocknote" class="muted"></div>
 <div class="scroll"><table id="blocks"><thead><tr><th>source</th><th>provenance</th><th>reason</th><th>live until</th><th class="num">last</th><th></th></tr></thead><tbody></tbody></table></div>
 
+<h2>Netblocks the edge noticed</h2>
+<div id="netblocknote" class="muted"></div>
+<div class="scroll"><table id="netblocks"><thead><tr><th>block</th><th class="num">bans inside</th><th>oldest ban</th><th>newest ban</th><th>some of those bans</th><th></th></tr></thead><tbody></tbody></table></div>
+
 <h2>Allow entries</h2>
 <div id="allownote" class="muted"></div>
 <div class="scroll"><table id="allow"><thead><tr><th>match</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
@@ -257,7 +261,7 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, alertsRes, geoRes, changesRes] = await Promise.all([
+    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, alertsRes, geoRes, changesRes, netblocksRes] = await Promise.all([
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       apiRaw(withSrc('/admin-api/observations?limit=25')),
       apiRaw(withSrc('/admin-api/streaks')),
@@ -266,7 +270,8 @@ async function load() {
       apiRaw('/admin-api/rules?live=false&limit=500'), apiRaw('/admin-api/rate?limit=25'),
       apiRaw('/admin-api/alerts?limit=25'),
       apiRaw('/admin-api/geo'),
-      apiRaw('/admin-api/changes?limit=25')
+      apiRaw('/admin-api/changes?limit=25'),
+      apiRaw('/admin-api/netblocks')
     ]);
     // The core read decides whether there is anything to draw. When the admin
     // surface is switched off the edge says so in the body — "admin api
@@ -282,7 +287,7 @@ async function load() {
     const alerts = alertsRes.body;
     const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
       allow = allowRes.body, pathRules = pathRulesRes.body, rate = rateRes.body, geo = geoRes.body,
-      changes = changesRes.body;
+      changes = changesRes.body, netblocks = netblocksRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
@@ -369,6 +374,11 @@ async function load() {
       // thousand addresses, so a single number mixing the two answers neither
       // "how many decisions did I write" nor "how wide are they".
       '<span class="pill">ranges ' + esc(state.operatorRanges) + '</span> ' +
+      // What the watch is offering (OPEN-67), counted apart from what is in
+      // force: an offer bans nobody, and a number that mixed the two would make
+      // "the edge noticed a /24" look like "the edge banned a /24".
+      '<span class="pill">netblock offers '
+        + esc(((netblocks && netblocks.netblocks) || []).length) + '</span> ' +
       // Live exemptions, not rows: the pill used to count rows, which is how a
       // page could say "allow entries 1" about an exemption the edge had
       // already stopped honouring.
@@ -398,6 +408,28 @@ async function load() {
       { v: (b.lastStatusCode || '') + ' ' + (b.lastPath || ''), n: true },
       { h: '<button data-act="delblock" data-k="' + esc(b.sourceKey) + '">delete</button>' }
     ])).join('') || row([{ v: 'none' }]);
+    // The watch (OPEN-67): the edge's own live engine bans, grouped into the
+    // block they all sit under. Nothing in this table is in force - it is an
+    // offer, and the button is the same call the block form makes, so the
+    // decision to ban a netblock stays a decision.
+    el('netblocks').tBodies[0].innerHTML = ((netblocks && netblocks.netblocks) || []).map((n) => row([
+      { v: n.match },
+      { v: n.bans, n: true },
+      { v: (n.firstBanAt || '').slice(0, 16).replace('T', ' ') },
+      { v: (n.lastBanAt || '').slice(0, 16).replace('T', ' ') },
+      { v: (n.sample || []).join(', ') },
+      n.alreadyBanned
+        ? { h: '<span class="muted">already banned</span>' }
+        : { h: '<button data-act="banrange" data-k="' + esc(n.match) + '" data-n="' + esc(n.bans) + '">ban this range</button>' }
+    ])).join('') || row([{ v: 'none' }]);
+    el('netblocknote').textContent = netblocks && netblocks.scanError
+      ? 'the last scan failed: ' + netblocks.scanError + ' - nothing is offered, and the last answer was dropped rather than repeated'
+      : Number(netblocks.threshold) <= 0
+        ? 'the watch is off (netblockCandidateBans = 0): the edge groups nothing and offers nothing'
+        : (((netblocks && netblocks.netblocks) || []).length === 0
+          ? 'no block holds ' + netblocks.threshold + ' live engine bans yet - a candidate is an offer, not a ban'
+          : ((netblocks.netblocks || []).length) + ' block(s) hold ' + netblocks.threshold
+            + '+ live engine bans - banning one replaces those rows with one range, and nothing here is in force until you do');
     // The row is not the answer. An allow entry with an expiry stops being
     // obeyed the moment it ages — measured on the shipped image: the exempted
     // address went 502 (through) at 03:58:20 and back to 301 (blocked) at
@@ -708,6 +740,16 @@ document.addEventListener('click', async (e) => {
     if (b.dataset.act === 'delblock') {
       const r = await apiRaw('/admin-api/blocks?key=' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
       if (!failed(r)) done('deleted ' + (r.body && r.body.deleted !== undefined ? r.body.deleted : '?') + ' block(s)');
+    } else if (b.dataset.act === 'banrange') {
+      // The same POST the block form sends. The console does not get a second,
+      // softer way to write a range, because then it would have a second set of
+      // rules about what a range means.
+      // postJson, not a bare POST: the edge refuses a body it cannot name a
+      // content type for, and the console gate caught this on the first run —
+      // the button wrote nothing and the page looked idle rather than wrong.
+      if (await postJson('/admin-api/blocks', {
+        ip: b.dataset.k, reason: 'netblock the edge noticed: ' + (b.dataset.n || 'several') + ' live engine bans inside it' }))
+        done('banned the range ' + b.dataset.k);
     } else if (b.dataset.act === 'delallow') {
       const r = await apiRaw('/admin-api/allow/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
       if (!failed(r)) done('allow entry removed');

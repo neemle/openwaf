@@ -67,6 +67,16 @@ internal sealed class EdgePolicyOptions
     public int ChangeRetentionDays { get; set; } = 30;
     public int ChangeLogMaxRows { get; set; } = 5000;
 
+    // The netblock watch (OPEN-67): how many live engine bans inside one block
+    // make that block worth offering the operator as a range, and how big the
+    // block is that they are grouped into. 0 bans is off and is a value, not a
+    // mistake — the watch only ever suggests. Out of range refuses startup like
+    // every other key here: a deployment that wrote 33 meant something, and
+    // reading it as 24 would be this build inventing a network nobody asked for.
+    public int NetblockCandidateBans { get; set; } = 5;
+    public int NetblockPrefixV4 { get; set; } = 24;
+    public int NetblockPrefixV6 { get; set; } = 48;
+
     public const int RetentionDaysFloor = 1;
     public const int RetentionDaysCeiling = 365;
     public const int ChangeLogRowsFloor = 100;
@@ -97,7 +107,10 @@ internal sealed class EdgePolicyOptions
         ObservationRetention = RetentionDays(ObservationRetentionDays, "OpenWaf:Policy:ObservationRetentionDays"),
         BanRetention = RetentionDays(BanRetentionDays, "OpenWaf:Policy:BanRetentionDays"),
         ChangeRetention = RetentionDays(ChangeRetentionDays, "OpenWaf:Policy:ChangeRetentionDays"),
-        ChangeLogMaxRows = ChangeLogRows(ChangeLogMaxRows, "OpenWaf:Policy:ChangeLogMaxRows")
+        ChangeLogMaxRows = ChangeLogRows(ChangeLogMaxRows, "OpenWaf:Policy:ChangeLogMaxRows"),
+        NetblockCandidateBans = NetblockBans(NetblockCandidateBans, "OpenWaf:Policy:NetblockCandidateBans"),
+        NetblockPrefixV4 = NetblockPrefixV4Value(NetblockPrefixV4, "OpenWaf:Policy:NetblockPrefixV4"),
+        NetblockPrefixV6 = NetblockPrefixV6Value(NetblockPrefixV6, "OpenWaf:Policy:NetblockPrefixV6")
     };
 
     private static int RateWindowLimit(int v)
@@ -137,6 +150,32 @@ internal sealed class EdgePolicyOptions
                 $"{configKey} must be a whole number of rows between {ChangeLogRowsFloor} and "
                 + $"{ChangeLogRowsCeiling}; got {rows}");
         return rows;
+    }
+
+    /// <summary>0 is off and is honoured as such; anything outside the bound is
+    /// a deployment mistake named at startup.</summary>
+    private static int NetblockBans(int v, string configKey)
+    {
+        if (!PolicyBounds.NetblockCandidateBansOk(v))
+            throw new InvalidOperationException(
+                $"{configKey} must be {PolicyBounds.RangeOf("netblockCandidateBans")}; got {v}");
+        return v;
+    }
+
+    private static int NetblockPrefixV4Value(int v, string configKey)
+    {
+        if (!PolicyBounds.NetblockPrefixV4Ok(v))
+            throw new InvalidOperationException(
+                $"{configKey} must be {PolicyBounds.RangeOf("netblockPrefixV4")}; got {v}");
+        return v;
+    }
+
+    private static int NetblockPrefixV6Value(int v, string configKey)
+    {
+        if (!PolicyBounds.NetblockPrefixV6Ok(v))
+            throw new InvalidOperationException(
+                $"{configKey} must be {PolicyBounds.RangeOf("netblockPrefixV6")}; got {v}");
+        return v;
     }
 
     /// <summary>Accepts both <c>00:05:00</c> and a bare number of minutes.</summary>

@@ -77,6 +77,25 @@ public static class PolicyBounds
     /// <summary>The one non-4xx the operator block may answer, because 301 is
     /// the reference behaviour: a redirect to a honey-pot target. Any other
     /// 3xx would be a redirect with no Location, which is not a redirect.</summary>
+    /// <summary>How many live engine bans inside one block make it a candidate
+    /// the operator is shown (OPEN-67). 0 is off, and it is a value rather than
+    /// a mistake: the watch only ever suggests, so an operator who does not want
+    /// suggestions can say so. The ceiling is the streak threshold's argument —
+    /// a number no edge will reach is the watch switched off by arithmetic, with
+    /// the surface still answering as if it were on.</summary>
+    public const int NetblockCandidateBansMin = 0, NetblockCandidateBansMax = 1000;
+
+    /// <summary>The block a candidate is written as. The v4 floor is /8 because
+    /// below that a "block" is most of the address space, and banning that is a
+    /// shutdown dressed as a range — the same reason the block form itself
+    /// refuses 0.0.0.0/0. The ceiling is /31 because a single address is an
+    /// address, and the block list already has a row shape for that.</summary>
+    public const int NetblockPrefixV4Min = 8, NetblockPrefixV4Max = 31;
+
+    /// <summary>v6 keeps the same shape: /29 is about the smallest allocation a
+    /// registry hands out, and /127 is one address again.</summary>
+    public const int NetblockPrefixV6Min = 29, NetblockPrefixV6Max = 127;
+
     public const int OperatorRedirectStatus = 301;
 
     /// <summary>A status the HTTP/1.1 wire format can carry. Kestrel accepts
@@ -98,6 +117,9 @@ public static class PolicyBounds
     public static bool Ipv6KeyPrefixLengthOk(int v) => v is >= Ipv6KeyPrefixLengthMin and <= Ipv6KeyPrefixLengthMax;
     public static bool RateLimitPerWindowOk(int v) => v is >= RateLimitPerWindowMin and <= RateLimitPerWindowMax;
     public static bool RateWindowSecondsOk(double v) => v is >= RateWindowSecondsMin and <= RateWindowSecondsMax;
+    public static bool NetblockCandidateBansOk(int v) => v is >= NetblockCandidateBansMin and <= NetblockCandidateBansMax;
+    public static bool NetblockPrefixV4Ok(int v) => v is >= NetblockPrefixV4Min and <= NetblockPrefixV4Max;
+    public static bool NetblockPrefixV6Ok(int v) => v is >= NetblockPrefixV6Min and <= NetblockPrefixV6Max;
 
     public static bool EngineBlockStatusOk(int v) => v is >= BlockStatusMin and <= BlockStatusMax;
     public static bool OperatorBlockStatusOk(int v) =>
@@ -116,6 +138,9 @@ public static class PolicyBounds
         "engineBlockStatus" => $"{BlockStatusMin}..{BlockStatusMax}",
         "rateLimitPerWindow" => $"{RateLimitPerWindowMin}..{RateLimitPerWindowMax}",
         "rateWindowSeconds" => $"{RateWindowSecondsMin}..{RateWindowSecondsMax}",
+        "netblockCandidateBans" => $"{NetblockCandidateBansMin}..{NetblockCandidateBansMax}",
+        "netblockPrefixV4" => $"{NetblockPrefixV4Min}..{NetblockPrefixV4Max}",
+        "netblockPrefixV6" => $"{NetblockPrefixV6Min}..{NetblockPrefixV6Max}",
 
         "operatorBlockStatus" => $"{OperatorRedirectStatus} or {BlockStatusMin}..{BlockStatusMax}",
         "refusalRange" or "serverErrorRange" =>
@@ -136,6 +161,9 @@ public static class PolicyBounds
         "engineBlockStatus" => int.TryParse(value, out var v) && EngineBlockStatusOk(v),
         "rateLimitPerWindow" => int.TryParse(value, out var v) && RateLimitPerWindowOk(v),
         "rateWindowSeconds" => double.TryParse(value, out var v) && RateWindowSecondsOk(v),
+        "netblockCandidateBans" => int.TryParse(value, out var v) && NetblockCandidateBansOk(v),
+        "netblockPrefixV4" => int.TryParse(value, out var v) && NetblockPrefixV4Ok(v),
+        "netblockPrefixV6" => int.TryParse(value, out var v) && NetblockPrefixV6Ok(v),
 
         "operatorBlockStatus" => int.TryParse(value, out var v) && OperatorBlockStatusOk(v),
         "refusalRange" or "serverErrorRange" => StatusRange.TryParse(value, out var r)
