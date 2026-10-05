@@ -881,6 +881,10 @@ note = t.Note
             rateLimitPerWindow = state.Current.Policy.RateLimitPerWindow,
             rateWindowSeconds = state.Current.Policy.RateWindow.TotalSeconds,
             rateTrackedSources = rateTracker.TrackedCount,
+            // The change log's two bounds, printed on the table they apply to
+            // (OPEN-64), the same way the retention windows sit on theirs.
+            changeRetentionDays = (int)state.Current.Policy.ChangeRetention.TotalDays,
+            changeLogMaxRows = state.Current.Policy.ChangeLogMaxRows,
             observationRetentionDays = (int)state.Current.Policy.ObservationRetention.TotalDays,
             banRetentionDays = (int)state.Current.Policy.BanRetention.TotalDays,
             mode = state.Current.Policy.Mode.ToString()

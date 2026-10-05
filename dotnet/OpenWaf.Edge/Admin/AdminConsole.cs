@@ -149,6 +149,10 @@ internal static class AdminConsole
 <div id="alertnote" class="muted"></div>
 <div class="scroll"><table id="alerts"><thead><tr><th>kind</th><th>source</th><th class="num">count</th><th class="num">last</th><th>when</th></tr></thead><tbody></tbody></table></div>
 
+<h2>What changed on this edge</h2>
+<div id="changenote" class="muted"></div>
+<div class="scroll"><table id="changes"><thead><tr><th>when</th><th>section</th><th>action</th><th>target</th><th>detail</th><th>surface</th></tr></thead><tbody></tbody></table></div>
+
 <h2>Countries seen</h2>
 <div id="countrysum" class="muted"></div>
 <div class="scroll"><table id="countries"><thead><tr><th>code</th><th class="num">sources</th><th class="num">refusals</th><th>refusals vs the busiest</th><th>rule</th><th></th></tr></thead><tbody></tbody></table></div>
@@ -253,7 +257,7 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, alertsRes, geoRes] = await Promise.all([
+    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, alertsRes, geoRes, changesRes] = await Promise.all([
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       apiRaw(withSrc('/admin-api/observations?limit=25')),
       apiRaw(withSrc('/admin-api/streaks')),
@@ -261,7 +265,8 @@ async function load() {
       apiRaw('/admin-api/allow?live=false&limit=500'),
       apiRaw('/admin-api/rules?live=false&limit=500'), apiRaw('/admin-api/rate?limit=25'),
       apiRaw('/admin-api/alerts?limit=25'),
-      apiRaw('/admin-api/geo')
+      apiRaw('/admin-api/geo'),
+      apiRaw('/admin-api/changes?limit=25')
     ]);
     // The core read decides whether there is anything to draw. When the admin
     // surface is switched off the edge says so in the body — "admin api
@@ -276,7 +281,8 @@ async function load() {
     const obs = obsRes.body;
     const alerts = alertsRes.body;
     const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
-      allow = allowRes.body, pathRules = pathRulesRes.body, rate = rateRes.body, geo = geoRes.body;
+      allow = allowRes.body, pathRules = pathRulesRes.body, rate = rateRes.body, geo = geoRes.body,
+      changes = changesRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
@@ -324,6 +330,12 @@ async function load() {
         + ' (' + esc(state.alertsLost) + ' lost)');
     if (Number(state.retentionPruneFailures) > 0)
       writeProblems.push('retention not running \u00d7' + esc(state.retentionPruneFailures));
+    // The change log is the one table whose failure does not change what the
+    // edge enforces, so it would be invisible if it were not said here: the
+    // config changed, the record of it did not land (OPEN-64).
+    if (Number(state.changeWriteFailures) > 0)
+      writeProblems.push('change records not written \u00d7' + esc(state.changeWriteFailures)
+        + ' (' + esc(state.changesNotWritten) + ' changes unrecorded)');
     el('summary').innerHTML =
       '<span class="pill">mode ' + esc(state.mode) + '</span> ' +
       // The age against the bound it is measured against was half the story, and
@@ -493,6 +505,26 @@ async function load() {
     const busiest = seen.reduce((m, c) => Math.max(m, c.refusals || 0), 0);
     const totalSources = seen.reduce((t, c) => t + (c.sources || 0), 0);
     const totalRefusals = seen.reduce((t, c) => t + (c.refusals || 0), 0);
+    // The record of deliberate changes (OPEN-64). The surface column is the
+    // honest one: the edge has one admin token, so it says which surface wrote,
+    // not which person.
+    el('changes').tBodies[0].innerHTML = (changes || []).map((c) => row([
+      { v: (c.at || '').replace('T', ' ').slice(0, 19) },
+      { v: c.section },
+      { v: c.action },
+      { v: c.target },
+      { v: c.detail || '' },
+      { v: c.actor }
+    ])).join('') || row([{ v: 'nothing recorded yet - every operator write from now on leaves a row here' }]);
+    el('changenote').textContent = Number(changesRes.total) === 0
+      ? 'no config changes recorded. engine bans are not here: they are not decisions.'
+      : (changesRes.truncated
+          ? 'newest ' + changes.length + ' of ' + changesRes.total + ' records - engine bans are not here, they are not decisions'
+          : changesRes.total + ' ' + plural(Number(changesRes.total), 'record') + ' - engine bans are not here, they are not decisions');
+    if (state.changeRetentionDays != null)
+      el('changenote').textContent += ' - pruned after ' + state.changeRetentionDays + 'd or '
+        + state.changeLogMaxRows + ' rows, whichever comes first';
+
     el('countrysum').textContent = seen.length
       ? seen.length + ' ' + plural(seen.length, 'country') + ', '
         + totalSources + ' ' + plural(totalSources, 'source') + ', '

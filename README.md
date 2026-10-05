@@ -973,6 +973,11 @@ it is a read.
 curl -H "X-Admin-Token: $TOKEN" 'http://edge:8080/admin-api/changes?section=block&limit=5'
 ```
 
+The console shows the same rows under **What changed on this edge** — when,
+section, action, target, the operator's own note, and the surface — newest first,
+newest 25 of the total, with the two retention bounds printed under the table
+they govern. A block row and the record of why it was written are on one screen.
+
 One row per deliberate change: a block, exemption, path rule or country decision
 added, changed or removed; a policy update; a config import. A policy record says
 what moved (`mode Enforce->Off, streakThreshold 3->4`) rather than only that
@@ -1036,7 +1041,7 @@ policy not re-read from storage ×14`. A second pill carries the write side and 
 present in the clean case too — `durable writes ok`, or
 `durable writes bans not written ×2 (2 not enforced) · observations not
 persisted ×3 (4 rows lost) · alerts not persisted ×2 (2 lost) · retention not
-running ×1` — because a pill that only appears when something is wrong makes
+running ×1 · change records not written ×1 (1 changes unrecorded)` — because a pill that only appears when something is wrong makes
 "no alerts" and "alerts are not being written" look identical from the
 operator's chair, and because the ban case has to read differently: those two
 bans are not merely unrecorded, they are not in force anywhere.
@@ -1053,6 +1058,12 @@ nobody is told about never fires at 3am either. With an endpoint configured the
 page says `pushed to <host>`, with how many landed, how many failed and how many
 are still owed; without one it says `not pushed anywhere: each row waits for someone to open this page`,
 so "no alerts" and "alerts go nowhere" stay two different sentences.
+It shows what changed on this edge — the record of every deliberate config
+change (OPEN-64) as a table of when, section, action, target, the note somebody
+typed and the surface it came through, with the log's two bounds (`pruned after
+30d or 5000 rows, whichever comes first`) printed under it and the reason engine
+bans are absent said in the same line. The surface column is the honest one: the
+edge has one admin token, so it names `operator` or `import`, never a person.
 It decides nothing: every control on it is one call to the API above. It is on
 the always-pass list, so an operator who is themselves blocked can still reach
 the page that clears it, and it is never observed, so fumbling it cannot build a
@@ -1182,9 +1193,10 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
-alert-push queue, the config transfer, the second token, the startup refusals and the change
-log on it: build 0 warnings / 0 errors, unit **313/313**, integration **298/298 in 23 s**,
-console **90 assertions, 0 failed**, smoke **passed 127, failed 0**, and compose **278 passed,
+alert-push queue, the config transfer, the second token, the startup refusals, the change
+log and that log on the console: build 0 warnings / 0 errors, unit **313/313**,
+integration **298/298 in 34 s**,
+console **98 assertions, 0 failed**, smoke **passed 127, failed 0**, and compose **278 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
