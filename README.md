@@ -267,6 +267,7 @@ process registers:
 | `OpenWaf:Alerts:WebhookTimeoutSeconds` | `5` | how long one push may take. 1–60 whole seconds; anything else aborts startup naming the key, as the other startup-parsed bounds do — a 0-second timeout drops every push and a 600-second one parks a queue worker on an endpoint that is not answering, and neither is what the operator typed. |
 | `OpenWaf:Alerts:MaxPushAttempts` (OPEN-60) | `6` | how many attempts one delivery gets before the edge stops asking. 1–20 whole attempts; anything else aborts startup naming the key. Against an endpoint that refuses, the default spends its last attempt a little over three minutes in (30 s, 60 s, 120 s, 240 s, 480 s — each step capped at 30 min) and then records the row as given up: `alertPushGivenUp` counts those rows and `alertPushLastError` says why in the sentence the row carries (`gave up after 6 attempts: the endpoint answered 500`). A row that has given up is never retried, and the alert row behind it is untouched — what is lost is the telling, not the record. |
 | `OpenWaf:Alerts:PushRetrySeconds` | `30` | the base of the backoff between attempts: attempt *n* waits `base × 2^(n−1)`, capped at 30 minutes per step, because exponential growth from a 30-second base reaches a day in eight steps and a day is not a retry interval for a page meant to fire at 03:00. 1–3600 whole seconds, same startup refusal — a 0-second interval against a dead endpoint is a busy loop. |
+| `OpenWaf:Admin:ReadOnlyToken` (OPEN-62) | empty | a second token that can read every operator surface and change none of it. Unset means the level does not exist and the admin token is the only one there is. The level is decided by the request method — GET, HEAD and OPTIONS read, everything else writes — so a write endpoint added later is behind the rule without anyone remembering to mark it, and forgetting fails closed. `GET /admin-api/export` is the one read deliberately held to the admin token, because the document is a capability. A value equal to the admin token (compared after trimming, because env files add newlines) aborts startup naming both keys and never the secret, and it exits 1 rather than throwing: measured on the shipped image, an unhandled exception there printed the reason and then spun at 100% CPU with the container "Up (unhealthy)" forever, which is a failure no supervisor can see. |
 
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
@@ -907,6 +908,47 @@ What the transfer does **not** do is the part worth reading:
 After an import the guard enforces it on the next request — the snapshot is
 invalidated, as it is for every other mutation.
 
+### A second token that can look but not change
+
+There is one admin secret, and until now it meant one thing: whatever could read
+`/admin-api/state` could also delete every block and rewrite the policy. So a
+Prometheus scrape held a key that can lift a ban, a second operator checking
+"why was this visitor refused" held a key that can change what the edge enforces,
+and `GET /admin-api/export` put a whole edge's config behind the same single
+request.
+
+```bash
+OPENWAF_READ_ONLY_TOKEN=dashboard-key docker compose up -d
+curl -H "X-Admin-Token: $DASHBOARD_KEY" http://edge:8080/admin-api/state   # 200
+curl -X POST -H "X-Admin-Token: $DASHBOARD_KEY" \
+     -H 'Content-Type: application/json' -d '{"ip":"203.0.113.9"}' \
+     http://edge:8080/admin-api/blocks                                    # 403
+```
+
+The rulings, in the order they matter:
+
+* **403, not 401.** A known token without the right is a different sentence from
+  an unknown one, and collapsing them sends an operator debugging a failing script
+  to check the secret when what is wrong is the endpoint it was sent to. The body
+  names the key that would grant the write.
+* **The line is drawn by the method, not by a flag per endpoint.** GET, HEAD and
+  OPTIONS are reads; everything else is a write. A write endpoint added tomorrow
+  is behind the rule the moment it is written. A per-endpoint flag would fail the
+  other way — one forgotten flag and the write is open.
+* **`GET /admin-api/export` needs the admin token.** It is a read, and it is still
+  the whole config: every block, exemption, path rule, country decision and the
+  policy that bounds them. The token meant for a dashboard and a second pair of
+  eyes is exactly the one that must not be able to lift it, so this one read is
+  held to the admin token while every other read is not.
+* **A read-only token sees exactly what the admin token sees.** Read-only is about
+  what a token may do, not about showing a weaker view; two people comparing
+  answers must not get different answers because of who asked.
+* **A read-only token equal to the admin token aborts startup.** A security
+  promise that is false is worse than no promise, and the refusal names both keys
+  without ever printing the secret. `/admin-api/state` answers
+  `readOnlyTokenConfigured`, so an operator can check from outside that the key
+  they wrote took effect instead of guessing from a 401.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1090,9 +1132,9 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
-alert-push queue and the config transfer on it: build 0 warnings / 0 errors, unit **285/285**,
-integration **257/257 in 20 s**, console **90 assertions, 0 failed**, smoke **passed 82,
-failed 0**, and compose **243 passed, 0 failed** against the built image at
+alert-push queue, the config transfer and the second token on it: build 0 warnings / 0 errors,
+unit **307/307**, integration **286/286 in 26 s**, console **90 assertions, 0 failed**, smoke
+**passed 105, failed 0**, and compose **261 passed, 0 failed** against the built image at
 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
@@ -1287,7 +1329,9 @@ Stated, because a defence that hides its failure modes is not a defence.
   it does not restore what an edge knows, and it is only as secret as the admin
   token that reads it. Import is additive for the same reason: a document that
   could delete rows the operator never wrote would make a leak of the file worse
-  than a leak of the file already is.
+  than a leak of the file already is. It is also why the read-only token (OPEN-62)
+  is refused on `/export` with a 403: the one surface where "can read" and "can
+  take" are the same act is held to the admin token.
 * **The push queue is durable; the delivery is still not guaranteed.** What is owed
   is a row in `alert_pushes`, so a restart picks it up and two edges over one
   database claim a row before sending it — but the bound is attempts, not time.

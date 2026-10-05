@@ -1,9 +1,11 @@
 using Microsoft.AspNetCore.Http;
+using OpenWaf.Domain.Security;
 
 namespace OpenWaf.Edge.Admin;
 
 /// <summary>
-/// The one token check the operator's surfaces share (OPEN-58).
+/// The one token check the operator's surfaces share (OPEN-58), now with two
+/// levels of power (OPEN-62).
 ///
 /// It used to live inline on the admin API group. It is a type now because the
 /// metrics endpoint needs the same rule and a second copy of an auth check is
@@ -11,10 +13,18 @@ namespace OpenWaf.Edge.Admin;
 /// admin surface was already carrying a decision about the query string that a
 /// second implementation would not have known about.
 ///
-/// The rule itself is unchanged and the reasoning is unchanged — no token
-/// configured means the surface is closed rather than open without auth, and
-/// the query string is accepted but named out loud, because a URL is the part
-/// of a request that access logs, proxies and browser histories keep.
+/// What is new is that knowing a token is no longer one answer. The admin token
+/// reads and writes; the read-only token reads. Which of the two a request
+/// needs is decided by the method — see <see cref="AdminTokenPolicy.IsRead"/> —
+/// so a write endpoint added tomorrow is behind this rule without anyone
+/// remembering to mark it. The secret comparison itself moved to
+/// <see cref="AdminTokenPolicy"/> so there is exactly one place in the build
+/// where a token is compared to a configured token.
+///
+/// Unchanged: no token configured means the surface is closed rather than open
+/// without auth, and the query string is accepted but named out loud, because a
+/// URL is the part of a request that access logs, proxies and browser histories
+/// keep.
 /// </summary>
 internal static class AdminAuth
 {
@@ -22,16 +32,21 @@ internal static class AdminAuth
     /// tolerated, not recommended, and the warning says so.</summary>
     public const string Header = "X-Admin-Token";
 
+    /// <summary>Where the level decided for this request is parked, so an
+    /// endpoint-level filter can ask what the group filter already settled
+    /// without comparing the secret a second time.</summary>
+    private const string LevelItem = "openwaf:admin-token-level";
+
     /// <summary>The shape <c>AddEndpointFilter</c> takes. Named as a Func rather
     /// than as <c>EndpointFilterDelegate</c> because that delegate type is the
     /// inner link of the chain, not the thing the registration accepts — the
     /// two have different arities, and the compiler only figures that out for a
     /// lambda written inline at the call site.</summary>
     public static Func<EndpointFilterInvocationContext, EndpointFilterDelegate, ValueTask<object?>> Require(
-        string? adminToken, string disabledMessage)
+        string? adminToken, string? readOnlyToken, string disabledMessage)
         => async (filterCtx, next) =>
         {
-            if (string.IsNullOrWhiteSpace(adminToken))
+            if (!AdminTokenPolicy.IsConfigured(adminToken))
                 return Results.NotFound(new { error = disabledMessage });
 
             var req = filterCtx.HttpContext.Request;
@@ -43,7 +58,8 @@ internal static class AdminAuth
                 viaQuery = !string.IsNullOrWhiteSpace(provided);
             }
 
-            if (!FixedTimeEquals(provided, adminToken)) return Results.Unauthorized();
+            var level = AdminTokenPolicy.LevelOf(provided, adminToken, readOnlyToken);
+            if (level == AdminTokenLevel.None) return Results.Unauthorized();
 
             // The query string is accepted for one reason: an operator typing
             // curl at a keyboard does it without thinking, and refusing them is
@@ -58,7 +74,9 @@ internal static class AdminAuth
             // the token at the shipped level and 2 at Information ("Request
             // starting" and "Request finished"), and a header request leaves 0
             // at either. So the request is served and the moment it happens is
-            // named, without ever repeating the secret.
+            // named, without ever repeating the secret. It applies to the
+            // read-only token exactly as it applies to the admin one: a weaker
+            // token is still a token.
             if (viaQuery)
             {
                 filterCtx.HttpContext.RequestServices
@@ -71,16 +89,36 @@ internal static class AdminAuth
                         req.Path.Value);
             }
 
+            filterCtx.HttpContext.Items[LevelItem] = level;
+
+            // A known token that lacks the right is a different answer from an
+            // unknown one, and the difference is the whole point of the feature:
+            // 401 would tell an operator debugging a script that the token is
+            // wrong, when what is wrong is the endpoint it was sent to.
+            if (level == AdminTokenLevel.ReadOnly && !AdminTokenPolicy.IsRead(req.Method))
+                return Results.Json(
+                    new { error = AdminTokenPolicy.ReadOnlyRefusal, tokenLevel = "read-only" },
+                    statusCode: StatusCodes.Status403Forbidden);
+
             return await next(filterCtx);
         };
 
-    /// <summary>Constant-time on purpose: the comparison is against a secret,
-    /// and a comparison that returns early on the first wrong byte tells an
-    /// attacker how far their guess got.</summary>
-    private static bool FixedTimeEquals(string a, string b)
-    {
-        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
-        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
-            System.Text.Encoding.UTF8.GetBytes(a), System.Text.Encoding.UTF8.GetBytes(b));
-    }
+    /// <summary>
+    /// A surface that reads but is not for a read-only token.
+    ///
+    /// There is exactly one: <c>GET /admin-api/export</c>. The exported document
+    /// is the edge's whole operator config — every block, exemption, rule and
+    /// policy override — and OPEN-61 itself files it under "a capability, not a
+    /// backup". The token meant for a dashboard and for a second pair of eyes is
+    /// precisely the one that must not be able to lift it, so this read is
+    /// deliberately held to the admin token while every other read is not.
+    /// </summary>
+    public static Func<EndpointFilterInvocationContext, EndpointFilterDelegate, ValueTask<object?>> RequireFull(
+        string refusal)
+        => (filterCtx, next) =>
+            filterCtx.HttpContext.Items[LevelItem] is AdminTokenLevel.ReadOnly
+                ? new ValueTask<object?>(Results.Json(
+                    new { error = refusal, tokenLevel = "read-only" },
+                    statusCode: StatusCodes.Status403Forbidden))
+                : next(filterCtx);
 }

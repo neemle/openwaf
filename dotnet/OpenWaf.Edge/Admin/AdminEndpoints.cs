@@ -19,14 +19,22 @@ namespace OpenWaf.Edge.Admin;
 /// </summary>
 internal static partial class AdminEndpoints
 {
-    public static IEndpointRouteBuilder MapAdminApi(this IEndpointRouteBuilder app, string? adminToken)
+    /// <param name="adminToken">The token that reads and writes. Nothing opens
+    /// this surface without it.</param>
+    /// <param name="readOnlyToken">The optional second token (OPEN-62): reads
+    /// yes, writes no. Null or blank means the level does not exist and every
+    /// request behaves exactly as it did before it was added.</param>
+    public static IEndpointRouteBuilder MapAdminApi(this IEndpointRouteBuilder app, string? adminToken,
+        string? readOnlyToken)
     {
         var group = app.MapGroup("/admin-api");
 
         // The same check the metrics endpoint uses. One implementation, so the
-        // query-string rule cannot drift between the two surfaces.
+        // query-string rule cannot drift between the two surfaces - and since
+        // OPEN-62, one implementation for the read-only level too, which is why
+        // the level is decided here at the group rather than per endpoint.
         group.AddEndpointFilter(AdminAuth.Require(
-            adminToken, "admin api disabled: set OpenWaf__Admin__Token"));
+            adminToken, readOnlyToken, "admin api disabled: set OpenWaf__Admin__Token"));
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
@@ -680,6 +688,10 @@ note = t.Note
             var allowExpired = state.Current.AllowEntries.Count - allowLive;
             return Results.Ok(new
         {
+            // Whether this process has a second, read-only token at all
+            // (OPEN-62). It is here because the alternative is an operator
+            // guessing from a 401 whether the key they just wrote took effect.
+            readOnlyTokenConfigured = AdminTokenPolicy.IsConfigured(readOnlyToken),
             snapshotAgeSeconds = Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
             // The age without the TTL it is measured against is half a number. On
             // a single edge the TTL is invisible; behind a load balancer it *is*

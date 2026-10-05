@@ -26,6 +26,10 @@ internal sealed class EdgeFixture : IAsyncDisposable
 
     public const string AdminToken = "test-admin-token";
 
+    /// <summary>The second token (OPEN-62): reads the operator surfaces, and
+    /// is refused at every write. Passed only by the tests that are about it.</summary>
+    public const string ReadOnlyToken = "test-read-only-token";
+
     public EdgeFixture(
         string mode = "Enforce",
         int threshold = 3,
@@ -36,6 +40,7 @@ internal sealed class EdgeFixture : IAsyncDisposable
         int? observationRetentionDays = null,
         int? banRetentionDays = null,
         string? adminToken = AdminToken,
+        string? readOnlyToken = null,
         string? dbPath = null,
         bool sharedStreaks = false,
         string? alertWebhookPath = null,
@@ -57,6 +62,9 @@ internal sealed class EdgeFixture : IAsyncDisposable
             // how the admin surface is switched off, and a test that asserts what
             // the page sees has to be able to ask for it.
             builder.UseSetting("OpenWaf:Admin:Token", adminToken ?? "");
+            // The read-only token (OPEN-62). Empty means the level does not exist,
+            // which is the shipped default and what every other fixture runs with.
+            builder.UseSetting("OpenWaf:Admin:ReadOnlyToken", readOnlyToken ?? "");
             builder.UseSetting("OpenWaf:Policy:Mode", mode);
             builder.UseSetting("OpenWaf:Policy:StreakThreshold", threshold.ToString());
             builder.UseSetting("OpenWaf:Policy:StreakWindow", streakWindow);

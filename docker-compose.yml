@@ -23,6 +23,10 @@ services:
       - "${EDGE_PORT:-8080}:8080"
     environment:
       OPENWAF_ADMIN_TOKEN: ${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before starting}
+      # The second token (OPEN-62): it can read every operator surface and
+      # change none of them. Empty means unset, which is the shipped default —
+      # the level only exists when an operator gives it its own value.
+      OPENWAF_READ_ONLY_TOKEN: ${OPENWAF_READ_ONLY_TOKEN:-}
       OpenWaf__Policy__Mode: Enforce
       OpenWaf__Policy__StreakThreshold: "10"
       OpenWaf__Policy__StreakWindow: "00:05:00"

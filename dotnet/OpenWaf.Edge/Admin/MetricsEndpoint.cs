@@ -44,7 +44,13 @@ namespace OpenWaf.Edge.Admin;
 /// </summary>
 internal static class MetricsEndpoint
 {
-    public static IEndpointRouteBuilder MapMetrics(this IEndpointRouteBuilder app, string? adminToken)
+    /// <param name="adminToken">The token that reads and writes.</param>
+    /// <param name="readOnlyToken">The read-only token (OPEN-62). It is allowed
+    /// here: /metrics is a read, and a scrape is the clearest case of a thing
+    /// that has to be able to look and must not be able to change anything.
+    /// It sits on an always-pass prefix for the same reason the numbers do.</param>
+    public static IEndpointRouteBuilder MapMetrics(this IEndpointRouteBuilder app, string? adminToken,
+        string? readOnlyToken)
     {
         var endpoint = app.MapGet("/metrics", (
             EdgeStateStore state,
@@ -271,7 +277,7 @@ internal static class MetricsEndpoint
         });
 
         endpoint.AddEndpointFilter(AdminAuth.Require(
-            adminToken, "metrics disabled: set OpenWaf__Admin__Token"));
+            adminToken, readOnlyToken, "metrics disabled: set OpenWaf__Admin__Token"));
 
         return app;
     }

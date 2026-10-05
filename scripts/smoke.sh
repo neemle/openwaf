@@ -18,6 +18,7 @@ EDGE_PORT=${EDGE_PORT:-18088}
 UP_PORT=${UP_PORT:-18900}
 DB=/tmp/openwaf-smoke-$$.db
 TOKEN=smoketoken
+RO_TOKEN=smokereadonly
 BIN="$ROOT/dotnet/OpenWaf.Edge/bin/Release/net10.0/OpenWaf.Edge.dll"
 [ -f "$BIN" ] || BIN="$ROOT/dotnet/OpenWaf.Edge/bin/Debug/net10.0/OpenWaf.Edge.dll"
 
@@ -65,6 +66,7 @@ UP_PID=$!
 rm -f "$DB"
 ASPNETCORE_URLS="http://127.0.0.1:$EDGE_PORT" \
 OPENWAF_ADMIN_TOKEN="$TOKEN" \
+OPENWAF_READ_ONLY_TOKEN="$RO_TOKEN" \
 ConnectionStrings__OpenWaf="Data Source=$DB" \
 OpenWaf__Policy__StreakThreshold=3 \
 OpenWaf__Policy__Mode=Enforce \
@@ -291,6 +293,92 @@ check 'and it wrote nothing' "$BEFORE_IMPORT_BLOCKS" \
 check 'the transfer row is removable again, so the run ends clean' 200 \
   "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$TRANSFER_IP")"
+
+echo '- a second token that can look but not change'
+# The read-only token (OPEN-62). The interesting assertions are not the 200s —
+# a read is a read — but the shape of the refusal: a known token that lacks the
+# right answers 403 and names the key that would grant it, while an unknown
+# token still answers 401. Those two sentences are the feature; collapsing them
+# is what would make an operator debug the wrong thing.
+check 'the state says a second token exists on this edge' True \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["readOnlyTokenConfigured"])')"
+check 'the read-only token reads the state' 200 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"
+check 'the read-only token reads the block list' 200 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'the read-only token reads the path rules' 200 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules")"
+check 'the read-only token reads the policy' 200 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/policy")"
+check 'the read-only token can watch /metrics' 200 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/metrics")"
+check 'a read-only token presented in the query string is served' 200 \
+  "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/observations?token=$RO_TOKEN")"
+RO_WRITE="$(curl -s -X POST -H "X-Admin-Token: $RO_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"ip":"203.0.113.155","reason":"must not land"}' \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'a read-only token cannot write a block' 403 \
+  "$(code -X POST -H "X-Admin-Token: $RO_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"ip":"203.0.113.155","reason":"must not land"}' \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'the refusal says the token is read-only, not unknown' yes \
+  "$(printf '%s' "$RO_WRITE" | python3 -c 'import sys,json;print("yes" if "read-only" in json.load(sys.stdin)["error"] else "no")')"
+check 'and it names the key that would grant the write' yes \
+  "$(printf '%s' "$RO_WRITE" | grep -q 'OpenWaf__Admin__Token' && echo yes || echo no)"
+check 'the write really did not land' 0 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
+      | python3 -c 'import sys,json;print(len([b for b in json.load(sys.stdin) if b["sourceKey"]=="203.0.113.155"]))')"
+check 'a read-only token cannot change the policy' 403 \
+  "$(code -X PUT -H "X-Admin-Token: $RO_TOKEN" -H 'Content-Type: application/json' --data-binary "$POLICY_OFF_JSON" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/policy")"
+check 'a read-only token cannot delete a block' 403 \
+  "$(code -X DELETE -H "X-Admin-Token: $RO_TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator")"
+check 'a read-only token cannot import a document' 403 \
+  "$(code -X POST -H "X-Admin-Token: $RO_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"version":1,"blocks":[]}' "http://127.0.0.1:$EDGE_PORT/admin-api/import")"
+check 'the export is not readable by the read-only token' 403 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/export")"
+check 'and the refusal says the document is a capability' yes \
+  "$(curl -s -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/export" \
+      | grep -q 'capability' && echo yes || echo no)"
+check 'the admin token still writes what the other one cannot' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      -d '{"ip":"203.0.113.156","reason":"written by the admin token"}' \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+# Cleaned up straight away: the later sections count operator rows, and a row
+# left behind by this scene would be read as one of theirs.
+check 'and the admin-token row is removable again' 200 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=203.0.113.156")"
+check 'an unknown token is still 401, not 403' 401 \
+  "$(code -H "X-Admin-Token: not-a-token" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"
+check 'and an unknown token cannot write either' 401 \
+  "$(code -X POST -H "X-Admin-Token: not-a-token" -H 'Content-Type: application/json' \
+      -d '{"ip":"203.0.113.157"}' "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+
+# The configuration this build refuses to start with: a read-only token that is
+# also the admin token. Started for real, on its own port and its own database,
+# because "refused at startup" is only worth claiming if a process that is
+# actually configured that way fails to come up. The message has to name both
+# keys and must not repeat the secret — startup output is where secrets leak.
+BAD_DB=/tmp/openwaf-smoke-bad-$$.db
+BAD_LOG=/tmp/openwaf-smoke-bad-$$.log
+rm -f "$BAD_DB"
+ASPNETCORE_URLS="http://127.0.0.1:$((EDGE_PORT+7))" \
+OPENWAF_ADMIN_TOKEN="$TOKEN" \
+OPENWAF_READ_ONLY_TOKEN="$TOKEN" \
+ConnectionStrings__OpenWaf="Data Source=$BAD_DB" \
+  dotnet "$BIN" --contentRoot "$BIN_DIR" >"$BAD_LOG" 2>&1
+BAD_RC=$?
+check 'an edge whose read-only token is also its admin token does not start' yes \
+  "$([ "$BAD_RC" -ne 0 ] && echo yes || echo no)"
+check 'it names both keys in the reason' yes \
+  "$(grep -q 'OpenWaf__Admin__ReadOnlyToken' "$BAD_LOG" && grep -q 'OpenWaf__Admin__Token' "$BAD_LOG" && echo yes || echo no)"
+check 'and it never prints the secret' yes \
+  "$(grep -q "$TOKEN" "$BAD_LOG" && echo no || echo yes)"
+rm -f "$BAD_DB" "$BAD_DB-shm" "$BAD_DB-wal" "$BAD_LOG"
 
 echo '- volume budget'
 STATE0_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"

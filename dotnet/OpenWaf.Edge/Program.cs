@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OpenWaf.Domain.Engine;
+using OpenWaf.Domain.Security;
 using OpenWaf.Edge.Admin;
 using OpenWaf.Edge.Configuration;
 using OpenWaf.Edge.Health;
@@ -240,11 +241,39 @@ app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePoli
 
 var adminToken = builder.Configuration["OpenWaf:Admin:Token"];
 if (string.IsNullOrWhiteSpace(adminToken)) adminToken = Environment.GetEnvironmentVariable("OPENWAF_ADMIN_TOKEN");
-app.MapAdminApi(adminToken);
+
+// The second token, for a thing that has to be able to look and must not be
+// able to change (OPEN-62): a Prometheus scrape, a dashboard, a second operator
+// checking why a visitor was refused. Unset is the default and the whole of
+// today's behaviour.
+var readOnlyToken = builder.Configuration["OpenWaf:Admin:ReadOnlyToken"];
+if (string.IsNullOrWhiteSpace(readOnlyToken))
+    readOnlyToken = Environment.GetEnvironmentVariable("OPENWAF_READ_ONLY_TOKEN");
+
+// Refused at startup rather than logged, for the same reason the TTL and the
+// retention windows are: a read-only token that is also the admin token is a
+// security promise that is false, and a process that serves traffic on a false
+// promise is worse than one that will not start. The message names the two keys
+// and never the secret, because this line is written into whatever the operator
+// pipes startup output to.
+if (AdminTokenPolicy.ExplainConfigurationProblem(adminToken, readOnlyToken) is { } tokenProblem)
+{
+    // A clean exit, not a throw. Measured on the shipped image: an unhandled
+    // exception here prints the reason and then the process sits at 100% CPU
+    // inside the runtime's crash path instead of leaving - the container stays
+    // "Up (unhealthy)" forever, so the supervisor sees no failure, restarts
+    // nothing, and the operator has to notice a spinning process to learn the
+    // edge never started. Refusing to start is only useful if the process
+    // actually goes away and leaves a non-zero code behind.
+    Console.Error.WriteLine(tokenProblem);
+    return 1;
+}
+
+app.MapAdminApi(adminToken, readOnlyToken);
 // The operator's numbers, in the format their alerting reads (OPEN-58). Same
-// token as the admin API, and on an always-pass prefix like /healthz — an edge
+// tokens as the admin API, and on an always-pass prefix like /healthz — an edge
 // that has blocked the operator's own address still has to be watchable.
-app.MapMetrics(adminToken);
+app.MapMetrics(adminToken, readOnlyToken);
 app.MapAdminConsole();
 
 if (!app.Environment.IsProduction())

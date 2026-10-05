@@ -19,6 +19,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 : "${OPENWAF_ADMIN_TOKEN:?set OPENWAF_ADMIN_TOKEN before running, or run scripts/ci-gates.sh compose-smoke (it defaults a throwaway for the stack it starts itself)}"
 export OPENWAF_ADMIN_TOKEN
+# The second token (OPEN-62), for the section that is about it. A throwaway like
+# the admin one. Unset would be the shipped default and would make every
+# assertion below about a level that does not exist, so the gate asks for one.
+export OPENWAF_READ_ONLY_TOKEN="${OPENWAF_READ_ONLY_TOKEN:-ci-only-throwaway-readonly}"
 EDGE=${EDGE:-http://127.0.0.1:8080}
 SCANNER=203.0.113.66
 BYSTANDER=198.51.100.99
@@ -1476,6 +1480,80 @@ check 'the transfer row is removable again, so the volume is left clean' '200' \
   "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
       "$EDGE/admin-api/blocks?source=operator&key=$OPEN61_IP")"
 
+echo '- a second token that can look but not change'
+# The read-only token (OPEN-62) against the shipped image. The 200s are the easy
+# half; what the gate is really for is the shape of the refusal — a known token
+# without the right answers 403 and names the key that would grant it, while an
+# unknown token answers 401 — and the fact that the shipped image refuses to
+# start when the two tokens are the same value.
+check 'the shipped state says a second token exists' 'true' \
+  "$(admin "$EDGE/admin-api/state" | jval readOnlyTokenConfigured)"
+check 'the read-only token reads the shipped state' '200' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/state")"
+check 'the read-only token reads the shipped block list' '200' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/blocks")"
+check 'the read-only token can scrape the shipped numbers' '200' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/metrics")"
+RO_WRITE=$(curl -s -m 10 -X POST -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"ip":"203.0.113.181","reason":"must not land"}' \
+  "$EDGE/admin-api/blocks")
+check 'a read-only token cannot write a block on the shipped image' '403' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"ip":"203.0.113.181","reason":"must not land"}' "$EDGE/admin-api/blocks")"
+check 'the refusal says the token is read-only, not unknown' 'yes' \
+  "$(printf '%s' "$RO_WRITE" | grep -q 'read-only' && echo yes || echo no)"
+check 'and it names the key that would grant the write' 'yes' \
+  "$(printf '%s' "$RO_WRITE" | grep -q 'OpenWaf__Admin__Token' && echo yes || echo no)"
+check 'the refused write left no row behind' '0' \
+  "$(admin "$EDGE/admin-api/blocks?live=false" | jcount 'b["sourceKey"]=="203.0.113.181"')"
+check 'a read-only token cannot change the shipped policy' '403' \
+  "$(code -X PUT -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"mode":"Off"}' "$EDGE/admin-api/policy")"
+check 'a read-only token cannot read the shipped export' '403' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/export")"
+check 'and the refusal says the document is a capability' 'yes' \
+  "$(curl -s -m 10 -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/export" \
+      | grep -q 'capability' && echo yes || echo no)"
+check 'a read-only token cannot import a document' '403' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"version":1,"blocks":[]}' "$EDGE/admin-api/import")"
+check 'the admin token still writes on the shipped image' '204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"ip":"203.0.113.182","reason":"written by the admin token"}' "$EDGE/admin-api/blocks")"
+check 'and that row is removable again, so the volume stays clean' '200' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
+      "$EDGE/admin-api/blocks?source=operator&key=203.0.113.182")"
+check 'an unknown token is still 401 on the shipped image' '401' \
+  "$(code -H "X-Admin-Token: not-a-token" "$EDGE/admin-api/state")"
+
+# The configuration the shipped image refuses to start with, run as a container:
+# a read-only token that is also the admin token. Asserted against the image
+# rather than only the source, because "refused at startup" is a claim about what
+# an operator who configures this actually gets.
+BAD_LOG=/tmp/openwaf-compose-bad-$$.log
+# Started detached and polled, not waited on: the assertion is that the process
+# LEAVES. A refusal that prints its reason and then keeps running is a container
+# that sits at full CPU forever with no exit code for the supervisor to react
+# to, and a gate that blocks on it cannot tell that apart from a slow run.
+BAD_NAME="openwaf-bad-token-$$"
+docker compose run -d --name "$BAD_NAME" -e OPENWAF_READ_ONLY_TOKEN="$OPENWAF_ADMIN_TOKEN" edge >/dev/null 2>&1
+BAD_RC=''
+for _ in $(seq 1 30); do
+  if [ "$(docker inspect -f '{{.State.Status}}' "$BAD_NAME" 2>/dev/null)" = exited ]; then
+    BAD_RC=$(docker inspect -f '{{.State.ExitCode}}' "$BAD_NAME" 2>/dev/null)
+    break
+  fi
+  sleep 1
+done
+docker logs "$BAD_NAME" >"$BAD_LOG" 2>&1
+docker rm -f "$BAD_NAME" >/dev/null 2>&1
+check 'the shipped image leaves rather than sits there with a bad token pair' 'yes' \
+  "$([ -n "$BAD_RC" ] && [ "$BAD_RC" -ne 0 ] && echo yes || echo no)"
+check 'it names both keys in the reason' 'yes' \
+  "$(grep -q 'OpenWaf__Admin__ReadOnlyToken' "$BAD_LOG" && grep -q 'OpenWaf__Admin__Token' "$BAD_LOG" && echo yes || echo no)"
+check 'and it never prints the secret' 'yes' \
+  "$(grep -q "$OPENWAF_ADMIN_TOKEN" "$BAD_LOG" && echo no || echo yes)"
+rm -f "$BAD_LOG"
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

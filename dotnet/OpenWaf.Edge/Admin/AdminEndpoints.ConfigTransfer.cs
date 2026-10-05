@@ -38,7 +38,14 @@ internal static partial class AdminEndpoints
 {
     private static void MapConfigTransfer(RouteGroupBuilder group)
     {
-        group.MapGet("/export", async (OpenWafDbContext db, EdgePolicyProvider policy,
+        // The one read on this surface that a read-only token may not do (OPEN-62),
+        // and the exception is deliberate rather than an oversight: the document
+        // is every block, exemption, rule and policy override the edge holds -
+        // the capability OPEN-61 files under "not a backup". The token meant for
+        // a dashboard and a second pair of eyes is exactly the one that must not
+        // be able to lift the whole config, so this GET is held to the admin
+        // token while every other GET is not.
+        var export = group.MapGet("/export", async (OpenWafDbContext db, EdgePolicyProvider policy,
             HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
@@ -105,6 +112,11 @@ internal static partial class AdminEndpoints
                 countries = countryRows.Select(c => new ExportedCountry(c.Code, c.IsAllowed))
             });
         });
+        export.AddEndpointFilter(AdminAuth.RequireFull(
+            "the exported document is the whole operator config of this edge - every block, "
+            + "exemption, path rule, country rule and policy override - so it is a capability "
+            + "and not a view: it needs the admin token (OpenWaf__Admin__Token), not the "
+            + "read-only one"));
 
         group.MapPost("/import", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy,
             IStreakTracker streaks, RateTracker rates, BlockStore blocks, HttpContext ctx, CancellationToken ct) =>
