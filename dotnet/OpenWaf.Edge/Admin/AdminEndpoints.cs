@@ -53,7 +53,7 @@ internal static partial class AdminEndpoints
             return Results.Ok(rows.Select(r => r.ToDto(now)));
         });
 
-        group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, HttpContext ctx, CancellationToken ct) =>
+        group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new { error = "ip is required" });
@@ -80,17 +80,24 @@ internal static partial class AdminEndpoints
             // by editing the request, the other by fixing the database, and a
             // 400 tells the operator to do the first while the block they asked
             // for is not in effect.
-            return added switch
-            {
-                BlockStore.AddResult.Ok => Results.NoContent(),
-                BlockStore.AddResult.InvalidInput => Results.BadRequest(new { error }),
-                _ => StorageUnavailable(error!)
-            };
+            if (added != BlockStore.AddResult.Ok)
+                return added switch
+                {
+                    BlockStore.AddResult.InvalidInput => Results.BadRequest(new { error }),
+                    _ => StorageUnavailable(error!)
+                };
+            // The record of the change (OPEN-64). After the change, never
+            // instead of it: a rule the operator believes they have is the worse
+            // failure, so a record that cannot be written is counted and the
+            // request still answers what it means.
+            await changes.RecordAsync(ConfigChangeLog.SectionBlocks, ConfigChangeLog.ActionAdded,
+                req.Ip, req.Reason, ct: ct);
+            return Results.NoContent();
         });
 
         // Provenance is part of the delete, not an afterthought: "clear the
         // automatic bans" must never be able to erase an operator's list.
-        group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, HttpContext ctx, CancellationToken ct) =>
+        group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "source", "key")) return Results.BadRequest(new { error = unknown });
             if (!TryParseSource(source, out var parsed)) return BadSource(source);
@@ -104,6 +111,9 @@ internal static partial class AdminEndpoints
             // remove", which is how an operator stops trusting the count.
             if (result == BlockStore.DeleteResult.StorageFailure)
                 return StorageUnavailable("the block list could not be read or written: NOTHING was deleted");
+            if (n > 0)
+                await changes.RecordAsync(ConfigChangeLog.SectionBlocks, ConfigChangeLog.ActionRemoved,
+                    key ?? parsed?.ToString().ToLowerInvariant() ?? "all", $"deleted {n}", ct: ct);
             return Results.Ok(new { deleted = n });
         });
 
@@ -144,7 +154,7 @@ internal static partial class AdminEndpoints
             return Results.Ok(rows);
         });
 
-        group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (string.IsNullOrWhiteSpace(req.Match) || !IsValidMatch(req.Match))
@@ -168,10 +178,12 @@ internal static partial class AdminEndpoints
             });
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
+            await changes.RecordAsync(ConfigChangeLog.SectionAllow, ConfigChangeLog.ActionAdded,
+                req.Match.Trim(), req.Note, ct: ct);
             return Results.NoContent();
         });
 
-        group.MapDelete("/allow/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapDelete("/allow/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var n = await db.AllowEntries.Where(a => a.Id == id).ExecuteDeleteAsync(ct);
@@ -180,9 +192,10 @@ internal static partial class AdminEndpoints
             // answered 404 with Content-Length: 0, so the same API explained one
             // missing row and said nothing about another — and an empty 404 is
             // exactly the answer a page then has to guess about.
-            return n > 0
-                ? Results.NoContent()
-                : Results.NotFound(new { error = $"no allow entry with id {id}" });
+            if (n == 0) return Results.NotFound(new { error = $"no allow entry with id {id}" });
+            await changes.RecordAsync(ConfigChangeLog.SectionAllow, ConfigChangeLog.ActionRemoved,
+                id.ToString(), ct: ct);
+            return Results.NoContent();
         });
 
         // Request rules: the one pillar that looks at the request itself
@@ -217,7 +230,7 @@ internal static partial class AdminEndpoints
                 matches.TryGetValue(r.Id, out var m) ? m : 0)).ToList());
         });
 
-        group.MapPost("/rules", async (NewRuleRequest req, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapPost("/rules", async (NewRuleRequest req, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             // A pattern that can never match is refused here rather than listed
@@ -256,17 +269,20 @@ internal static partial class AdminEndpoints
             });
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
+            await changes.RecordAsync(ConfigChangeLog.SectionRules, ConfigChangeLog.ActionAdded,
+                pattern, $"{action}{(string.IsNullOrWhiteSpace(req.Note) ? "" : $": {req.Note}")}", ct: ct);
             return Results.NoContent();
         });
 
-        group.MapDelete("/rules/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapDelete("/rules/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var n = await db.RequestRules.Where(r => r.Id == id).ExecuteDeleteAsync(ct);
             await state.InvalidateAsync(ct);
-            return n > 0
-                ? Results.NoContent()
-                : Results.NotFound(new { error = $"no request rule with id {id}" });
+            if (n == 0) return Results.NotFound(new { error = $"no request rule with id {id}" });
+            await changes.RecordAsync(ConfigChangeLog.SectionRules, ConfigChangeLog.ActionRemoved,
+                id.ToString(), ct: ct);
+            return Results.NoContent();
         });
 
         // The policy answer carries its provenance in headers, the same way a
@@ -285,7 +301,7 @@ internal static partial class AdminEndpoints
         });
 
         group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state,
-            IStreakTracker streaks, RateTracker rates, HttpContext ctx, CancellationToken ct) =>
+            IStreakTracker streaks, RateTracker rates, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             // The same path an imported document's `policy` section goes through:
@@ -301,6 +317,10 @@ internal static partial class AdminEndpoints
             // second made one ban apply to every IPv4 address.
             if (!PolicyOverrides(req, out var overrides, out var problem))
                 return Results.BadRequest(new { error = problem! });
+
+            // The policy before the write, so the record can say what changed
+            // rather than only that something did.
+            var policyBefore = policy.Current;
 
             // The toggle is a policy change, never a data change: switching
             // automatic banning off must leave every row — manual or engine —
@@ -324,6 +344,8 @@ internal static partial class AdminEndpoints
             // answers with it.
             streaks.Configure(policy.Current);
             rates.Configure(policy.Current);
+            await changes.RecordAsync(ConfigChangeLog.SectionPolicy, ConfigChangeLog.ActionChanged,
+                "policy", PolicyChangeSentence(policyBefore, policy.Current), ct: ct);
             return Results.Ok(ToDto(policy.Current));
         });
 
@@ -490,7 +512,7 @@ internal static partial class AdminEndpoints
             return Results.Ok(await db.CountryRules.AsNoTracking().OrderBy(c => c.Code).ToListAsync(ct));
         });
 
-        group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "allowed")) return Results.BadRequest(new { error = unknown });
             if (!TryCountryCode(code, out var normalized, out var codeError))
@@ -500,6 +522,8 @@ internal static partial class AdminEndpoints
             else { row.IsAllowed = allowed; row.UpdatedAt = DateTimeOffset.UtcNow; }
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
+            await changes.RecordAsync(ConfigChangeLog.SectionCountries, ConfigChangeLog.ActionChanged,
+                normalized, allowed ? "allowed" : "denied", ct: ct);
             return Results.NoContent();
         });
 
@@ -508,7 +532,7 @@ internal static partial class AdminEndpoints
         // remove one at all, which is what made a mistyped code permanent — the
         // console gate's own comment used to read "a country rule cannot be
         // deleted, only overwritten".
-        group.MapDelete("/countries/{code}", async (string code, OpenWafDbContext db, EdgeStateStore state, HttpContext ctx, CancellationToken ct) =>
+        group.MapDelete("/countries/{code}", async (string code, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (!TryCountryCode(code, out var normalized, out var codeError))
@@ -518,6 +542,8 @@ internal static partial class AdminEndpoints
             db.CountryRules.Remove(row);
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
+            await changes.RecordAsync(ConfigChangeLog.SectionCountries, ConfigChangeLog.ActionRemoved,
+                normalized, ct: ct);
             return Results.NoContent();
         });
 
@@ -675,7 +701,41 @@ note = t.Note
             });
         });
 
-        group.MapGet("/state", async (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, HttpContext ctx, CancellationToken ct) =>
+        // The record of deliberate changes to the operator's config (OPEN-64).
+        // Newest first, capped and paged like every other listing, and readable
+        // by the read-only token: it is a read, and a dashboard that can see the
+        // config should be able to see how it got there.
+        group.MapGet("/changes", async (string? section, DateTimeOffset? since, int? limit, int? offset,
+            OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "section", "since", "limit", "offset"))
+                return Results.BadRequest(new { error = unknown });
+            // An unknown section is answered by the vocabulary, not by an empty
+            // list: an empty list reads as "no such change happened", and the
+            // truth is "there is no such section".
+            if (!string.IsNullOrWhiteSpace(section) && !ConfigChangeLog.IsSection(section))
+                return Results.BadRequest(new
+                {
+                    error = $"section must be one of {string.Join(", ", ConfigChangeLog.Sections)}; got \"{section}\""
+                });
+            if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+
+            var query = db.ConfigChanges.AsNoTracking();
+            if (!string.IsNullOrWhiteSpace(section)) query = query.Where(c => c.Section == section);
+            if (since is { } from) query = query.Where(c => c.At >= from);
+            var total = await query.CountAsync(ct);
+            // Ordered by id, not by the instant: two changes inside the same
+            // millisecond have an order, and the id is the one the database
+            // actually applied them in.
+            var rows = await query.OrderByDescending(c => c.Id).Skip(skip).Take(take).ToListAsync(ct);
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            return Results.Ok(rows);
+        });
+
+        group.MapGet("/state", async (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
@@ -738,6 +798,14 @@ note = t.Note
             // recovered by a later successful write.
             // The enforcement-path write, counted separately because it gates
             // readiness, unlike the reporting pillars below it.
+            // The change log (OPEN-64): how many records the edge holds, and
+            // whether the last ones actually landed. A change whose record did
+            // not land is a hole in the only answer the table exists to give.
+            configChanges = await db.ConfigChanges.CountAsync(ct),
+            changeWriteFailures = durability.Get(DurabilityHealth.Changes).Failures,
+            changesNotWritten = durability.Get(DurabilityHealth.Changes).EntriesLost,
+            changeLastWriteAt = durability.Get(DurabilityHealth.Changes).LastSuccessAt,
+            changeLastError = durability.Get(DurabilityHealth.Changes).LastError,
             banWriteFailures = durability.Get(DurabilityHealth.Bans).Failures,
             bansNotWritten = durability.Get(DurabilityHealth.Bans).EntriesLost,
             banLastWriteError = durability.Get(DurabilityHealth.Bans).LastError,

@@ -115,6 +115,11 @@ builder.Services.AddSingleton<AlertNotifier>(sp => new AlertNotifier(
     alertWebhookUrl, alertWebhookTimeout, alertPushAttempts, alertPushRetrySeconds));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertNotifier>());
 builder.Services.AddSingleton<AlertWriter>();
+// The record of a deliberate config change (OPEN-64). Best-effort by design:
+// the change has already been applied when this writes, and a change refused
+// because its record would not land is a change the operator believes they
+// have and does not have.
+builder.Services.AddSingleton<ConfigChangeWriter>();
 // An empty string in appsettings.json is not the same as "unset" to the
 // configuration system, and it silently defeats the environment fallback —
 // which is exactly how a geo database ends up missing in production.

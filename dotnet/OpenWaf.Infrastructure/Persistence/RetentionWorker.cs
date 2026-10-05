@@ -70,6 +70,22 @@ public sealed class RetentionWorker : BackgroundService
             // bound if nothing swept it. Same window as observations: a source
             // key stops being kept after this long without traffic.
             await db.Streaks.Where(t => t.LastSeenAt < now - policy.ObservationRetention).ExecuteDeleteAsync(ct);
+
+            // The change log (OPEN-64) is bounded twice, and the second bound is
+            // the one the age window cannot provide: an operator scripting a
+            // thousand rule edits inside a week would otherwise grow a table
+            // whose whole use is being readable. The oldest rows go first, so
+            // what survives is the recent history an operator actually asks for.
+            var changeAge = now - policy.ChangeRetention;
+            await db.ConfigChanges.Where(c => c.At < changeAge).ExecuteDeleteAsync(ct);
+            var held = await db.ConfigChanges.CountAsync(ct);
+            var excess = held - policy.ChangeLogMaxRows;
+            if (excess > 0)
+            {
+                var oldest = await db.ConfigChanges.OrderBy(c => c.Id).Select(c => c.Id)
+                    .Take(excess).ToListAsync(ct);
+                await db.ConfigChanges.Where(c => oldest.Contains(c.Id)).ExecuteDeleteAsync(ct);
+            }
             _health.RecordSuccess(DurabilityHealth.Retention);
         }
         catch (Exception ex)

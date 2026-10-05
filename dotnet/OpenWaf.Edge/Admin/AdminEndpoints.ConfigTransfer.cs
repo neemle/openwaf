@@ -119,7 +119,8 @@ internal static partial class AdminEndpoints
             + "read-only one"));
 
         group.MapPost("/import", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy,
-            IStreakTracker streaks, RateTracker rates, BlockStore blocks, HttpContext ctx, CancellationToken ct) =>
+            IStreakTracker streaks, RateTracker rates, BlockStore blocks, ConfigChangeWriter changes,
+            HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             if (ctx.Request.ContentLength is { } declared && declared > ConfigTransfer.MaxBodyBytes)
@@ -368,6 +369,29 @@ internal static partial class AdminEndpoints
             // this API already refuses to have.
             if (blocksAdded + allowAdded + rulesAdded + countriesAdded > 0) await state.InvalidateAsync(ct);
 
+            // The change log (OPEN-64): one record per section that carried
+            // something, not one per imported item. A 2 000-row document would
+            // otherwise bury the table whose whole use is being readable, and
+            // the sentence an operator asks — "did a document bring this edge's
+            // rules?" — is answered by the section row either way.
+            foreach (var (section, added, there, expired, rejectedCount) in new[]
+                     {
+                         (ConfigChangeLog.SectionBlocks, blocksAdded, blocksThere, blocksExpired, blocksRejected),
+                         (ConfigChangeLog.SectionAllow, allowAdded, allowThere, allowExpired, allowRejected),
+                         (ConfigChangeLog.SectionRules, rulesAdded, rulesThere, rulesExpired, rulesRejected),
+                         (ConfigChangeLog.SectionCountries, countriesAdded, countriesThere, countriesExpired, countriesRejected)
+                     })
+            {
+                if (added + there + expired + rejectedCount == 0) continue;
+                await changes.RecordAsync(section, ConfigChangeLog.ActionImported, section,
+                    $"{added} added, {there} already there, {expired} past expiry, {rejectedCount} rejected",
+                    ConfigChangeLog.ActorImport, ct);
+            }
+            if (policyApplied || policyError is not null)
+                await changes.RecordAsync(ConfigChangeLog.SectionPolicy, ConfigChangeLog.ActionImported, "policy",
+                    policyApplied ? $"{policyFields} fields applied from the document" : policyError,
+                    ConfigChangeLog.ActorImport, ct);
+
             var report = new
             {
                 version = ConfigTransfer.CurrentVersion,
@@ -390,6 +414,43 @@ internal static partial class AdminEndpoints
                 ? Results.Ok(report)
                 : Results.Json(report, statusCode: StatusCodes.Status503ServiceUnavailable);
         });
+    }
+
+    /// <summary>
+    /// What a policy write changed, in one sentence (OPEN-64). The record says
+    /// what moved rather than only that something did: "the policy was changed"
+    /// tells an operator nothing about what happened at 03:00.
+    /// </summary>
+    private static string PolicyChangeSentence(OpenWaf.Domain.Policy.EdgePolicy before,
+        OpenWaf.Domain.Policy.EdgePolicy after)
+    {
+        var moved = new List<string>();
+        if (before.Mode != after.Mode) moved.Add($"mode {before.Mode}->{after.Mode}");
+        if (before.StreakThreshold != after.StreakThreshold)
+            moved.Add($"streakThreshold {before.StreakThreshold}->{after.StreakThreshold}");
+        if (before.StreakWindow != after.StreakWindow)
+            moved.Add($"streakWindow {before.StreakWindow}->{after.StreakWindow}");
+        if (before.BanDuration != after.BanDuration)
+            moved.Add($"banDuration {before.BanDuration}->{after.BanDuration}");
+        if (before.RefusalRange != after.RefusalRange)
+            moved.Add($"refusalRange {before.RefusalRange}->{after.RefusalRange}");
+        if (before.ServerErrorRange != after.ServerErrorRange)
+            moved.Add($"serverErrorRange {before.ServerErrorRange}->{after.ServerErrorRange}");
+        if (before.Geo != after.Geo) moved.Add($"geo {before.Geo}->{after.Geo}");
+        if (before.TrustProxyHeaders != after.TrustProxyHeaders)
+            moved.Add($"trustProxyHeaders {before.TrustProxyHeaders}->{after.TrustProxyHeaders}");
+        if (before.MaxTrackedSources != after.MaxTrackedSources)
+            moved.Add($"maxTrackedSources {before.MaxTrackedSources}->{after.MaxTrackedSources}");
+        if (before.EngineBlockStatus != after.EngineBlockStatus)
+            moved.Add($"engineBlockStatus {before.EngineBlockStatus}->{after.EngineBlockStatus}");
+        if (before.OperatorBlockStatus != after.OperatorBlockStatus)
+            moved.Add($"operatorBlockStatus {before.OperatorBlockStatus}->{after.OperatorBlockStatus}");
+        if (before.Rate != after.Rate) moved.Add($"rate {before.Rate}->{after.Rate}");
+        if (before.RateLimitPerWindow != after.RateLimitPerWindow)
+            moved.Add($"rateLimitPerWindow {before.RateLimitPerWindow}->{after.RateLimitPerWindow}");
+        if (!before.DefaultRedirectTargets.SequenceEqual(after.DefaultRedirectTargets))
+            moved.Add("redirectTargets changed");
+        return moved.Count == 0 ? "no field changed" : string.Join(", ", moved);
     }
 
     /// <summary>

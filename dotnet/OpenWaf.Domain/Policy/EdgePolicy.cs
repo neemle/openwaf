@@ -82,6 +82,18 @@ public sealed record EdgePolicy
     /// <summary>How long an observation row survives without traffic.</summary>
     public TimeSpan ObservationRetention { get; init; } = TimeSpan.FromDays(7);
 
+    /// <summary>How long a change record survives (OPEN-64). Longer than the
+    /// observation window on purpose: the question the record answers — "when
+    /// did this rule get here" — stays worth asking about an incident that is
+    /// weeks old, and the row is about a decision, not about a source.</summary>
+    public TimeSpan ChangeRetention { get; init; } = TimeSpan.FromDays(30);
+
+    /// <summary>The other bound on the change log: how many rows it holds at
+    /// most, however young they are. An operator who scripts a thousand rule
+    /// edits should not be able to grow a table whose whole use is being
+    /// readable.</summary>
+    public int ChangeLogMaxRows { get; init; } = 5000;
+
     public GeoMode Geo { get; init; } = GeoMode.Off;
 
     /// <summary>Whether X-Forwarded-For / CF-Connecting-IP may define the

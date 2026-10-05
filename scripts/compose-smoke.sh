@@ -1585,6 +1585,41 @@ for bad in 'OpenWaf__State__RefreshTtlSeconds=0' \
     "$(grep -q "$msg_key" "$BAD_LOG" && echo yes || echo no)"
 done
 rm -f "$BAD_LOG"
+echo '- the record of a config change on the shipped image'
+# The change log (OPEN-64) against the deployed image: what an operator reads at
+# 03:00 is this surface, so the claim is asserted here and not only in a test.
+CH_IP="203.0.113.$(( 170 + RANDOM % 20 ))"
+admin -X POST -H 'Content-Type: application/json' -d "{\"ip\":\"$CH_IP\",\"reason\":\"shipped image record\"}" \
+  "$EDGE/admin-api/blocks" >/dev/null
+CHANGES=$(admin "$EDGE/admin-api/changes?section=block")
+check 'an operator block lands a record naming the address' 'yes' \
+  "$(printf '%s' "$CHANGES" | python3 -c "import sys,json;print('yes' if any(c['target']=='$CH_IP' and c['action']=='added' for c in json.load(sys.stdin)) else 'no')")"
+check 'the record carries the operator sentence' 'yes' \
+  "$(printf '%s' "$CHANGES" | python3 -c "import sys,json;print('yes' if any('shipped image record' in (c.get('detail') or '') for c in json.load(sys.stdin)) else 'no')")"
+check 'it names the surface, never a person' 'operator' \
+  "$(printf '%s' "$CHANGES" | python3 -c "import sys,json;print(next(c['actor'] for c in json.load(sys.stdin) if c['target']=='$CH_IP'))")"
+check 'no record claims to come from the engine' '0' \
+  "$(admin "$EDGE/admin-api/changes" | python3 -c 'import sys,json;print(len([c for c in json.load(sys.stdin) if c["actor"]=="engine"]))')"
+check 'the read-only token can read the log' '200' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/changes")"
+check 'the state counts the records' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | python3 -c 'import sys,json;print("yes" if isinstance(json.load(sys.stdin).get("configChanges"), int) else "no")')"
+CH_IMPORT=$(admin -X POST -H 'Content-Type: application/json' -d '{"version":1,"countries":[{"code":"fr","allowed":false}]}' "$EDGE/admin-api/import")
+check 'the import report says one country landed' '1' \
+  "$(printf '%s' "$CH_IMPORT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["countries"]["added"])')"
+# The newest imported record for the section, not a count: the transfer scene
+# above imported documents more than once, and each import leaves one record per
+# section it carried — which is exactly the ruling being asserted.
+check 'an import is recorded per section, not per row' 'yes' \
+  "$(admin "$EDGE/admin-api/changes?section=country" | python3 -c 'import sys,json;d=[c for c in json.load(sys.stdin) if c["action"]=="imported"];print("yes" if d and "added" in (d[0].get("detail") or "") and len(d[0]["target"]) <= 16 else "no")')"
+check 'and the import record says so' 'import' \
+  "$(admin "$EDGE/admin-api/changes?section=country" | python3 -c 'import sys,json;d=[c for c in json.load(sys.stdin) if c["action"]=="imported"];print(d[0]["actor"] if d else "none")')"
+check 'a removal is recorded as a removal' 'yes' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
+        "$EDGE/admin-api/blocks?source=operator&key=$CH_IP" >/dev/null; \
+     admin "$EDGE/admin-api/changes?section=block" | python3 -c "import sys,json;print('yes' if any(c['target']=='$CH_IP' and c['action']=='removed' for c in json.load(sys.stdin)) else 'no')")"
+check 'the country rule the import wrote is removable, so the volume stays clean' '204' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/countries/fr")"
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

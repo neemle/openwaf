@@ -59,8 +59,18 @@ internal sealed class EdgePolicyOptions
     public int ObservationRetentionDays { get; set; } = 7;
     public int BanRetentionDays { get; set; } = 7;
 
+    // The change log (OPEN-64) is bounded twice, and both bounds are the
+    // operator's: an age window, and a row cap that holds even inside the
+    // window. The age window alone would let a scripted churn grow the table
+    // without limit; the cap alone would drop last month's incident record the
+    // week someone did a lot of editing.
+    public int ChangeRetentionDays { get; set; } = 30;
+    public int ChangeLogMaxRows { get; set; } = 5000;
+
     public const int RetentionDaysFloor = 1;
     public const int RetentionDaysCeiling = 365;
+    public const int ChangeLogRowsFloor = 100;
+    public const int ChangeLogRowsCeiling = 100_000;
 
     public EdgePolicy ToPolicy() => new()
     {
@@ -85,7 +95,9 @@ internal sealed class EdgePolicyOptions
             ? new[] { "https://www.iana.org/help/example-domains" }
             : DefaultRedirectTargets,
         ObservationRetention = RetentionDays(ObservationRetentionDays, "OpenWaf:Policy:ObservationRetentionDays"),
-        BanRetention = RetentionDays(BanRetentionDays, "OpenWaf:Policy:BanRetentionDays")
+        BanRetention = RetentionDays(BanRetentionDays, "OpenWaf:Policy:BanRetentionDays"),
+        ChangeRetention = RetentionDays(ChangeRetentionDays, "OpenWaf:Policy:ChangeRetentionDays"),
+        ChangeLogMaxRows = ChangeLogRows(ChangeLogMaxRows, "OpenWaf:Policy:ChangeLogMaxRows")
     };
 
     private static int RateWindowLimit(int v)
@@ -113,6 +125,18 @@ internal sealed class EdgePolicyOptions
                 $"{configKey} must be a whole number of days between {RetentionDaysFloor} and "
                 + $"{RetentionDaysCeiling}; got {days}");
         return TimeSpan.FromDays(days);
+    }
+
+    /// <summary>Whole rows, 100..100 000. A cap below 100 would drop the record
+    /// of the very edits it exists to remember, and a cap that high is not a
+    /// bound, it is a table the operator cannot read.</summary>
+    private static int ChangeLogRows(int rows, string configKey)
+    {
+        if (rows < ChangeLogRowsFloor || rows > ChangeLogRowsCeiling)
+            throw new InvalidOperationException(
+                $"{configKey} must be a whole number of rows between {ChangeLogRowsFloor} and "
+                + $"{ChangeLogRowsCeiling}; got {rows}");
+        return rows;
     }
 
     /// <summary>Accepts both <c>00:05:00</c> and a bare number of minutes.</summary>

@@ -5,7 +5,7 @@ using OpenWaf.Domain.Security;
 namespace OpenWaf.Infrastructure.Persistence;
 
 /// <summary>
-/// Eight tables, all small. The edge never queries them on the request path —
+/// Ten tables, all small. The edge never queries them on the request path —
 /// <see cref="EdgeStateStore"/> holds the snapshot it reads — so the schema is
 /// sized for operator inspection and for explaining a ban after the fact, not
 /// for throughput.
@@ -21,6 +21,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
     public DbSet<SourceStreak> Streaks => Set<SourceStreak>();
     public DbSet<RequestRule> RequestRules => Set<RequestRule>();
     public DbSet<AlertPush> AlertPushes => Set<AlertPush>();
+    public DbSet<ConfigChange> ConfigChanges => Set<ConfigChange>();
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
@@ -43,6 +44,23 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
             e.Property(b => b.LastCity).HasMaxLength(128);
             e.Property(b => b.LastRegion).HasMaxLength(128);
             e.Property(b => b.Source).HasConversion<int>();
+        });
+
+        mb.Entity<ConfigChange>(e =>
+        {
+            // The change log (OPEN-64): one row per deliberate change to the
+            // operator's config. Indexed on the instant because the surface
+            // reads newest first, and on the section because "what happened to
+            // the rules" is the question an operator actually asks.
+            e.ToTable("config_changes");
+            e.HasKey(c => c.Id);
+            e.HasIndex(c => c.At);
+            e.HasIndex(c => c.Section);
+            e.Property(c => c.Section).HasMaxLength(16).IsRequired();
+            e.Property(c => c.Action).HasMaxLength(16).IsRequired();
+            e.Property(c => c.Target).HasMaxLength(ConfigChangeLog.MaxTargetLength).IsRequired();
+            e.Property(c => c.Detail).HasMaxLength(ConfigChangeLog.MaxDetailLength);
+            e.Property(c => c.Actor).HasMaxLength(16).IsRequired();
         });
 
         mb.Entity<AllowEntry>(e =>

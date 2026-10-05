@@ -435,6 +435,62 @@ for bad in 'OpenWaf__State__RefreshTtlSeconds=0' \
 done
 rm -f "$refused_log"
 
+echo '- the record of a config change'
+# The change log (OPEN-64). The assertions are on the surface an operator reads
+# at 03:00, and the interesting one is the ruling the log could quietly get
+# wrong: an engine ban is not a decision somebody made, so it is not in here.
+check 'the state counts the records the edge holds' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state" \
+      | python3 -c 'import sys,json;print("yes" if isinstance(json.load(sys.stdin).get("configChanges"), int) else "no")')"
+check 'an engine ban is not a change record' 0 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes" \
+      | python3 -c 'import sys,json;print(len([c for c in json.load(sys.stdin) if c["target"]=="203.0.113.66"]))')"
+check 'the read-only token can read the log' 200 \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes")"
+check 'an unknown section is answered by the vocabulary' 400 \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=traffic")"
+LOG_IP="203.0.113.$(( 160 + RANDOM % 20 ))"
+curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"ip\":\"$LOG_IP\",\"reason\":\"written to be remembered\"}" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/blocks" >/dev/null
+CHANGES_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=block")"
+check 'the write added exactly one record' 1 \
+  "$(printf '%s' "$CHANGES_JSON" | python3 -c "import sys,json;print(len([c for c in json.load(sys.stdin) if c['target']=='$LOG_IP']))")"
+check 'an operator block lands a record naming the address' yes \
+  "$(printf '%s' "$CHANGES_JSON" | python3 -c "import sys,json;print('yes' if any(c['target']=='$LOG_IP' and c['action']=='added' for c in json.load(sys.stdin)) else 'no')")"
+check 'and the record carries the operator sentence' yes \
+  "$(printf '%s' "$CHANGES_JSON" | python3 -c "import sys,json;print('yes' if any('remembered' in (c.get('detail') or '') for c in json.load(sys.stdin)) else 'no')")"
+check 'and it names the surface, not a person' operator \
+  "$(printf '%s' "$CHANGES_JSON" | python3 -c "import sys,json;print(next(c['actor'] for c in json.load(sys.stdin) if c['target']=='$LOG_IP'))")"
+curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$LOG_IP" >/dev/null
+check 'a removal is recorded as a removal' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=block" \
+      | python3 -c "import sys,json;print('yes' if any(c['target']=='$LOG_IP' and c['action']=='removed' for c in json.load(sys.stdin)) else 'no')")"
+# A policy write of our own, so the assertion is about this scene and not about
+# whether an earlier one happened to move a field.
+curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"streakThreshold":4}' "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null
+check 'a policy write records what moved' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=policy" \
+      | python3 -c 'import sys,json;print("yes" if any("streakThreshold 3->4" in (c.get("detail") or "") for c in json.load(sys.stdin)) else "no")')"
+curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"streakThreshold":3}' "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null
+# One record per import per section, whatever the document carried: the transfer
+# scene above imported twice, so the newest imported row is the one to read.
+check 'an import is recorded per section, not per row' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=block" \
+      | python3 -c 'import sys,json;d=[c for c in json.load(sys.stdin) if c["action"]=="imported"];print("yes" if d and "added" in (d[0].get("detail") or "") and "ip" not in (d[0].get("target") or "") else "no")')"
+check 'and that record names the import as the surface' import \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=block" \
+      | python3 -c 'import sys,json;d=[c for c in json.load(sys.stdin) if c["action"]=="imported"];print(d[0]["actor"] if d else "none")')"
+check 'the log is newest first' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes" \
+      | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d==sorted(d,key=lambda c:-c["id"]) else "no")')"
+check 'and a page says when it is truncated' yes \
+  "$(curl -s -D- -o /dev/null -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?limit=1" \
+      | tr -d '\r' | grep -qi '^X-Truncated: true' && echo yes || echo no)"
+
 echo '- volume budget'
 STATE0_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"
 check 'the budget is off until an operator writes one' Off \

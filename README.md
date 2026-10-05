@@ -267,6 +267,8 @@ process registers:
 | `OpenWaf:Alerts:WebhookTimeoutSeconds` | `5` | how long one push may take. 1–60 whole seconds; anything else aborts startup naming the key, as the other startup-parsed bounds do — a 0-second timeout drops every push and a 600-second one parks a queue worker on an endpoint that is not answering, and neither is what the operator typed. |
 | `OpenWaf:Alerts:MaxPushAttempts` (OPEN-60) | `6` | how many attempts one delivery gets before the edge stops asking. 1–20 whole attempts; anything else aborts startup naming the key. Against an endpoint that refuses, the default spends its last attempt a little over three minutes in (30 s, 60 s, 120 s, 240 s, 480 s — each step capped at 30 min) and then records the row as given up: `alertPushGivenUp` counts those rows and `alertPushLastError` says why in the sentence the row carries (`gave up after 6 attempts: the endpoint answered 500`). A row that has given up is never retried, and the alert row behind it is untouched — what is lost is the telling, not the record. |
 | `OpenWaf:Alerts:PushRetrySeconds` | `30` | the base of the backoff between attempts: attempt *n* waits `base × 2^(n−1)`, capped at 30 minutes per step, because exponential growth from a 30-second base reaches a day in eight steps and a day is not a retry interval for a page meant to fire at 03:00. 1–3600 whole seconds, same startup refusal — a 0-second interval against a dead endpoint is a busy loop. |
+| `OpenWaf:Policy:ChangeRetentionDays` (OPEN-64) | `30` | how long a record of a config change survives. Longer than the observation window on purpose: "when did this rule get here" stays worth asking about an incident weeks old, and the row is about a decision, not a source. 1–365 whole days, same startup refusal. |
+| `OpenWaf:Policy:ChangeLogMaxRows` (OPEN-64) | `5000` | the other bound on the same table: how many rows it holds however young they are, oldest dropped first. The age window alone would let a scripted churn grow a table whose whole use is being readable. 100–100 000, same startup refusal. |
 | `OpenWaf:Admin:ReadOnlyToken` (OPEN-62) | empty | a second token that can read every operator surface and change none of it. Unset means the level does not exist and the admin token is the only one there is. The level is decided by the request method — GET, HEAD and OPTIONS read, everything else writes — so a write endpoint added later is behind the rule without anyone remembering to mark it, and forgetting fails closed. `GET /admin-api/export` is the one read deliberately held to the admin token, because the document is a capability. A value equal to the admin token (compared after trimming, because env files add newlines) aborts startup naming both keys and never the secret, and it exits 1 rather than throwing: measured on the shipped image, an unhandled exception there printed the reason and then spun at 100% CPU with the container "Up (unhealthy)" forever, which is a failure no supervisor can see. |
 
 A refused value ends the process. Every bound above is checked before the edge
@@ -960,6 +962,43 @@ The rulings, in the order they matter:
   `readOnlyTokenConfigured`, so an operator can check from outside that the key
   they wrote took effect instead of guessing from a 401.
 
+### A change to the config leaves a record
+
+`GET /admin-api/changes` answers what changed on this edge, when, and through
+which surface — newest first, capped and paged like every other listing,
+filterable by `section` and `since`, and readable by the read-only token because
+it is a read.
+
+```bash
+curl -H "X-Admin-Token: $TOKEN" 'http://edge:8080/admin-api/changes?section=block&limit=5'
+```
+
+One row per deliberate change: a block, exemption, path rule or country decision
+added, changed or removed; a policy update; a config import. A policy record says
+what moved (`mode Enforce->Off, streakThreshold 3->4`) rather than only that
+something did.
+
+What the record deliberately does **not** do:
+
+* **It is not a request log.** The project keeps no request log and this does not
+  start one: the rows are about decisions somebody made, never about visitors.
+* **Engine bans are not in it.** A ban the engine earned is not a decision
+  somebody made, and the block row already carries its evidence — consecutive
+  refusals, status code, path, user agent, country, city. Logging bans would
+  answer a different question and grow the table at the rate of traffic.
+* **An import is one record per section, not one per row.** A 2 000-row document
+  would otherwise bury the table whose whole use is being readable; the record
+  says `3 added, 1 already there, 0 past expiry, 0 rejected`.
+* **It names the surface, not a person.** `operator` for an API write, `import`
+  for a transferred document. The edge has one admin token; a log that implied
+  per-person attribution it cannot provide would be a false record, which is
+  worse than no record.
+* **A record that cannot be written never undoes the change it describes.**
+  Enforcement is the product, so the change stands and the failure is counted —
+  `changeWriteFailures`, `changesNotWritten`, `changeLastError` on
+  `/admin-api/state` — because "the config changed and the record of it did not
+  land" has to be a sentence an operator can read.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1143,10 +1182,10 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
-alert-push queue, the config transfer, the second token and the startup refusals on it: build
-0 warnings / 0 errors, unit **307/307**, integration **286/286 in 37 s**, console **90
-assertions, 0 failed**, smoke **passed 113, failed 0**, and compose **267 passed, 0 failed**
-against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
+alert-push queue, the config transfer, the second token, the startup refusals and the change
+log on it: build 0 warnings / 0 errors, unit **313/313**, integration **298/298 in 23 s**,
+console **90 assertions, 0 failed**, smoke **passed 127, failed 0**, and compose **278 passed,
+0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
 middleware pipeline without being handled by application code" for every request,
@@ -1333,6 +1372,10 @@ Stated, because a defence that hides its failure modes is not a defence.
   same surface as the admin API with the same token, so a scrape is a
   credentialed request. Per-source metrics are out for the same reason the project
   keeps no request log.
+* **The change log remembers decisions, not people.** It answers what changed,
+  when and through which surface, and it stops there: one admin token means the
+  edge cannot say which human wrote a rule, and a record that implied it would be
+  a false one. Attribution needs identities the deployment does not have.
 * **The exported document is a capability, not a backup.** It carries the
   operator's decisions — every operator block, exemption, path rule, country
   decision and the policy that bounds them — and nothing about traffic: no
