@@ -187,6 +187,11 @@ internal static class MetricsEndpoint
                 "Deliveries the endpoint accepted, counted as rows rather than as an "
                 + "in-process counter, so the answer survives a restart.")
                 .With(queue.Delivered));
+            families.Add(MetricFamily.Counter("openwaf_alert_push_attempts_total",
+                "HTTP attempts the queue has made against the endpoint, over every row it has "
+                + "ever held. Attempts per delivery is what separates an endpoint that refuses "
+                + "everything from one that refuses occasionally.")
+                .With(queue.Attempts));
             families.Add(MetricFamily.Counter("openwaf_alert_push_given_up_total",
                 "Deliveries that ran out of attempts. This is the number that says "
                 + "'nobody was told', as distinct from 'we are still asking'.")

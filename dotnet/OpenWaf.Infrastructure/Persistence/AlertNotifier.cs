@@ -94,7 +94,7 @@ public sealed class AlertNotifier : BackgroundService
     private readonly Channel<byte> _wake = Channel.CreateBounded<byte>(
         new BoundedChannelOptions(16) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
 
-    private volatile PushQueueCounts _counts = new(0, 0, 0, null, null);
+    private volatile PushQueueCounts _counts = new(0, 0, 0, null, null, 0);
     private DateTimeOffset _countsAt = DateTimeOffset.MinValue;
 
     /// <summary>Host only, never the URL: webhook URLs routinely carry the
@@ -325,7 +325,7 @@ public sealed class AlertNotifier : BackgroundService
     /// it, not as this process last cached it.</summary>
     public async Task<PushQueueCounts> ReadCountsAsync(CancellationToken ct = default)
     {
-        if (_url is null) return new PushQueueCounts(0, 0, 0, null, null);
+        if (_url is null) return new PushQueueCounts(0, 0, 0, null, null, 0);
         using var scope = _scopeFactory.CreateScope();
         return await PushQueueCounts.QueryAsync(scope.ServiceProvider.GetRequiredService<OpenWafDbContext>(), ct);
     }
@@ -339,7 +339,8 @@ public sealed class AlertNotifier : BackgroundService
 /// count of rows rather than an in-process counter, so the answer survives a
 /// restart and agrees between edges sharing the database.</summary>
 public sealed record PushQueueCounts(
-    int Pending, int Delivered, int GivenUp, string? LastError, DateTimeOffset? OldestPendingAt)
+    int Pending, int Delivered, int GivenUp, string? LastError, DateTimeOffset? OldestPendingAt,
+    int Attempts)
 {
     public static async Task<PushQueueCounts> QueryAsync(OpenWafDbContext db, CancellationToken ct)
     {
@@ -350,6 +351,10 @@ public sealed record PushQueueCounts(
             await db.AlertPushes.CountAsync(p => p.GivenUpAt != null, ct),
             await db.AlertPushes.Where(p => p.LastError != null)
                 .OrderByDescending(p => p.Attempts).Select(p => p.LastError).FirstOrDefaultAsync(ct),
-            await pending.OrderBy(p => p.CreatedAt).Select(p => p.CreatedAt).FirstOrDefaultAsync(ct));
+            await pending.OrderBy(p => p.CreatedAt).Select(p => p.CreatedAt).FirstOrDefaultAsync(ct),
+            // Every attempt every row has made, including rows that have since landed. It is
+            // the one number that says how hard the edge has been trying: pending and given-up
+            // say what the queue holds, this says what it cost.
+            (int) await db.AlertPushes.SumAsync(p => p.Attempts, ct));
     }
 }

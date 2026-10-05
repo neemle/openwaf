@@ -797,6 +797,7 @@ note = t.Note
             alertPushGivenUp = pushQueue.GivenUp,
             alertPushLastError = pushQueue.LastError,
             alertPushOldestPendingAt = pushQueue.OldestPendingAt,
+            alertPushAttempts = pushQueue.Attempts,
             retentionPruneFailures = durability.Get(DurabilityHealth.Retention).Failures,
             retentionLastError = durability.Get(DurabilityHealth.Retention).LastError,
             retentionLastPruneAt = durability.Get(DurabilityHealth.Retention).LastSuccessAt,

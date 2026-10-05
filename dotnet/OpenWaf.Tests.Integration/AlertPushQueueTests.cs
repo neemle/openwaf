@@ -230,7 +230,7 @@ public sealed class AlertPushQueueTests
         // Wait on the queue, not on the bodies: a body arrives a moment before the
         // row that produced it is marked delivered, and an assertion written
         // against the wire would read the database mid-write.
-        PushQueueCounts queueA = new(0, 0, 0, null, null), queueB = new(0, 0, 0, null, null);
+        PushQueueCounts queueA = new(0, 0, 0, null, null, 0), queueB = new(0, 0, 0, null, null, 0);
         var deadline = DateTime.UtcNow.AddSeconds(25);
         while (DateTime.UtcNow < deadline)
         {
@@ -283,6 +283,7 @@ public sealed class AlertPushQueueTests
         Assert.Matches(@"openwaf_alert_push_pending [1-9]", body);
         Assert.Contains("openwaf_alert_push_delivered_total 0", body);
         Assert.Contains("openwaf_alert_push_given_up_total 0", body);
+        Assert.Matches(@"openwaf_alert_push_attempts_total [1-9]", body);
         Assert.Contains("openwaf_alert_push_oldest_pending_age_seconds", body);
     }
 }

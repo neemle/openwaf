@@ -149,8 +149,9 @@ check 'the live blocks gauge counts the engine ban' 1 \
 # way. No endpoint is configured in this scene, so the honest answer is three
 # zeros — and a gauge that is missing is a different failure from a gauge that
 # says 0, which is why msample's empty answer fails the check.
-check 'the push queue is published as gauges as well' '0 0 0' \
-  "$(msample 'openwaf_alert_push_pending ') $(msample 'openwaf_alert_push_delivered_total ') $(msample 'openwaf_alert_push_given_up_total ')"
+check 'the push queue is published as gauges as well' '0 0 0 0' \
+  "$(msample 'openwaf_alert_push_pending ') $(msample 'openwaf_alert_push_delivered_total ') \
+$(msample 'openwaf_alert_push_given_up_total ') $(msample 'openwaf_alert_push_attempts_total ')"
 # The aggregate-only invariant, asserted over the whole body with the markers
 # from the scene above actually in the database behind it.
 check 'the body names no address, no path and no operator note' yes \

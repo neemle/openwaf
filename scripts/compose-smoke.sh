@@ -1406,8 +1406,9 @@ check 'the verdict counter counts the rule refusal this stack just made' 'yes' \
   "$([ "$(msample 'openwaf_requests_total{verdict="block_rule"} ')" -gt 0 ] 2>/dev/null && echo yes || echo no)"
 check 'the schema gauge says nothing the build needs is missing' '0' \
   "$(msample 'openwaf_schema_missing_tables ')"
-check 'the push queue is published as gauges on the shipped image' '0 0 0' \
-  "$(msample 'openwaf_alert_push_pending ') $(msample 'openwaf_alert_push_delivered_total ') $(msample 'openwaf_alert_push_given_up_total ')"
+check 'the push queue is published as gauges on the shipped image' '0 0 0 0' \
+  "$(msample 'openwaf_alert_push_pending ') $(msample 'openwaf_alert_push_delivered_total ') \
+$(msample 'openwaf_alert_push_given_up_total ') $(msample 'openwaf_alert_push_attempts_total ')"
 check 'the write counters are published even on a healthy stack' '0' \
   "$(msample 'openwaf_write_failures_total{pillar="bans"} ')"
 check 'the body names no address from the scene above' 'yes' \
