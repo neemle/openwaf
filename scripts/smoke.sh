@@ -88,6 +88,39 @@ check() {
 }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 from() { printf 'http://127.0.0.1:%s/%s' "$EDGE_PORT" "$1"; }   # usage: from path  + -H "X-Forwarded-For: ip"
+# A startup refusal has to leave a process that is GONE. Measured on the shipped
+# image (OPEN-63): an unhandled exception at startup prints the reason and then
+# the process sits at 100% CPU inside the runtime's crash path, so the container
+# stays Up forever and the supervisor restarts nothing. This starts the edge with
+# one bad value, waits for it to leave on its own, and answers its exit code - or
+# "hung" if it is still there after 20 seconds. A gate that simply waited on the
+# process could not tell the two apart.
+refused_rc() {   # $1 = KEY=VALUE to override, $2 = where to put the output
+  local override="$1" log="$2"
+  local db="/tmp/openwaf-smoke-refused-$$.db"
+  rm -f "$db"
+  env ASPNETCORE_URLS="http://127.0.0.1:$((EDGE_PORT+9))" \
+    OPENWAF_ADMIN_TOKEN="$TOKEN" \
+    ConnectionStrings__OpenWaf="Data Source=$db" \
+    "$override" \
+    dotnet "$BIN" --contentRoot "$BIN_DIR" >"$log" 2>&1 &
+  local pid=$! rc=''
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null
+      rc=$?
+      break
+    fi
+    sleep 0.5
+  done
+  if [ -z "$rc" ]; then
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    rc=hung
+  fi
+  rm -f "$db" "$db-shm" "$db-wal"
+  printf '%s' "$rc"
+}
 
 echo "edge :$EDGE_PORT   upstream :$UP_PORT   db $DB"
 
@@ -379,6 +412,28 @@ check 'it names both keys in the reason' yes \
 check 'and it never prints the secret' yes \
   "$(grep -q "$TOKEN" "$BAD_LOG" && echo no || echo yes)"
 rm -f "$BAD_DB" "$BAD_DB-shm" "$BAD_DB-wal" "$BAD_LOG"
+
+echo '- a startup refusal leaves, it does not sit there'
+# Every bound this build refuses to run with, asserted the same way: the process
+# goes away by itself with code 1 and the reason names the key. These are the
+# refusals that are NOT written in one place - each is raised by the type that
+# owns the bound - so the assertion is what keeps the convention from rotting.
+for bad in 'OpenWaf__State__RefreshTtlSeconds=0' \
+           'OpenWaf__Policy__ObservationRetentionDays=0' \
+           'OpenWaf__Alerts__MaxPushAttempts=0' \
+           'OpenWaf__Alerts__PushRetrySeconds=0'; do
+  key=${bad%%=*}
+  # The validators name the key in the appsettings spelling (OpenWaf:State:...),
+  # not the environment spelling, so the grep converts it before asking.
+  msg_key=${bad%%=*}
+  msg_key=${msg_key//__/:}
+  refused_log="/tmp/openwaf-smoke-refused-$$.log"
+  refused_code=$(refused_rc "$bad" "$refused_log")
+  check "a bad $key exits instead of spinning" 1 "$refused_code"
+  check "  and the reason names the key" yes \
+    "$(grep -q "$msg_key" "$refused_log" && echo yes || echo no)"
+done
+rm -f "$refused_log"
 
 echo '- volume budget'
 STATE0_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"

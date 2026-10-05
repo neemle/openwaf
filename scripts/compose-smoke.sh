@@ -1526,10 +1526,9 @@ check 'and that row is removable again, so the volume stays clean' '200' \
 check 'an unknown token is still 401 on the shipped image' '401' \
   "$(code -H "X-Admin-Token: not-a-token" "$EDGE/admin-api/state")"
 
-# The configuration the shipped image refuses to start with, run as a container:
-# a read-only token that is also the admin token. Asserted against the image
-# rather than only the source, because "refused at startup" is a claim about what
-# an operator who configures this actually gets.
+# The configuration the shipped image refuses to start with, run as a container.
+# Asserted against the image rather than only the source, because "refused at
+# startup" is a claim about what an operator who configures this actually gets.
 BAD_LOG=/tmp/openwaf-compose-bad-$$.log
 # Started detached and polled, not waited on: the assertion is that the process
 # LEAVES. A refusal that prints its reason and then keeps running is a container
@@ -1553,6 +1552,38 @@ check 'it names both keys in the reason' 'yes' \
   "$(grep -q 'OpenWaf__Admin__ReadOnlyToken' "$BAD_LOG" && grep -q 'OpenWaf__Admin__Token' "$BAD_LOG" && echo yes || echo no)"
 check 'and it never prints the secret' 'yes' \
   "$(grep -q "$OPENWAF_ADMIN_TOKEN" "$BAD_LOG" && echo no || echo yes)"
+rm -f "$BAD_LOG"
+
+echo '- every startup refusal leaves the container, it does not sit there'
+# The same claim as the scene above, over the bounds this build refuses to run
+# with. Each is raised by the type that owns it - the TTL during host start, the
+# retention window through the policy, the alert bounds in the entry point - so
+# the gate is what keeps the convention from rotting back into a printed
+# complaint and a container that burns a core forever.
+for bad in 'OpenWaf__State__RefreshTtlSeconds=0' \
+           'OpenWaf__Policy__ObservationRetentionDays=0' \
+           'OpenWaf__Alerts__MaxPushAttempts=0'; do
+  key=${bad%%=*}
+  # The validators name the key in the appsettings spelling (OpenWaf:State:...),
+  # not the environment spelling, so the grep converts it before asking.
+  msg_key=${bad%%=*}
+  msg_key=${msg_key//__/:}
+  bad_name="openwaf-refused-$$"
+  docker compose run -d --name "$bad_name" -e "$bad" edge >/dev/null 2>&1
+  bad_rc=''
+  for _ in $(seq 1 30); do
+    if [ "$(docker inspect -f '{{.State.Status}}' "$bad_name" 2>/dev/null)" = exited ]; then
+      bad_rc=$(docker inspect -f '{{.State.ExitCode}}' "$bad_name" 2>/dev/null)
+      break
+    fi
+    sleep 1
+  done
+  docker logs "$bad_name" >"$BAD_LOG" 2>&1
+  docker rm -f "$bad_name" >/dev/null 2>&1
+  check "a bad $key leaves the shipped image with code 1" '1' "$bad_rc"
+  check "  and the reason names the key" 'yes' \
+    "$(grep -q "$msg_key" "$BAD_LOG" && echo yes || echo no)"
+done
 rm -f "$BAD_LOG"
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"

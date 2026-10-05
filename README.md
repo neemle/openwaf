@@ -269,6 +269,17 @@ process registers:
 | `OpenWaf:Alerts:PushRetrySeconds` | `30` | the base of the backoff between attempts: attempt *n* waits `base × 2^(n−1)`, capped at 30 minutes per step, because exponential growth from a 30-second base reaches a day in eight steps and a day is not a retry interval for a page meant to fire at 03:00. 1–3600 whole seconds, same startup refusal — a 0-second interval against a dead endpoint is a busy loop. |
 | `OpenWaf:Admin:ReadOnlyToken` (OPEN-62) | empty | a second token that can read every operator surface and change none of it. Unset means the level does not exist and the admin token is the only one there is. The level is decided by the request method — GET, HEAD and OPTIONS read, everything else writes — so a write endpoint added later is behind the rule without anyone remembering to mark it, and forgetting fails closed. `GET /admin-api/export` is the one read deliberately held to the admin token, because the document is a capability. A value equal to the admin token (compared after trimming, because env files add newlines) aborts startup naming both keys and never the secret, and it exits 1 rather than throwing: measured on the shipped image, an unhandled exception there printed the reason and then spun at 100% CPU with the container "Up (unhealthy)" forever, which is a failure no supervisor can see. |
 
+A refused value ends the process. Every bound above is checked before the edge
+serves a request, and a refusal is a written reason naming the key and the value
+plus **exit code 1** — the same code for every one of them, so a supervisor can
+tell "refused to start" from "an edge that died while serving". That form was a
+bug, not a style: measured on the shipped image, an unhandled exception during
+startup printed the reason and then the process sat at 100% CPU inside the
+runtime's crash path, leaving the container `Up (unhealthy)` forever with no exit
+code — compose reported nothing, k8s restarted nothing, and the only symptom was
+a spinning core. The gates assert the process **leaves** (started detached,
+polled for an exit), because waiting on it cannot tell a refusal from a hang.
+
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
 
@@ -1132,10 +1143,10 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
-alert-push queue, the config transfer and the second token on it: build 0 warnings / 0 errors,
-unit **307/307**, integration **286/286 in 26 s**, console **90 assertions, 0 failed**, smoke
-**passed 105, failed 0**, and compose **261 passed, 0 failed** against the built image at
-262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
+alert-push queue, the config transfer, the second token and the startup refusals on it: build
+0 warnings / 0 errors, unit **307/307**, integration **286/286 in 37 s**, console **90
+assertions, 0 failed**, smoke **passed 113, failed 0**, and compose **267 passed, 0 failed**
+against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
 middleware pipeline without being handled by application code" for every request,

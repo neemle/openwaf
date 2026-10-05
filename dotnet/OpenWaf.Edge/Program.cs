@@ -86,16 +86,28 @@ builder.Services.AddSingleton<DurabilityHealth>();
 var alertWebhookUrl = builder.Configuration["OpenWaf:Alerts:WebhookUrl"];
 if (string.IsNullOrWhiteSpace(alertWebhookUrl))
     alertWebhookUrl = Environment.GetEnvironmentVariable("OPENWAF_ALERT_WEBHOOK_URL");
-var alertWebhookTimeout = AlertNotifier.ParseTimeoutSeconds(
-    builder.Configuration["OpenWaf:Alerts:WebhookTimeoutSeconds"]);
-// How hard to try, and how long to wait between tries (OPEN-60). Validated here
-// rather than defaulted: MaxPushAttempts=0 means "never tell anybody" and a
-// 0-second retry against a dead endpoint is a busy loop, and neither is what the
-// operator meant when they wrote the number.
-var alertPushAttempts = PushRetryPolicy.ParseMaxAttempts(
-    builder.Configuration["OpenWaf:Alerts:MaxPushAttempts"]);
-var alertPushRetrySeconds = PushRetryPolicy.ParseRetrySeconds(
-    builder.Configuration["OpenWaf:Alerts:PushRetrySeconds"]);
+// The three alert bounds are parsed here, before the host exists, so they need
+// the same clean exit as the refusals that surface during host start (OPEN-63):
+// an unhandled exception on the shipped image prints the reason and then spins
+// at full CPU instead of leaving.
+int alertWebhookTimeout, alertPushAttempts, alertPushRetrySeconds;
+try
+{
+    alertWebhookTimeout = AlertNotifier.ParseTimeoutSeconds(
+        builder.Configuration["OpenWaf:Alerts:WebhookTimeoutSeconds"]);
+    // How hard to try, and how long to wait between tries (OPEN-60). Validated
+    // here rather than defaulted: MaxPushAttempts=0 means "never tell anybody"
+    // and a 0-second retry against a dead endpoint is a busy loop, and neither
+    // is what the operator meant when they wrote the number.
+    alertPushAttempts = PushRetryPolicy.ParseMaxAttempts(
+        builder.Configuration["OpenWaf:Alerts:MaxPushAttempts"]);
+    alertPushRetrySeconds = PushRetryPolicy.ParseRetrySeconds(
+        builder.Configuration["OpenWaf:Alerts:PushRetrySeconds"]);
+}
+catch (Exception ex)
+{
+    return RefuseStartup(ex.Message);
+}
 builder.Services.AddSingleton<AlertNotifier>(sp => new AlertNotifier(
     sp.GetRequiredService<IServiceScopeFactory>(),
     sp.GetRequiredService<DurabilityHealth>(),
@@ -258,15 +270,8 @@ if (string.IsNullOrWhiteSpace(readOnlyToken))
 // pipes startup output to.
 if (AdminTokenPolicy.ExplainConfigurationProblem(adminToken, readOnlyToken) is { } tokenProblem)
 {
-    // A clean exit, not a throw. Measured on the shipped image: an unhandled
-    // exception here prints the reason and then the process sits at 100% CPU
-    // inside the runtime's crash path instead of leaving - the container stays
-    // "Up (unhealthy)" forever, so the supervisor sees no failure, restarts
-    // nothing, and the operator has to notice a spinning process to learn the
-    // edge never started. Refusing to start is only useful if the process
-    // actually goes away and leaves a non-zero code behind.
-    Console.Error.WriteLine(tokenProblem);
-    return 1;
+    // A clean exit, not a throw - see RefuseStartup for the measurement.
+    return RefuseStartup(tokenProblem);
 }
 
 app.MapAdminApi(adminToken, readOnlyToken);
@@ -283,8 +288,54 @@ if (!app.Environment.IsProduction())
 
 app.MapReverseProxy();
 
-app.Run();
-return 0;
+// Did this process ever reach the point of serving? It decides what an
+// exception leaving app.Run means.
+var startedServing = false;
+app.Lifetime.ApplicationStarted.Register(() => startedServing = true);
+
+try
+{
+    app.Run();
+    return 0;
+}
+catch (Exception ex) when (!startedServing)
+{
+    // A startup refusal. Most of them are not written here: the TTL, the two
+    // retention windows, the push-attempt and retry bounds and the webhook
+    // timeout are validated by the types that own them, and they surface during
+    // host start, when a hosted service resolves the service whose factory
+    // parsed the value.
+    //
+    // Catching it here rather than letting it go was measured, not guessed. On
+    // the shipped image an unhandled exception during host start prints the
+    // reason and then the process sits at 100% CPU inside the runtime's crash
+    // path: the container stays "Up (unhealthy)" forever, there is no exit code,
+    // and the supervisor - compose, k8s, a systemd unit - sees a running edge
+    // and restarts nothing. The refusal sentence itself was already correct;
+    // only its form was unreadable.
+    //
+    // The startedServing guard is what keeps "refused to start" and "an edge
+    // that died while serving" from collapsing into one exit code. After the
+    // application has started, an exception leaving app.Run is not a
+    // configuration the operator mistyped, and it must not be reported as one.
+    return RefuseStartup(ex.Message);
+}
+
+/// <summary>
+/// The one way this process says "I will not start": the reason on stderr and
+/// exit code 1. Every startup refusal goes through here so the exit code is the
+/// same for all of them, which is what lets a supervisor and a script tell
+/// "refused to start" from "crashed later" - the crash path leaves a different
+/// code and a stack trace, and a spinning container leaves neither.
+///
+/// The reason is written as given. The validators own their sentences and each
+/// one names the key and the offending value; none of them prints a secret.
+/// </summary>
+static int RefuseStartup(string reason)
+{
+    Console.Error.WriteLine($"the edge refused to start: {reason}");
+    return 1;
+}
 
 /// <summary>Marker for <c>WebApplicationFactory</c> in the integration tests.</summary>
 public partial class Program;
