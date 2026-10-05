@@ -1757,6 +1757,185 @@ note = t.Note
             });
         });
 
+        // What would this ban touch? (OPEN-75). The dry run answers one named
+        // request and the horizon answers what stops being enforced soon. Neither
+        // answers the question asked BEFORE the write, and both failures it
+        // prevents are silent: a /24 written over an office block refuses people
+        // who were never the target, and a range written inside an existing
+        // exemption refuses nobody at all — the operator sees 204 and moves on.
+        //
+        // The answer is not a second implementation of the pillar order. It is the
+        // real DecisionEngine run over a snapshot with the proposed entry added,
+        // over the sources this edge is actually watching inside the match — the
+        // same trick the horizon uses for "what answers afterwards", for the same
+        // reason: a preview that disagrees with the wire is worse than no preview.
+        group.MapGet("/impact", async (string? match, string? path, int? limit,
+            EdgeStateStore state, IGeoIpLookup geo, OpenWafDbContext db,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "match", "path", "limit"))
+                return Results.BadRequest(new { error = unknown });
+            if (string.IsNullOrWhiteSpace(match))
+                return Results.BadRequest(new {
+                    error = "match is required: an address or a CIDR, the same value the write takes"
+                });
+            // Normalised by the write path's own code, so the preview answers
+            // about the row the write would create and refuses a match the write
+            // would refuse, in the write's words. 198.51.100.37/24 and
+            // 198.51.100.0/24 are one row, and a preview of a third spelling
+            // would be a preview of nothing.
+            if (!NetworkBans.TryNormalize(match.Trim(), out var normalized, out var inputError))
+                return Results.BadRequest(new { error = inputError });
+            var askedPath = string.IsNullOrWhiteSpace(path) ? "/" : path!.Trim();
+            if (!askedPath.StartsWith('/'))
+                return Results.BadRequest(new { error = $"path must start with /; got \"{askedPath}\"" });
+            var take = limit ?? ImpactDefaultLimit;
+            if (take < ImpactMinLimit || take > ImpactMaxLimit)
+                return Results.BadRequest(new { error = $"limit must be {ImpactMinLimit}..{ImpactMaxLimit}; got {limit}" });
+
+            var now = DateTimeOffset.UtcNow;
+            var snapshot = state.GetOrRefresh();
+            var policy = snapshot.Policy;
+            var isRange = NetworkBans.IsRangeSyntax(normalized);
+
+            // The address that stands for a match. The network address of a
+            // network is inside it, so the engine can be asked about it, and a
+            // source key carries a prefix the engine cannot be asked with.
+            static string? ProbeOf(string? keyOrMatch)
+            {
+                if (string.IsNullOrWhiteSpace(keyOrMatch) || keyOrMatch == "*") return null;
+                var slash = keyOrMatch.IndexOf('/');
+                return slash < 0 ? keyOrMatch : keyOrMatch[..slash];
+            }
+
+            var probe = ProbeOf(normalized);
+            // The key the write would file it under, which for a bare address is
+            // this edge's group for it — with a /29 key, banning one address
+            // reaches the whole group, and the preview has to say so rather than
+            // answer about one address.
+            var key = SourceKey.For(probe ?? normalized, policy);
+
+            bool Inside(string? sourceKey)
+            {
+                var p = ProbeOf(sourceKey);
+                if (p is null) return false;
+                return isRange
+                    ? NetworkMatch.Matches(p, normalized)
+                    : string.Equals(SourceKey.For(p, policy), key, StringComparison.Ordinal);
+            }
+
+            // The snapshot with the proposed entry added and nothing else
+            // changed. Nothing is written anywhere: this is the state the next
+            // request would be answered from if the operator pressed save, and
+            // the engine that reads it is the one on the wire.
+            var after = isRange
+                ? snapshot with
+                {
+                    OperatorRanges = new NetworkBanIndex(snapshot.OperatorRanges.Bans.Append(
+                        new NetworkBan { Match = normalized, CreatedAt = now, Reason = "impact preview" }))
+                }
+                : snapshot with
+                {
+                    OperatorBlocks = WithProposedBlock(snapshot.OperatorBlocks, new BlockEntry
+                    {
+                        SourceKey = key, Source = BlockSource.Operator, CreatedAt = now,
+                        Reason = "impact preview"
+                    })
+                };
+
+            // The sources to ask about: everything this edge is watching inside
+            // the match. An observation is a source it has seen; a streak is one
+            // it is counting right now, and that is the one an operator is about
+            // to ban. The match's own address is always asked, because "nothing
+            // has been seen inside this range" and "the preview did not look" are
+            // different answers.
+            var inside = new List<ImpactSource>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var o in await db.Observations.AsNoTracking().ToListAsync(ct))
+            {
+                if (!Inside(o.SourceKey) || !seen.Add(o.SourceKey)) continue;
+                inside.Add(new ImpactSource(o.SourceKey, o.LastSeenAt, o.TotalRefusals,
+                    o.MaxConsecutiveRefusals, "seen"));
+            }
+            foreach (var t in await db.Streaks.AsNoTracking().ToListAsync(ct))
+            {
+                if (!Inside(t.SourceKey) || !seen.Add(t.SourceKey)) continue;
+                inside.Add(new ImpactSource(t.SourceKey, t.LastSeenAt, t.TotalRefusals,
+                    t.MaxConsecutiveRefusals, "standing streak"));
+            }
+            if (seen.Add(key))
+                inside.Add(new ImpactSource(key, now, 0, 0, "the match itself"));
+            inside.Sort((a, b) => b.LastSeenAt.CompareTo(a.LastSeenAt));
+            var probed = inside.Take(take).ToList();
+
+            var newlyRefused = 0;
+            var alreadyRefused = 0;
+            var stillPassing = 0;
+            var rows = new List<ImpactRow>();
+            foreach (var s in probed)
+            {
+                var p = ProbeOf(s.Key) ?? s.Key;
+                var country = policy.Geo == GeoMode.Off ? null : geo.Lookup(p);
+                var before = DecisionEngine.Decide(snapshot, p, askedPath, now, country);
+                var then = DecisionEngine.Decide(after, p, askedPath, now, country);
+                string change;
+                if (!before.IsBlocked && then.IsBlocked) { change = "newly refused"; newlyRefused++; }
+                else if (before.IsBlocked) { change = "already refused"; alreadyRefused++; }
+                else { change = "still passes"; stillPassing++; }
+                rows.Add(new ImpactRow(s.Key, s.Kind, s.LastSeenAt, s.Refusals, s.WorstRun,
+                    EdgeVerdictLabel.For(before.Verdict), AnsweredBefore(before),
+                    EdgeVerdictLabel.For(then.Verdict), AnsweredAfter(then), change));
+            }
+
+            // What already answers for the match's own address, and the live
+            // exemptions that outrank the write. An exemption is not a footnote
+            // here: it is the reason a ban can be written and refuse nobody, and
+            // the operator has to see it before the 204, not after the complaint.
+            var selfCountry = policy.Geo == GeoMode.Off ? null : geo.Lookup(probe ?? normalized);
+            var self = DecisionEngine.Decide(snapshot, probe ?? normalized, askedPath, now, selfCountry);
+            object? alreadyCoveredBy = self.IsBlocked
+                ? new { verdict = EdgeVerdictLabel.For(self.Verdict), by = AnsweredBefore(self) }
+                : null;
+            var outranked = snapshot.AllowEntries
+                .Where(a => a.IsLive(now) && NetworkMatch.Matches(probe ?? normalized, a.Match))
+                .Select(a => (object)new { match = a.Match, note = a.Note, expiresAt = a.ExpiresAt })
+                .ToList();
+            var exemptionsInside = snapshot.AllowEntries
+                .Where(a => a.IsLive(now) && Inside(a.Match)
+                    && !NetworkMatch.Matches(probe ?? normalized, a.Match))
+                .Select(a => (object)new { match = a.Match, note = a.Note, expiresAt = a.ExpiresAt })
+                .ToList();
+
+            return Results.Ok(new
+            {
+                match = normalized,
+                kind = isRange ? "range" : "address",
+                filedUnder = key,
+                path = askedPath,
+                asOf = now,
+                scope = "snapshot+database",
+                probed = probed.Count,
+                limit = take,
+                truncated = inside.Count > probed.Count,
+                counts = new { newlyRefused, alreadyRefused, stillPassing },
+                wouldRefuse = newlyRefused > 0,
+                changesNothing = newlyRefused == 0,
+                alreadyCoveredBy,
+                // Live exemptions that cover the match's own address: the ban is
+                // written after them in the pillar order, so it does not reach
+                // this address at all.
+                outrankedBy = outranked,
+                exemptionsInside,
+                sources = rows,
+                note = newlyRefused == 0
+                    ? "this write would change nothing for any source this edge is watching inside the match; "
+                        + "outrankedBy names the exemptions that already answer there"
+                    : $"{newlyRefused} source(s) this edge is watching inside the match would be refused by "
+                        + "this write and are not refused today; sources outside the match are not probed",
+                wrote = false
+            });
+        });
+
         // The enforcement horizon (OPEN-72). Every dated entry this edge holds —
         // an operator's block, a range, an engine ban, an exemption, a path rule, a
         // path budget — stops answering on its own, and nothing anywhere shows what
@@ -2161,6 +2340,13 @@ note = t.Note
     private const int HistoryMinLimit = 1;
     private const int HistoryMaxLimit = 2000;
 
+    // What would this ban touch? (OPEN-75). Fifty sources is the default because
+    // that is more than an operator can read at once, and two hundred is the
+    // ceiling because past that the preview is a report, not a decision aid.
+    private const int ImpactDefaultLimit = 50;
+    private const int ImpactMinLimit = 1;
+    private const int ImpactMaxLimit = 200;
+
     // Where does this appear? (OPEN-74). Two characters is the floor because a
     // one-character search is a dump of every store rather than an answer; 128 is
     // the ceiling because it is the longest target the change log stores, so a
@@ -2290,6 +2476,45 @@ note = t.Note
     /// octet gets "pass" for an address that is not the one they meant, and the
     /// whole value of the surface is that its answer is about a named request.
     /// </summary>
+    /// <summary>The snapshot's operator blocks plus the one this preview is
+    /// asking about, without touching the snapshot itself (OPEN-75). The
+    /// proposed row replaces whatever the operator already has on that key, which
+    /// is what the write would do — POST on an existing key updates the row.</summary>
+    private static IReadOnlyDictionary<string, BlockEntry> WithProposedBlock(
+        IReadOnlyDictionary<string, BlockEntry> existing, BlockEntry proposed)
+    {
+        var copy = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
+        foreach (var kv in existing) copy[kv.Key] = kv.Value;
+        copy[proposed.SourceKey] = proposed;
+        return copy;
+    }
+
+    /// <summary>What answers for a source today. Named from the decision the
+    /// engine returned, never re-derived: the row that refused it is the thing an
+    /// operator goes looking for in the listings.</summary>
+    private static string? AnsweredBefore(OpenWaf.Domain.Engine.EdgeDecision d) => d.Verdict switch
+    {
+        OpenWaf.Domain.Engine.EdgeVerdict.BlockOperator => d.Range ?? d.SourceKey ?? "the operator's list",
+        OpenWaf.Domain.Engine.EdgeVerdict.BlockEngine => d.SourceKey ?? "this edge's own ban",
+        OpenWaf.Domain.Engine.EdgeVerdict.BlockRule => d.RulePattern is { } p ? $"path rule {p}" : d.Reason ?? "a path rule",
+        OpenWaf.Domain.Engine.EdgeVerdict.GeoReject => d.Reason ?? "a country rule",
+        _ => null
+    };
+
+    /// <summary>What answers for a source once the proposed entry is in place.
+    /// A pass is answered too, because "still passes, and this exemption is why"
+    /// is the sentence that tells an operator their ban will do nothing.</summary>
+    private static string? AnsweredAfter(OpenWaf.Domain.Engine.EdgeDecision d) => d.Verdict switch
+    {
+        OpenWaf.Domain.Engine.EdgeVerdict.PassAllowlisted => "an allow entry",
+        OpenWaf.Domain.Engine.EdgeVerdict.PassBypassed => "an always-pass path",
+        OpenWaf.Domain.Engine.EdgeVerdict.BlockOperator => d.Range ?? d.SourceKey ?? "the operator's list",
+        OpenWaf.Domain.Engine.EdgeVerdict.BlockEngine => d.SourceKey ?? "this edge's own ban",
+        OpenWaf.Domain.Engine.EdgeVerdict.BlockRule => d.RulePattern is { } p2 ? $"path rule {p2}" : d.Reason ?? "a path rule",
+        OpenWaf.Domain.Engine.EdgeVerdict.GeoReject => d.Reason ?? "a country rule",
+        _ => null
+    };
+
     private static bool IsAnAddress(string value)
     {
         if (!System.Net.IPAddress.TryParse(value, out var parsed)) return false;
@@ -2497,3 +2722,31 @@ internal sealed record SearchHit(
     bool? Live,
     DateTimeOffset? ExpiresAt,
     string Why);
+
+/// <summary>A source this edge is watching that falls inside the proposed match
+/// (OPEN-75). `Kind` says where it came from: an observation is a source the edge
+/// has seen, a standing streak is one it is counting right now, and the match's
+/// own address is always asked so an empty answer is not mistaken for an
+/// unanswered one.</summary>
+internal sealed record ImpactSource(
+    string Key,
+    DateTimeOffset LastSeenAt,
+    int Refusals,
+    int WorstRun,
+    string Kind);
+
+/// <summary>The same source answered twice: what the edge says today, and what it
+/// would say with the proposed entry in the snapshot. `Change` is the whole point
+/// of the surface — newly refused, already refused by something else, or still
+/// passing because something outranks the ban.</summary>
+internal sealed record ImpactRow(
+    string Source,
+    string Kind,
+    DateTimeOffset LastSeenAt,
+    int Refusals,
+    int WorstRun,
+    string Before,
+    string? BeforeBy,
+    string After,
+    string? AfterBy,
+    string Change);

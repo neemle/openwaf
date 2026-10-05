@@ -1272,6 +1272,140 @@ check 'the scene cleans itself' '0 0 0 0' \
      find_rows)"
 
 
+# What would this ban touch? (OPEN-75). The dry run answers one named request and
+# the horizon answers what stops soon; neither answers the question asked BEFORE
+# the write. Both failures are silent: a range written over an office block
+# refuses people who were never the target, and a range written under an existing
+# exemption refuses nobody at all — the operator sees 204 and moves on.
+echo '- what a ban would touch, before it is written'
+IMP_NET=192.0.2.192/29        # .192 - .199
+IMP_NET_Q=192.0.2.192%2F29
+IMP_A=192.0.2.193
+IMP_B=192.0.2.194
+IMP_FREE=192.0.2.195
+IMP_OUT=192.0.2.201
+impactq() { curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=$1${2:+&$2}"; }
+impact_rows() {
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/imp-b.json
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" -o /tmp/imp-a.json
+  python3 -c '
+import json
+print(len(json.load(open("/tmp/imp-b.json"))), len(json.load(open("/tmp/imp-a.json"))))'
+}
+imp_seen() {
+  # The observation writer is a pillar on its own timer, and the preview probes
+  # the sources the edge has actually recorded — so the scene has to wait for the
+  # rows its own traffic earned to land before it asks what a ban would touch.
+  # The flush interval is fifteen seconds,
+  # every fifteen seconds, so the wait is longer than one interval.
+  for _ in $(seq 1 45); do
+    n=$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/observations" \
+      | python3 -c '
+import json,sys
+print(sum(1 for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$IMP_A"'","'"$IMP_B"'")))')
+    if [ "$n" -ge 2 ]; then return 0; fi
+    sleep 1
+  done
+  # Not found. The scene does not fail here: the check that asked prints what it
+  # actually saw, and a wait that ends without the rows is a slower failure, not
+  # a hidden one.
+  return 0
+}
+allow_id_by_match() {
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" \
+    | python3 -c 'import sys,json;print(next((a["id"] for a in json.load(sys.stdin) if a["match"]==sys.argv[1]), 0))' "$1"
+}
+check 'the edge has seen sources inside the range and one outside it' '404 404 404' \
+  "$(code -H "X-Forwarded-For: $IMP_A" "$(from imp-a)") \
+$(code -H "X-Forwarded-For: $IMP_B" "$(from imp-b)") \
+$(code -H "X-Forwarded-For: $IMP_OUT" "$(from imp-c)")"
+check 'the edge has recorded the sources inside the range it is about to be asked about' 2 \
+  "$(imp_seen; curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/observations" \
+      | python3 -c '
+import json,sys
+print(sum(1 for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$IMP_A"'","'"$IMP_B"'")))')"
+check 'the preview names the sources inside the range it would newly refuse' '3 0 0' \
+  "$(impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+c=json.load(sys.stdin)["counts"]
+print(c["newlyRefused"], c["alreadyRefused"], c["stillPassing"])')"
+check 'it probes the watched sources and the ranges own address, not the one outside' yes \
+  "$(impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+src={r["source"] for r in d["sources"]}
+print("yes" if {"192.0.2.193","192.0.2.194","192.0.2.192"} <= src and "192.0.2.201" not in src
+      and all(r["change"]=="newly refused" for r in d["sources"])
+      and all(r["after"]=="block_operator" and r["afterBy"]=="192.0.2.192/29" for r in d["sources"])
+      else "no")')"
+check 'a bare address is previewed under the key this edge files it under' yes \
+  "$(impactq "$IMP_A" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print("yes" if d["kind"]=="address" and d["filedUnder"]=="192.0.2.193"
+      and d["probed"]==1 and d["wouldRefuse"] else "no")')"
+check 'the preview is a promise, not a write: the wire still answers the upstream' '404 404' \
+  "$(code -H "X-Forwarded-For: $IMP_A" "$(from imp-d)") \
+$(code -H "X-Forwarded-For: 192.0.2.197" "$(from imp-e)")"
+check 'an exemption inside the range is named as inside, and the ban will not reach it' yes \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$IMP_FREE"'","note":"the office inside"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow" >/dev/null; \
+     impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+ex=[a["match"] for a in d["exemptionsInside"]]
+print("yes" if ex==["192.0.2.195"] and d["counts"]["stillPassing"]==0
+      and d["wouldRefuse"] else "no")')"
+check 'an exemption that covers the whole match makes the ban refuse nobody' yes \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$IMP_NET"'","note":"the block is exempt"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow" >/dev/null; \
+     impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+out=[a["match"] for a in d["outrankedBy"]]
+print("yes" if d["changesNothing"] and not d["wouldRefuse"] and d["counts"]["newlyRefused"]==0
+      and out==["192.0.2.192/29"] and d["counts"]["stillPassing"]>=3 else "no")')"
+check 'a range already covered by a live one is named as a write that changes nothing' yes \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow/$(allow_id_by_match '192.0.2.192/29')" >/dev/null; \
+     code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"192.0.2.192/28","reason":"the whole netblock"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks" >/dev/null; \
+     impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+cov=d["alreadyCoveredBy"]
+print("yes" if d["changesNothing"] and cov and cov["verdict"]=="block_operator"
+      and cov["by"]=="192.0.2.192/28" and d["counts"]["alreadyRefused"]>=3 else "no")')"
+check 'a match the write would refuse is refused here in the writes words' '400 400 400 400 400' \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/impact") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=192.0.2.0/0") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=192.0.2") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=$IMP_NET_Q&path=wp-login") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=$IMP_NET_Q&limit=0")"
+check 'the read-only token previews, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=$IMP_NET_Q") \
+$(code "http://127.0.0.1:$EDGE_PORT/admin-api/impact?match=$IMP_NET_Q")"
+check 'previewing it six times wrote nothing: the stores hold the same rows' \
+  "$(impact_rows)" \
+  "$(for _ in 1 2 3; do impactq "$IMP_NET_Q" >/dev/null; impactq "$IMP_A" >/dev/null; done; impact_rows)"
+check 'the scene cleans itself' '0 0' \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=192.0.2.192%2F28" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow/$(allow_id_by_match '192.0.2.195')" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/imp-b2.json; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" -o /tmp/imp-a2.json; \
+     python3 -c '
+import json
+b=json.load(open("/tmp/imp-b2.json")); a=json.load(open("/tmp/imp-a2.json"))
+print(len([r for r in b if r["sourceKey"].startswith("192.0.2.19")]),
+      len([r for r in a if r["match"].startswith("192.0.2.19")]))')"
+
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

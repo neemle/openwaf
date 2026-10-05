@@ -1975,6 +1975,70 @@ check 'the scene cleans itself' 0 \
        | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$FND_IP"'","'"$FND_NET"'","198.51.100.196")]))')"
 
 
+# What would this ban touch? (OPEN-75), on the shipped image: the preview runs
+# against the snapshot and the observations this container actually holds, so the
+# answer is about the sources this edge is watching, not about a table the test
+# wrote.
+echo '- the shipped edge previews what a ban would touch'
+IMP_NET=198.51.100.200/29     # .200 - .207
+IMP_NET_Q=198.51.100.200%2F29
+IMP_A=198.51.100.201
+IMP_B=198.51.100.202
+impactq() { admin "$EDGE/admin-api/impact?match=$1${2:+&$2}"; }
+imp_seen() {
+  # The observation writer is a pillar on its own timer, and the preview probes
+  # the sources the edge has actually recorded.
+  for _ in $(seq 1 45); do
+    n=$(admin "$EDGE/admin-api/observations?limit=1000" | python3 -c '
+import json,sys
+print(sum(1 for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$IMP_A"'","'"$IMP_B"'")))')
+    if [ "$n" -ge 2 ]; then return 0; fi
+    sleep 1
+  done
+  return 0
+}
+check 'the shipped edge has seen two sources inside the range' '404 404' \
+  "$(code -H "X-Forwarded-For: $IMP_A" "$EDGE/imp-a") $(code -H "X-Forwarded-For: $IMP_B" "$EDGE/imp-b")"
+check 'the shipped edge has recorded them as observations' 2 \
+  "$(imp_seen; admin "$EDGE/admin-api/observations?limit=1000" | python3 -c '
+import json,sys
+print(sum(1 for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$IMP_A"'","'"$IMP_B"'")))')"
+check 'the shipped preview names three sources the range would newly refuse' '3 0 0' \
+  "$(impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+c=json.load(sys.stdin)["counts"]
+print(c["newlyRefused"], c["alreadyRefused"], c["stillPassing"])')"
+check 'the shipped preview answers about the row the write would create' yes \
+  "$(impactq '198.51.100.205%2F29' | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print("yes" if d["match"]=="198.51.100.200/29" and d["kind"]=="range" else "no")')"
+check 'the shipped preview refuses a /0 in the writes words' yes \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/impact?match=198.51.100.0/0" >/dev/null; \
+     admin "$EDGE/admin-api/impact?match=198.51.100.0/0" \
+       | python3 -c 'import json,sys;print("yes" if "shutdown, not a ban" in json.load(sys.stdin)["error"] else "no")')"
+check 'the shipped preview says an exemption over the whole match makes the ban refuse nobody' yes \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$IMP_NET"'","note":"the block is exempt"}' "$EDGE/admin-api/allow" >/dev/null; \
+     impactq "$IMP_NET_Q" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+out=[a["match"] for a in d["outrankedBy"]]
+print("yes" if d["changesNothing"] and not d["wouldRefuse"] and out==["198.51.100.200/29"]
+      else "no")')"
+check 'the shipped preview is a read: the wire still answers the upstream' 404 \
+  "$(code -H "X-Forwarded-For: $IMP_A" "$EDGE/imp-c")"
+check 'the scene cleans itself' 0 \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
+       "$EDGE/admin-api/allow/$(admin "$EDGE/admin-api/allow?live=false" \
+         | python3 -c 'import sys,json;print(next((a["id"] for a in json.load(sys.stdin) if a["match"]=="'"$IMP_NET"'"), 0))')" >/dev/null; \
+     admin "$EDGE/admin-api/allow?live=false" \
+       | python3 -c 'import json,sys;print(len([a for a in json.load(sys.stdin) if a["match"].startswith("198.51.100.20")]))')"
+check 'the shipped read-only token previews, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/impact?match=$IMP_NET_Q") \
+$(code "$EDGE/admin-api/impact?match=$IMP_NET_Q")"
+
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

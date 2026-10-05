@@ -183,6 +183,14 @@ internal static class AdminConsole
 </div>
 <div id="findanswer" class="muted"></div>
 
+<h2>What would this ban touch?</h2>
+<div class="bar">
+  <input id="impactMatch" placeholder="address or CIDR" autocomplete="off" size="20">
+  <input id="impactPath" placeholder="path, e.g. /wp-login.php" autocomplete="off" size="22">
+  <button id="askImpact">what would it reach?</button>
+</div>
+<div id="impactanswer" class="muted"></div>
+
 <h2>Sources the edge is watching</h2>
 <div class="bar">
   <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
@@ -1117,6 +1125,60 @@ el('askFind').onclick = async () => {
   }
   if (d.note) lines.push(d.note);
   const box = el('findanswer');
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
+  }
+};
+
+el('askImpact').onclick = async () => {
+  // What would this ban touch? (OPEN-75). The dry run above answers one named
+  // request and the horizon answers what stops soon; this answers the question
+  // asked before the write, over the sources this edge is actually watching
+  // inside the match. The engine that answers is the one on the wire, with the
+  // proposed entry added to its snapshot and nothing written, so the split
+  // between newly refused, already refused and still passing is the wire's split.
+  const match = el('impactMatch').value.trim();
+  if (!match) { note('an address or a CIDR first - that is the row being asked about', true); return; }
+  const path = el('impactPath').value.trim();
+  // Emptied before the call, and the first line names the match that was asked
+  // for: a scene waiting for an answer cannot read the previous one.
+  el('impactanswer').textContent = '';
+  const r = await apiRaw('/admin-api/impact?match=' + encodeURIComponent(match)
+    + (path ? '&path=' + encodeURIComponent(path) : ''));
+  if (failed(r)) return;
+  const d = r.body || {};
+  const c = d.counts || {};
+  const lines = [];
+  lines.push('asked: ' + (d.match || match) + ' at ' + (d.path || '/') + ' - '
+    + (d.probed === undefined ? '?' : d.probed) + ' sources probed'
+    + (d.truncated ? ' (more inside, not shown)' : '')
+    + ' - newly refused ' + (c.newlyRefused === undefined ? '?' : c.newlyRefused)
+    + ', already refused ' + (c.alreadyRefused === undefined ? '?' : c.alreadyRefused)
+    + ', still passing ' + (c.stillPassing === undefined ? '?' : c.stillPassing));
+  if (d.filedUnder && d.filedUnder !== d.match) lines.push('the write would file it under ' + d.filedUnder);
+  if (d.alreadyCoveredBy) {
+    lines.push('already covered at its own address: ' + d.alreadyCoveredBy.verdict
+      + ' by ' + (d.alreadyCoveredBy.by || '?') + ' - this write would change nothing there');
+  }
+  for (const a of (d.outrankedBy || [])) {
+    lines.push('an exemption outranks this ban at the match\u0027s own address: ' + a.match
+      + (a.note ? ' \u00b7 ' + a.note : '') + (a.expiresAt ? ' \u00b7 until ' + a.expiresAt : ''));
+  }
+  for (const a of (d.exemptionsInside || [])) {
+    lines.push('inside the match, and the ban will not reach it: ' + a.match
+      + (a.note ? ' \u00b7 ' + a.note : ''));
+  }
+  for (const row of (d.sources || [])) {
+    let line = row.source + ' \u00b7 ' + row.kind + ' \u00b7 ' + row.before + ' \u2192 ' + row.after
+      + ' \u00b7 ' + row.change;
+    if (row.afterBy) line += ' \u00b7 by ' + row.afterBy;
+    if (row.refusals) line += ' \u00b7 ' + row.refusals + ' refusals counted';
+    lines.push(line);
+  }
+  if (d.note) lines.push(d.note);
+  const box = el('impactanswer');
   for (const line of lines) {
     const div = document.createElement('div');
     div.textContent = line;

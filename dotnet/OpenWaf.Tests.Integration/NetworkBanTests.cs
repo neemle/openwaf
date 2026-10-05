@@ -375,4 +375,25 @@ public sealed class NetworkBanTests
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         Assert.Empty(await RowsAsync(f));
     }
+
+    [Fact]
+    public async Task An_address_missing_an_octet_is_refused_and_writes_no_row()
+    {
+        // The parser behind the write path accepts the legacy short forms and
+        // fills the missing octets in for you: "203.0.113" parses as 203.0.0.113.
+        // On a read that is a wrong answer about an address that does not exist;
+        // here it is a row — a ban on a live address nobody meant, filed under a
+        // spelling the operator will not find in the listing. The read surfaces
+        // refuse the string; the write path refuses it too, and says so.
+        await using var f = new EdgeFixture();
+        var (status, body) = await BlockAsync(f, new { ip = "203.0.113" });
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Contains("not an IP address", body);
+
+        var (rangeStatus, rangeBody) = await BlockAsync(f, new { ip = "203.0.113/24" });
+        Assert.Equal(HttpStatusCode.BadRequest, rangeStatus);
+        Assert.Contains("not an IP address", rangeBody);
+
+        Assert.Empty(await RowsAsync(f));
+    }
 }

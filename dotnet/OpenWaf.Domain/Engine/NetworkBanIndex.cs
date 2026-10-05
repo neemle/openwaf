@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Net.Sockets;
 using OpenWaf.Domain.Security;
 
@@ -32,6 +33,14 @@ public sealed class NetworkBanIndex
     /// counts when they ask what this edge has written.</summary>
     public int Count { get; }
 
+    /// <summary>The ranges the index actually answers with, in the deduplicated
+    /// shape the request path sees. A count is not enough for the impact preview
+    /// (OPEN-75), which has to rebuild the index with one more range in it and
+    /// answer what that changes — and rebuilding from the rows the index was
+    /// handed rather than from the rows it kept would answer about a state the
+    /// wire is not running.</summary>
+    public IReadOnlyList<NetworkBan> Bans { get; }
+
     public NetworkBanIndex(IEnumerable<NetworkBan> bans)
     {
         var buckets = new Dictionary<(AddressFamily, int), Dictionary<string, NetworkBan>>();
@@ -56,6 +65,7 @@ public sealed class NetworkBanIndex
 
         _buckets = buckets;
         Count = total;
+        Bans = buckets.Values.SelectMany(v => v.Values).ToList();
         var ordered = new List<(AddressFamily Family, int Prefix)>(buckets.Keys);
         ordered.Sort((a, b) => b.Prefix.CompareTo(a.Prefix));
         _order = ordered.ToArray();

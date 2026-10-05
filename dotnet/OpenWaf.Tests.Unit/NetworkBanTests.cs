@@ -66,6 +66,29 @@ public sealed class NetworkBanTests
     }
 
     [Fact]
+    public void An_abbreviated_v4_is_refused_because_it_is_not_an_address_anyone_typed()
+    {
+        // IPAddress.TryParse accepts the legacy short forms and fills the missing
+        // octets in: "203.0.113" parses as 203.0.0.113, and "10.1" as 10.0.0.1.
+        // On this path a parse that guesses writes a row, so an operator missing
+        // one octet bans a live address that was never the target and then reads
+        // the listing looking for the spelling they typed. The read surfaces
+        // (/decide, /history, /find) already refuse these strings; the write path
+        // has to refuse the same ones or the two disagree about whether the
+        // address exists at all.
+        foreach (var written in new[] { "203.0.113", "203.0.113/24", "10.1", "10.1/16", "203" })
+        {
+            Assert.False(NetworkBans.TryNormalize(written, out _, out var error), written);
+            Assert.Contains("not an IP address", error);
+        }
+
+        // The whole spelling still passes, mapped v6 included — the rule is about
+        // a v4 address written in fewer than four parts, not about v6.
+        Assert.Equal("203.0.113.0/24", Normalized("::ffff:203.0.113.0/24"));
+        Assert.Equal("203.0.113.7", Normalized("203.0.113.7"));
+    }
+
+    [Fact]
     public void A_range_over_every_address_is_refused_on_meaning_not_on_form()
     {
         foreach (var written in new[] { "0.0.0.0/0", "::/0" })

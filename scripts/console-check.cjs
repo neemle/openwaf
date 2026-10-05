@@ -1738,6 +1738,70 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       !torn.includes(FND_IP), JSON.stringify(torn));
   }
 
+  // What would this ban touch? (OPEN-75): the preview asks the real engine, over
+  // the sources this edge is watching inside the match, with the proposed entry
+  // added and nothing written. Written through the page's own forms so the rows
+  // the panel answers about are rows this run wrote.
+  {
+    const IMP_NET = '192.0.2.120/30';    // .120 - .123
+    const IMP_WIDE = '192.0.2.112/28';   // .112 - .127, covers it
+    const IMP_HOST = '192.0.2.120';
+
+    const askImpact = async (match) => {
+      await page.evaluate(() => { document.getElementById('impactanswer').textContent = ''; });
+      await page.fill('#impactMatch', match);
+      await page.click('#askImpact');
+      await page.waitForFunction((asked) => (document.getElementById('impactanswer').textContent || '')
+        .indexOf('asked: ' + asked + ' at ') === 0, match, { timeout: 15000 }).catch(() => {});
+      return page.$$eval('#impactanswer div', (ds) => ds.map((d) => d.textContent));
+    };
+
+    const first = await askImpact(IMP_NET);
+    check('the preview answers about the match and counts the three kinds of source',
+      /^asked: 192\.0\.2\.120\/30 at \/ - \d+ sources probed - newly refused [1-9]\d*, already refused 0, still passing \d+$/.test(first[0] || ''),
+      JSON.stringify(first[0]));
+    check('the match\u2019s own address is probed and the answer names the row that would refuse it',
+      first.some((l) => /^192\.0\.2\.120 \u00b7 the match itself \u00b7 pass \u2192 block_operator \u00b7 newly refused \u00b7 by 192\.0\.2\.120\/30/.test(l || '')),
+      JSON.stringify(first));
+
+    await page.fill('#allowMatch', IMP_NET);
+    await page.fill('#allowNote', 'console gate: impact exempt');
+    await page.fill('#allowTtl', '60');
+    await page.click('#addAllow');
+    await page.waitForFunction((m) => [...document.querySelectorAll('#allow tbody tr')]
+      .some((tr) => (tr.children[0].textContent || '').trim() === m), IMP_NET,
+      { timeout: 15000 }).catch(() => {});
+    const exempt = await askImpact(IMP_NET);
+    check('an exemption over the whole match is named, and the preview says the ban would refuse nobody',
+      exempt.some((l) => /^an exemption outranks this ban at the match\u0027s own address: 192\.0\.2\.120\/30 \u00b7 console gate: impact exempt/.test(l || ''))
+        && /^asked: 192\.0\.2\.120\/30 at \/ - \d+ sources probed - newly refused 0, already refused 0, still passing [1-9]\d*$/.test(exempt[0] || ''),
+      JSON.stringify(exempt));
+
+    await page.fill('#blockIp', IMP_WIDE);
+    await page.fill('#blockReason', 'console gate: impact wide range');
+    await page.click('#addBlock');
+    await page.waitForFunction((k) => [...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), IMP_WIDE, { timeout: 15000 }).catch(() => {});
+    const covered = await askImpact(IMP_NET);
+    check('a match already covered by a live range is named as a write that changes nothing',
+      covered.some((l) => /^already covered at its own address: block_operator by 192\.0\.2\.112\/28 - this write would change nothing there/.test(l || '')),
+      JSON.stringify(covered));
+
+    const allowKey = await page.$$eval('#allow tbody tr', (trs, t) => {
+      const tr = trs.find((r) => (r.children[0].textContent || '').trim() === t);
+      const b = tr && tr.querySelector('button[data-act="delallow"]');
+      return b ? b.dataset.k : '';
+    }, IMP_NET);
+    if (allowKey) await page.click(`#allow tbody button[data-act="delallow"][data-k="${allowKey}"]`);
+    await page.click(`#blocks tbody button[data-act="delblock"][data-k="${IMP_WIDE}"]`);
+    await page.waitForFunction((k) => ![...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), IMP_WIDE, { timeout: 15000 }).catch(() => {});
+    const torn = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k));
+    check('the impact seeds left the operator list the way they were found',
+      !torn.includes(IMP_WIDE) && !torn.includes(IMP_NET), JSON.stringify(torn));
+  }
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

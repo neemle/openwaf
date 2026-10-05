@@ -86,7 +86,7 @@ public static class NetworkBans
         var slash = text.IndexOf('/');
         if (slash < 0)
         {
-            if (!SourceKey.TryParse(text, out _, out var single))
+            if (!SourceKey.TryParse(text, out _, out var single) || !IsFullAddressSpelling(text))
             {
                 error = $"not an IP address: {written}";
                 return false;
@@ -97,7 +97,8 @@ public static class NetworkBans
 
         var networkPart = text[..slash];
         var prefixPart = text[(slash + 1)..];
-        if (!SourceKey.TryParse(networkPart, out _, out var network))
+        if (!SourceKey.TryParse(networkPart, out _, out var network)
+            || !IsFullAddressSpelling(networkPart))
         {
             error = $"not an IP address: {networkPart} in \"{written}\"";
             return false;
@@ -135,6 +136,30 @@ public static class NetworkBans
 
         normalized = $"{SourceKey.Mask(network, prefix)}/{prefix}";
         return true;
+    }
+
+    /// <summary>Is this the whole dotted-quad spelling of a v4 address, or an
+    /// abbreviation the parser happens to accept?
+    ///
+    /// <see cref="System.Net.IPAddress.TryParse"/> takes "203.0.113" as
+    /// 203.0.0.113 — three parts, the last one read as a 16-bit host portion. On
+    /// a read surface that is a wrong answer about an address that does not
+    /// exist, and the preview (OPEN-59) refuses it for that reason. On this path
+    /// it is worse, because the row gets written: an operator missing one octet
+    /// bans 203.0.0.113, a live address that was never the target, and the
+    /// listing shows a spelling nobody typed. The write path has to refuse the
+    /// same string the read surfaces refuse, or the two disagree about whether an
+    /// address exists and a preview answers about a row the operator cannot find.
+    ///
+    /// v6 and IPv4-mapped v6 are not this rule's business: the dotted-quad count
+    /// is what a v4 address looks like written out, and "::ffff:203.0.113.7" is a
+    /// whole address by its own spelling.
+    /// </summary>
+    private static bool IsFullAddressSpelling(string? text)
+    {
+        if (!System.Net.IPAddress.TryParse(text, out var parsed)) return false;
+        if (parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return true;
+        return text!.Split('.').Length == 4;
     }
 
     /// <summary>The family a normalised match belongs to, for the index that
