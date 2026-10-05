@@ -162,7 +162,17 @@ public sealed class AlertPushQueueTests
 
         await BreakTheUpstreamAsync(f);
 
-        var state = await WaitForStateAsync(f, s => s.GetProperty("alertPushGivenUp").GetInt32() >= 1);
+        // Settled means the QUEUE is empty, not merely that one row reached its
+        // end. Six 502s at N=3 raise two alerts — the crossing at 3 and the
+        // doubling at 6 — so two deliveries are owed, and the first one to give
+        // up leaves the second still retrying for another backoff window. Waiting
+        // on givenUp alone read that window as a product that had stopped asking
+        // while still holding a row: measured on the Gitea Actions runner (run
+        // 2361, head 223b8d6) this assertion read pending=1 there, and the same
+        // race is what the Settled helper two screens up already exists for.
+        var state = await WaitForStateAsync(f,
+            s => s.GetProperty("alertPushGivenUp").GetInt32() >= 1
+                 && s.GetProperty("alertPushPending").GetInt32() == 0);
         Assert.Equal(0, state.GetProperty("alertPushPending").GetInt32());
         Assert.True(state.GetProperty("alertPushGivenUp").GetInt32() >= 1, state.ToString());
 
