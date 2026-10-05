@@ -261,11 +261,41 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       (bodies) => bodies.reduce((n, b) => n + b.querySelectorAll('img,svg,script,iframe,object,embed').length, 0));
     check('no element was created out of a value that came from the API',
       injected === 0, `${injected} injected elements`);
-    const obsCells = await page.$$eval('#obs tbody tr', (rows) =>
-      rows.map((tr) => [...tr.children].map((td) => td.textContent)));
+    // The observation row for a seeded request is written by the coalesced
+    // observation writer, not by the request that made it: one durable upsert per
+    // source per ObservationWriteInterval. Reading the table once sampled one
+    // instant and called it a contract. Measured on Linux at 9383362: two runs of
+    // the same head, one failed with `the markup path is printed as the text it is
+    // — []` and the next passed, and the `[]` is the whole problem — the driver
+    // could not tell "not persisted yet" from "never persisted" from "persisted but
+    // not on this page" (OPEN-41). So the row is waited for with a stated budget,
+    // and the elapsed wait is printed whether or not it arrived.
+    //
+    // The other seed-derived table reads in this driver are already waited for, and
+    // this is the list of them, because "the same class elsewhere" is the question
+    // the next reader will ask: the alert row (bounded retry above), the block rows
+    // (waitForFunction on #blocks tbody), the streak and budget rows, the change-log
+    // row, and the horizon/story/search rows. What is read once on purpose is the
+    // escaping invariant itself (no element was created out of an API value): that
+    // one asks about the DOM at the moment the page is settled, not about a row
+    // whose arrival is on a timer.
+    let obsCells = [];
+    let obsWaitedMs = 0;
+    const OBS_BUDGET_MS = 10000;
+    for (;;) {
+      obsCells = await page.$$eval('#obs tbody tr', (rows) =>
+        rows.map((tr) => [...tr.children].map((td) => td.textContent)));
+      if (obsCells.some((r) => (r[4] || '').includes(decoded))) break;
+      if (obsWaitedMs >= OBS_BUDGET_MS) break;
+      await new Promise((r) => setTimeout(r, 500));
+      obsWaitedMs += 500;
+    }
+    console.log(`  info the observation table was waited ${obsWaitedMs} ms for the seeded markup path`);
     check('the markup path is printed as the text it is',
       obsCells.some((r) => (r[4] || '').includes(decoded)),
-      JSON.stringify(obsCells.filter((r) => (r[4] || '').includes('xss-probe')).map((r) => r[4])));
+      `waited ${obsWaitedMs} ms for a row whose path cell contains ${JSON.stringify(decoded)}; ` +
+      `the table held ${obsCells.length} rows: ` +
+      JSON.stringify(obsCells.map((r) => r[4] ?? '')));
   }
   if (SEED_MARKUP_BLOCK) {
     check('a markup block reason is printed as text too',

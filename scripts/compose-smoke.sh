@@ -93,8 +93,24 @@ xff()   { printf 'X-Forwarded-For: %s' "$1"; }
 # Booleans are printed as JSON spells them (json.dumps), not as Python spells
 # them: the first version of this helper answered `True` and the assertion
 # against a JSON `true` failed on the spelling, not on the product.
+# Three states, three answers. The first version of this helper piped the body
+# straight into json.load, so a request that produced no body at all — a refused
+# connection, a container that had just died — printed a Python traceback into the
+# middle of an assertion and the assertion compared an empty string (OPEN-48). That
+# is the same defect this file keeps naming elsewhere: a gate that answers like a
+# measurement when it is really reporting its own failure. So: no body prints
+# NO_JSON_BODY, a field the object does not carry prints the empty string, and a
+# field that is there prints its value. A wrong assertion still fails, but it fails
+# with a value a reader can tell apart from "the field is missing".
 jval()  { python3 -c "import json,sys
-d=json.load(sys.stdin); v=d.get('$1')
+s=sys.stdin.read().strip()
+if not s:
+    print('NO_JSON_BODY'); raise SystemExit(0)
+try:
+    d=json.loads(s)
+except ValueError:
+    print('NO_JSON_BODY'); raise SystemExit(0)
+v=d.get('$1')
 print('' if v is None else (json.dumps(v) if isinstance(v,(bool,int,float)) else v))"; }
 # Alerts are counted as a delta (see the alert sections): the data volume
 # survives `compose down`, so an absolute count would be history, not this run.
@@ -1034,6 +1050,16 @@ check 'the alert listing carries both headers' 'yes' \
   "$(admin -D "$TMPH" -o "$TMPB" "$EDGE/admin-api/alerts?limit=1"; grep -qi '^x-total-count:' "$TMPH" && grep -qi '^x-truncated:' "$TMPH" && echo yes || echo no)"
 check 'and its flag agrees with its own arithmetic' 'yes' \
   "$(admin -D "$TMPH" -o "$TMPB" "$EDGE/admin-api/alerts?limit=1&offset=1"; truth 1)"
+# The flag arithmetic above says a cut happened; it does not say the cut moved the
+# window. That gap was OPEN-45's third item: for observations and blocks the image
+# proves offset shows a different row, for alerts it proved only the header.
+alert_row() { admin "$EDGE/admin-api/alerts?limit=1&offset=$1" \
+  | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[0], sort_keys=True))'; }
+ALERT0=$(alert_row 0); ALERT1=$(alert_row 1)
+printf '  info alert rows at offset 0 and 1 differ: %s\n' \
+  "$([ "$ALERT0" != "$ALERT1" ] && echo yes || echo no)"
+check 'an offset on the alert listing shows a different alert, not the same row again' 'yes' \
+  "$([ "$ALERT0" != "$ALERT1" ] && echo yes || echo no)"
 # The block listing gets exact numbers, because this scene owns the whole
 # filtered set: two operator rows and nothing else under source=operator.
 admin -X POST -H 'Content-Type: application/json' -d '{"ip":"203.0.113.181","note":"paging-1"}' "$EDGE/admin-api/blocks" >/dev/null
@@ -1071,6 +1097,21 @@ check 'the same negative offset on the block listing' 'offset must be 0 or more;
   "$(admin "$EDGE/admin-api/blocks?offset=-1" | jval error)"
 check 'and on the alert listing' 'offset must be 0 or more; got -1' \
   "$(admin "$EDGE/admin-api/alerts?offset=-1" | jval error)"
+# The three bounds OPEN-45 found proven only in-process, now proven on the wire.
+# Each one is a case where the answer used to be a row rather than a refusal, and
+# the in-process test could pass while the shipped image still served the row: the
+# block listing's ceiling at its UPPER end (only the lower end was on the image),
+# a negative offset on the streak map (checked on observations, blocks and alerts
+# but never here), and — below, in the paging scene — that an offset on the alert
+# listing moves to a different row rather than only changing the flag arithmetic.
+check 'the block listing refuses a limit above its own ceiling' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/blocks?limit=2001")"
+check 'naming its own, wider, range and the value it refused' 'limit must be 1..2000; got 2001' \
+  "$(admin "$EDGE/admin-api/blocks?limit=2001" | jval error)"
+check 'the streak map refuses a negative offset as well' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/streaks?offset=-1")"
+check 'and names the parameter it means there too' 'offset must be 0 or more; got -1' \
+  "$(admin "$EDGE/admin-api/streaks?offset=-1" | jval error)"
 # The streak map, with the two counts deliberately different: two sources with
 # something standing, one whose run ended on a clean answer and therefore stays
 # in the map while the listing leaves it out. That gap is what makes the flag
@@ -1165,6 +1206,18 @@ check 'and the sentence is about that code' 'no country rule for "ZZ"' \
   "$(admin -X DELETE "$EDGE/admin-api/countries/ZZ" | jval error)"
 check 'a lower-case delete finds the same answer' '404' \
   "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X DELETE "$EDGE/admin-api/countries/zz")"
+# A delete of a code that was never a code. The handler validates the same way the
+# write does, but nothing on the image had ever asked (OPEN-49): the four PUT
+# refusals above were proven, the DELETE path was not, so a delete that skipped
+# validation and answered 404 for "12" — or worse, 204 for a row that never existed
+# — would have gone unnoticed. The sentence has to be the write's sentence, because
+# an operator who mistyped a code gets it from whichever half they tried.
+check 'a delete of a code that was never a code is refused, not run' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X DELETE "$EDGE/admin-api/countries/12")"
+check 'with the same sentence the write refuses' 'yes' \
+  "$(admin -X DELETE "$EDGE/admin-api/countries/12" | jval error | grep -q 'two-letter ISO country code' && echo yes || echo no)"
+check 'and a three-letter delete is refused by the same rule' '400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -X DELETE "$EDGE/admin-api/countries/USA")"
 check 'the junk that used to be eternal is still not in the table' '0' \
   "$(admin "$EDGE/admin-api/countries" | jcount "b['code']=='12' or b['code']=='U.' or b['code']=='??' or b['code']=='USA'")"
 admin -X PUT -H 'Content-Type: application/json' -d '{"geo":"Off"}' "$EDGE/admin-api/policy" >/dev/null

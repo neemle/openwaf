@@ -6,6 +6,11 @@
 #
 #   scripts/ci-gates.sh restore|build|unit|integration|smoke|image|compose-smoke|all
 #   scripts/ci-gates.sh console   (needs a real Chromium; not part of `all`)
+#   scripts/ci-gates.sh lint      (the workflow and shell lint CI runs. Not in
+#                                  `all` for the console gate's reason: a machine
+#                                  that has neither the pinned tools nor a
+#                                  supported platform exits 2 — "cannot run" —
+#                                  which is a different answer from "clean".)
 #
 # Not here on purpose: scripts/geo-db-freshness.sh. It asks the vendor what the
 # newest geo database is, so it is the one gate that talks to the internet, and
@@ -53,6 +58,82 @@ compose_smoke() { banner compose-smoke; ./scripts/compose-smoke.sh; }
 # to the console.
 console()       { banner console;       ./scripts/console-smoke.sh; }
 
+# Checksum helper: sha256sum on Linux, shasum on a macOS host, and a refusal to
+# check nothing when neither is present.
+sha256_verify() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$2" "$1" | sha256sum -c -
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$2" "$1" | shasum -a 256 -c -
+  else
+    printf 'no sha256 tool on this host: refusing to download an unverified binary\n' >&2
+    return 2
+  fi
+}
+
+# The lint CI runs. It lives here because until this stage existed the workflow
+# files and the smoke scripts were checked by exactly one caller — a CI job — and
+# `ci-gates.sh all` could be green on a tree CI would refuse (OPEN-44). The
+# versions and checksums are pinned here rather than in the workflow, and the CI
+# job now calls this function, so the two callers cannot drift into linting
+# different versions of the same gate.
+#
+# A tool already on PATH is used as it is, and the version it prints is the
+# version that did the linting — that is the number the README quotes. Otherwise
+# the pinned release is downloaded, which is supported on linux x86_64 and arm64.
+# Anywhere else this says so and exits 2: a lint stage that silently passes on a
+# machine where it never ran is the defect OPEN-44 is about.
+lint() {
+  banner lint
+  local workdir; workdir=$(mktemp -d)
+  if command -v actionlint >/dev/null 2>&1; then
+    actionlint --version | head -1
+    actionlint -no-color .github/workflows/*.yml
+  elif [ "$(uname -s)" = Linux ]; then
+    local version=1.7.12
+    local sha=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    local arch
+    case "$(uname -m)" in
+      x86_64)  arch=amd64 ;;
+      aarch64) arch=arm64 ;;
+      *) printf 'actionlint: unsupported architecture %s — cannot run (exit 2), not a pass\n' "$(uname -m)" >&2; return 2 ;;
+    esac
+    curl -fsSL -o "$workdir/actionlint.tar.gz" \
+      "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_${arch}.tar.gz"
+    sha256_verify "$workdir/actionlint.tar.gz" "$sha"
+    tar xzf "$workdir/actionlint.tar.gz" -C "$workdir" actionlint
+    "$workdir/actionlint" --version | head -1
+    "$workdir/actionlint" -no-color .github/workflows/*.yml
+  else
+    printf 'actionlint is not installed and this is not Linux: the lint gate cannot run (exit 2), which is not a pass\n' >&2
+    return 2
+  fi
+
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck --version | sed -n 's/^version: //p'
+    shellcheck -s bash scripts/*.sh
+  elif [ "$(uname -s)" = Linux ]; then
+    local sv=0.11.0
+    local sv_x86_64=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    local sv_aarch64=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
+    local sarch ssha
+    case "$(uname -m)" in
+      x86_64)  sarch=x86_64;  ssha=$sv_x86_64 ;;
+      aarch64) sarch=aarch64; ssha=$sv_aarch64 ;;
+      *) printf 'shellcheck: unsupported architecture %s — cannot run (exit 2), not a pass\n' "$(uname -m)" >&2; return 2 ;;
+    esac
+    curl -fsSL -o "$workdir/shellcheck.tar.xz" \
+      "https://github.com/koalaman/shellcheck/releases/download/v${sv}/shellcheck-v${sv}.linux.${sarch}.tar.xz"
+    sha256_verify "$workdir/shellcheck.tar.xz" "$ssha"
+    tar xJf "$workdir/shellcheck.tar.xz" -C "$workdir"
+    "$workdir/shellcheck-v${sv}/shellcheck" --version | sed -n 's/^version: //p'
+    "$workdir/shellcheck-v${sv}/shellcheck" -s bash scripts/*.sh
+  else
+    printf 'shellcheck is not installed and this is not Linux: the lint gate cannot run (exit 2), which is not a pass\n' >&2
+    return 2
+  fi
+}
+
 case "${1:-all}" in
   restore)       restore ;;
   build)         build ;;
@@ -62,14 +143,17 @@ case "${1:-all}" in
   image)         image ;;
   compose-smoke) compose_smoke ;;
   console)       console ;;
+  lint)          lint ;;
   all)
     restore; build; unit; integration; smoke; image; compose_smoke
     printf '\nall gates passed\n'
-    printf 'NOT included above: console (needs a real Chromium; exits 2 without one).\n'
+    printf 'NOT included above: console (needs a real Chromium; exits 2 without one),\n'
+    printf 'and lint (needs actionlint and shellcheck; exits 2 without them).\n'
     printf 'If the console changed, run: %s console\n' "$0"
+    printf 'If a workflow or script changed, run: %s lint\n' "$0"
     ;;
   *)
-    printf 'usage: %s restore|build|unit|integration|smoke|image|compose-smoke|console|all\n' "$0" >&2
+    printf 'usage: %s restore|build|unit|integration|smoke|image|compose-smoke|console|lint|all\n' "$0" >&2
     exit 2
     ;;
 esac

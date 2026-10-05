@@ -90,45 +90,20 @@ jobs:
       # The linter itself is pinned to a version and a checksum, not piped from
       # a setup script: a gate that can be moved by someone republishing a tag is
       # not a gate. actionlint also checks the run: blocks below with shellcheck.
-      - name: actionlint (pinned, checksum verified)
-        run: |
-          VERSION=1.7.12
-          SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-          curl -fsSL -o /tmp/actionlint.tar.gz \
-            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
-          echo "${SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
-          tar xzf /tmp/actionlint.tar.gz -C /tmp actionlint
-          # Both files, by glob: a workflow added later is linted by the same
-          # step without anyone remembering to add it to a list.
-          /tmp/actionlint -no-color .github/workflows/*.yml
-
-      # Both smoke scripts are gates, so a broken one has to fail loudly here
-      # rather than look like a passing run with zero assertions.
-      #
-      # The version is pinned the same way actionlint is, because relying on the
-      # copy baked into the image made the gate's verdict depend on the image:
-      # ubuntu-latest ships shellcheck 0.9.0-1, and running this file in a local
-      # actions-compatible runner (nektos/act on catthehacker/ubuntu:act-latest)
-      # had 0.9.0 flag an `A && B || C` pattern in scripts/geo-db-bump.sh that
-      # the 0.11.0 developers run locally does not. The script was rewritten as
-      # an explicit if, and the version is fixed here so the gate says the same
-      # thing everywhere it runs. The log prints which version did the linting.
-      - name: shellcheck the smoke scripts (pinned, checksum verified)
-        run: |
-          VERSION=0.11.0
-          SHA_X86_64=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
-          SHA_AARCH64=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
-          case "$(uname -m)" in
-            x86_64)  ARCH=x86_64;  SHA=$SHA_X86_64 ;;
-            aarch64) ARCH=aarch64; SHA=$SHA_AARCH64 ;;
-            *) echo "shellcheck: unsupported architecture $(uname -m)" >&2; exit 1 ;;
-          esac
-          curl -fsSL -o /tmp/shellcheck.tar.xz \
-            "https://github.com/koalaman/shellcheck/releases/download/v${VERSION}/shellcheck-v${VERSION}.linux.${ARCH}.tar.xz"
-          echo "${SHA}  /tmp/shellcheck.tar.xz" | sha256sum -c -
-          tar xJf /tmp/shellcheck.tar.xz -C /tmp
-          /tmp/shellcheck-v${VERSION}/shellcheck --version
-          /tmp/shellcheck-v${VERSION}/shellcheck -s bash scripts/*.sh
+      # One definition of the lint gate, two callers (OPEN-44). The versions and
+      # checksums are pinned in scripts/ci-gates.sh, the same file an operator runs
+      # as `scripts/ci-gates.sh lint` before pushing a workflow or script change —
+      # so "green locally" and "green here" are the same claim about the same pinned
+      # tools instead of two definitions that can drift. They were pinned here
+      # because the copy baked into the image made the verdict depend on the image:
+      # ubuntu-latest ships shellcheck 0.9.0-1, and a local Actions-compatible runner
+      # (nektos/act on catthehacker/ubuntu:act-latest) had 0.9.0 flag an `A && B || C`
+      # pattern in scripts/geo-db-bump.sh that the 0.11.0 the developers run locally
+      # does not. The script was rewritten as an explicit if and the version fixed,
+      # and the log prints which version did the linting. The script exits 2 when the
+      # tools cannot run at all, which fails this job rather than reporting a pass.
+      - name: actionlint + shellcheck (pinned, checksum verified)
+        run: ./scripts/ci-gates.sh lint
 
   source:
     name: build, test, smoke
