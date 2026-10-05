@@ -17,7 +17,7 @@ namespace OpenWaf.Edge.Admin;
 /// clear that provenance, and every mutation invalidates the guard snapshot so
 /// the change lands on the next request instead of after the TTL.
 /// </summary>
-internal static class AdminEndpoints
+internal static partial class AdminEndpoints
 {
     public static IEndpointRouteBuilder MapAdminApi(this IEndpointRouteBuilder app, string? adminToken)
     {
@@ -280,49 +280,19 @@ internal static class AdminEndpoints
             IStreakTracker streaks, RateTracker rates, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
-            var overrides = new Dictionary<string, string?>();
-            if (req.Mode is not null)
-            {
-                if (!Enum.TryParse<EnforcementMode>(req.Mode, true, out var mode))
-                    return Results.BadRequest(new { error = $"mode must be one of {string.Join('|', Enum.GetNames<EnforcementMode>())}" });
-                overrides["mode"] = mode.ToString();
-            }
-            if (req.Geo is not null)
-            {
-                if (!Enum.TryParse<GeoMode>(req.Geo, true, out var geo))
-                    return Results.BadRequest(new { error = "geo must be Off|DenyList|AllowList" });
-                overrides["geo"] = geo.ToString();
-            }
-            if (req.RateMode is not null)
-            {
-                if (!Enum.TryParse<RateMode>(req.RateMode, true, out var rateMode))
-                    return Results.BadRequest(new { error = "rateMode must be one of Off|Observe|Enforce" });
-                overrides["rateMode"] = rateMode.ToString();
-            }
+            // The same path an imported document's `policy` section goes through:
+            // one place turns a policy request into the overrides the store keeps,
+            // so a document cannot be held to a looser rule than a typed request.
+            //
             // A field that is present but out of range is a 400, not a silent
             // no-op. The old shape — `if (req.X is > 0)` — answered 200 with the
             // old policy in the body for streakThreshold=0, maxTrackedSources=0,
-            // banDurationMinutes=-1 and refusalRange="not-a-range", and it
-            // stored engineBlockStatus=1000 and ipv4KeyPrefixLength=0, which the
-            // edge then obeyed: the first closed the connection on every banned
-            // request, the second made one ban apply to every IPv4 address.
-            var problem = PolicyProblem(req);
-            if (problem is not null) return Results.BadRequest(new { error = problem });
-
-            if (req.StreakThreshold is { } streakThreshold) overrides["streakThreshold"] = streakThreshold.ToString();
-            if (req.StreakWindowMinutes is { } windowMinutes) overrides["streakWindowMinutes"] = windowMinutes.ToString();
-            if (req.BanDurationMinutes is { } banMinutes) overrides["banDurationMinutes"] = banMinutes.ToString();
-            if (req.RefusalRange is not null) overrides["refusalRange"] = req.RefusalRange.Trim();
-            if (req.ServerErrorRange is not null) overrides["serverErrorRange"] = req.ServerErrorRange.Trim();
-            if (req.TrustProxyHeaders is not null) overrides["trustProxyHeaders"] = req.TrustProxyHeaders.Value.ToString().ToLowerInvariant();
-            if (req.MaxTrackedSources is { } maxSources) overrides["maxTrackedSources"] = maxSources.ToString();
-            if (req.Ipv4KeyPrefixLength is { } v4) overrides["ipv4KeyPrefixLength"] = v4.ToString();
-            if (req.Ipv6KeyPrefixLength is { } v6) overrides["ipv6KeyPrefixLength"] = v6.ToString();
-            if (req.EngineBlockStatus is { } engineStatus) overrides["engineBlockStatus"] = engineStatus.ToString();
-            if (req.OperatorBlockStatus is { } operatorStatus) overrides["operatorBlockStatus"] = operatorStatus.ToString();
-            if (req.DefaultRedirectTargets is { Length: > 0 }) overrides["redirectTargets"] = string.Join(',', req.DefaultRedirectTargets);
-            if (req.RateLimitPerWindow is { } rateLimit) overrides["rateLimitPerWindow"] = rateLimit.ToString();
-            if (req.RateWindowSeconds is { } rateWindow) overrides["rateWindowSeconds"] = rateWindow.ToString();
+            // banDurationMinutes=-1 and refusalRange="not-a-range", and it stored
+            // engineBlockStatus=1000 and ipv4KeyPrefixLength=0, which the edge then
+            // obeyed: the first closed the connection on every banned request, the
+            // second made one ban apply to every IPv4 address.
+            if (!PolicyOverrides(req, out var overrides, out var problem))
+                return Results.BadRequest(new { error = problem! });
 
             // The toggle is a policy change, never a data change: switching
             // automatic banning off must leave every row — manual or engine —
@@ -836,6 +806,10 @@ note = t.Note
             mode = state.Current.Policy.Mode.ToString()
             });
         });
+
+        // The operator's config as one document (OPEN-61), on the same group so it
+        // carries the same token check and the same unknown-query rule.
+        MapConfigTransfer(group);
 
         return app;
     }

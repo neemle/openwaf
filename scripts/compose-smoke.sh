@@ -1438,6 +1438,44 @@ OPEN59_RULE=$(admin "$EDGE/admin-api/rules" | jget "o['pattern']=='/preview-only
 check 'and the rule is removable again, so the volume is left clean' '204' \
   "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/rules/$OPEN59_RULE")"
 
+echo "- the operator's config leaves the shipped edge as one document (OPEN-61)"
+# The transfer on the image an operator would deploy. The in-process suite proves
+# the round trip between two fixtures; what could go wrong here is the deployment:
+# the route being behind the token, the document surviving the wire, and the
+# imported row being enforced by the guard rather than only written to the table.
+OPEN61_IP="203.0.113.$(( 150 + RANDOM % 20 ))"
+admin -X POST -H 'Content-Type: application/json' \
+  -d "{\"ip\":\"$OPEN61_IP\",\"reason\":\"compose: written for the transfer\"}" \
+  "$EDGE/admin-api/blocks" >/dev/null
+check 'the block the transfer scene needs is in force on the image' '301' \
+  "$(code -H "X-Forwarded-For: $OPEN61_IP" "$EDGE/anything")"
+OPEN61_DOC=$(admin "$EDGE/admin-api/export")
+check 'the shipped export names the version this build reads' '1' \
+  "$(printf '%s' "$OPEN61_DOC" | jval version)"
+check 'and counts the sections it carries' 'yes' \
+  "$(printf '%s' "$OPEN61_DOC" | python3 -c 'import sys,json;c=json.load(sys.stdin)["counts"];print("yes" if all(k in c for k in ("blocks","allow","rules","countries")) else "no")')"
+check 'and says how many engine bans it deliberately left out' 'yes' \
+  "$(printf '%s' "$OPEN61_DOC" | python3 -c 'import sys,json;print("yes" if isinstance(json.load(sys.stdin).get("engineBlocksLeftBehind"), int) else "no")')"
+admin -X DELETE "$EDGE/admin-api/blocks?source=operator&key=$OPEN61_IP" >/dev/null
+check 'deleting the block takes it off the wire' '404' \
+  "$(code -H "X-Forwarded-For: $OPEN61_IP" "$EDGE/anything")"
+OPEN61_IMPORT=$(admin -X POST -H 'Content-Type: application/json' --data-binary "$OPEN61_DOC" "$EDGE/admin-api/import")
+check 'importing the document lands the block again' '1' \
+  "$(printf '%s' "$OPEN61_IMPORT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["blocks"]["added"])')"
+check 'and the guard enforces the imported row, not only the table' '301' \
+  "$(code -H "X-Forwarded-For: $OPEN61_IP" "$EDGE/anything")"
+check 'importing the same document again adds nothing' '0' \
+  "$(admin -X POST -H 'Content-Type: application/json' --data-binary "$OPEN61_DOC" "$EDGE/admin-api/import" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["blocks"]["added"])')"
+check 'a document from another version is refused naming the version' 'yes' \
+  "$(admin -X POST -H 'Content-Type: application/json' -d '{"version":999,"blocks":[]}' "$EDGE/admin-api/import" \
+      | grep -q '999' && echo yes || echo no)"
+check 'and the closed surface stays closed over it' '401' \
+  "$(code -X POST -H 'Content-Type: application/json' -d '{"version":1}' "$EDGE/admin-api/import")"
+check 'the transfer row is removable again, so the volume is left clean' '200' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
+      "$EDGE/admin-api/blocks?source=operator&key=$OPEN61_IP")"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

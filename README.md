@@ -859,6 +859,54 @@ scrape cannot be the thing that makes an unhealthy database unhealthy for the
 request path, and an edge whose storage is down still answers with the numbers
 that describe the failure.
 
+### The operator's config leaves the edge as one document
+
+`GET /admin-api/export` answers one JSON document — `version`, `exportedAt`,
+`edgeId`, the `policy` this edge is enforcing, and the operator's own rows:
+`blocks`, `allow`, `rules`, `countries`. `POST /admin-api/import` applies a
+document like it.
+
+```bash
+curl -H "X-Admin-Token: $TOKEN" http://edge:8080/admin-api/export > openwaf-config.json
+curl -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @openwaf-config.json http://other-edge:8080/admin-api/import
+```
+
+It exists because of the same finding `SharedStreaks` answers, one level up
+(`research/2026-10-01-multi-instance/`): with N edges and one database each, an
+operator types every rule N times and the edges drift, a new deployment starts
+empty, and a change that turns out wrong has nothing to be rebuilt from.
+
+What the transfer does **not** do is the part worth reading:
+
+* **Engine bans do not travel.** A ban the engine earned is a claim about this
+  edge's own traffic; enforcing it on an edge that never saw that traffic is a
+  decision nobody made. The export answers `engineBlocksLeftBehind` with the count
+  it left out, so "0 blocks" and "0 operator blocks, 7 engine bans left behind"
+  stay different sentences.
+* **Import is additive and idempotent.** It never deletes a row the document does
+  not mention — a transfer that silently clears a fleet's exemptions is worse than
+  one that duplicates a block — and a row that is already there is reported as
+  `alreadyThere`, not rewritten. Importing the same document twice lands each row
+  once.
+* **Expiry travels as an instant.** A block that expires in ten minutes where it
+  came from expires in ten minutes here; a row already past its expiry is
+  `skippedExpired`, not imported as a live row.
+* **A bad item does not stop the document.** Each item is checked by the same guard
+  the write endpoint uses, and the answer reports per section — `added`,
+  `alreadyThere`, `skippedExpired`, `rejected` — plus the first 20 rejections named
+  by section, index and reason. A document this build cannot read (unknown
+  `version`, a section over 2 000 items, a body over 2 MB, malformed JSON) is
+  refused by name and writes nothing at all.
+* **The `policy` section goes through the same write path as
+  `PUT /admin-api/policy`** — same bounds, same refusal by name. If it is refused,
+  the rows still land and the report says the policy was not changed and why.
+* **A storage failure is a 503 with the counts.** What landed is reported; the
+  status says the rest did not.
+
+After an import the guard enforces it on the next request — the snapshot is
+invalidated, as it is for every other mutation.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1042,10 +1090,10 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
-alert-push queue on it: build 0 warnings / 0 errors, unit **277/277**, integration
-**251/251 in 34 s**, console **90 assertions, 0 failed**, smoke **passed 68,
-failed 0**, and compose **232 passed, 0 failed** against the built image at
-261 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
+alert-push queue and the config transfer on it: build 0 warnings / 0 errors, unit **285/285**,
+integration **257/257 in 20 s**, console **90 assertions, 0 failed**, smoke **passed 82,
+failed 0**, and compose **243 passed, 0 failed** against the built image at
+262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
 middleware pipeline without being handled by application code" for every request,
@@ -1232,6 +1280,14 @@ Stated, because a defence that hides its failure modes is not a defence.
   same surface as the admin API with the same token, so a scrape is a
   credentialed request. Per-source metrics are out for the same reason the project
   keeps no request log.
+* **The exported document is a capability, not a backup.** It carries the
+  operator's decisions — every operator block, exemption, path rule, country
+  decision and the policy that bounds them — and nothing about traffic: no
+  observations, no alerts, no engine bans. So it rebuilds what an edge enforces,
+  it does not restore what an edge knows, and it is only as secret as the admin
+  token that reads it. Import is additive for the same reason: a document that
+  could delete rows the operator never wrote would make a leak of the file worse
+  than a leak of the file already is.
 * **The push queue is durable; the delivery is still not guaranteed.** What is owed
   is a row in `alert_pushes`, so a restart picks it up and two edges over one
   database claim a row before sending it — but the bound is attempts, not time.

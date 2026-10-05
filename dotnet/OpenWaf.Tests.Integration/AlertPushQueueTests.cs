@@ -132,6 +132,12 @@ public sealed class AlertPushQueueTests
         // Second process, same database, working endpoint. It raised nothing and
         // nobody asked it to remember anything: the queue is rows, so the promise
         // outlives the process that made it.
+        //
+        // The 25 s the wait allows is the assertion. A row the first process
+        // claimed and never finished would otherwise sit behind that claim until
+        // the reclaim window expires — five minutes — and this test would fail on
+        // a queue that is durable and merely waiting. The notifier releases what
+        // it holds on the way out; the window is for a process that was killed.
         await using var second = new EdgeFixture(
             threshold: 3, alertWebhookPath: "/hook", dbPath: dbPath, maxPushAttempts: 20, pushRetrySeconds: 1);
         second.Upstream.StatusFor = _ => StatusCodes.Status200OK;
@@ -273,7 +279,12 @@ public sealed class AlertPushQueueTests
             request.Headers.TryAddWithoutValidation("X-Admin-Token", EdgeFixture.AdminToken);
             using var response = await f.Client.SendAsync(request);
             body = await response.Content.ReadAsStringAsync();
-            if (System.Text.RegularExpressions.Regex.IsMatch(body, "openwaf_alert_push_pending [1-9]")) break;
+            // Both numbers, not just the first: a pass that refreshes the cache
+            // between an enqueue and its first attempt sees a row that is owed
+            // and not yet tried, so "pending > 0" alone can be true a moment
+            // before "attempts > 0" ever can.
+            if (System.Text.RegularExpressions.Regex.IsMatch(body, "openwaf_alert_push_pending [1-9]")
+                && System.Text.RegularExpressions.Regex.IsMatch(body, "openwaf_alert_push_attempts_total [1-9]")) break;
             await Task.Delay(250);
         }
 

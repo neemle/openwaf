@@ -244,6 +244,54 @@ check 'and the path flows again once it is gone' 404 \
 # only the count does. index.html is the 200 this upstream will give.
 echo 'openwaf smoke' > /tmp/openwaf-upstream/index.html
 RATE_IP=203.0.113.88
+echo '- the operator config leaves the edge as one document (OPEN-61)'
+# The transfer. A block is written, the whole config is exported, the block is
+# deleted, and the exported document is imported back. The assertions are on the
+# wire, not on the JSON: the document has to be enough to rebuild what the edge
+# enforces, including the redirect the operator typed.
+TRANSFER_IP=203.0.113.151
+TRANSFER_JSON='{"ip":"203.0.113.151","reason":"written for the transfer","redirectTo":"https://honeypot.example.org/seen"}'
+check 'the block this scene starts with is in force' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$TRANSFER_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'and the wire says so' 301 "$(code -H "X-Forwarded-For: $TRANSFER_IP" "$(from anything)")"
+EXPORT_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/export")"
+check 'the export names the version this build reads' 1 \
+  "$(printf '%s' "$EXPORT_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["version"])')"
+check 'the export counts its sections' yes \
+  "$(printf '%s' "$EXPORT_JSON" | python3 -c 'import sys,json;c=json.load(sys.stdin)["counts"];print("yes" if all(k in c for k in ("blocks","allow","rules","countries")) else "no")')"
+check 'and says how many engine bans it deliberately left out' yes \
+  "$(printf '%s' "$EXPORT_JSON" | python3 -c 'import sys,json;print("yes" if isinstance(json.load(sys.stdin).get("engineBlocksLeftBehind"), int) else "no")')"
+check 'the exported document carries no engine ban' yes \
+  "$(printf '%s' "$EXPORT_JSON" | python3 -c 'import sys,json;print("yes" if all("203.0.113.66" != b["ip"] for b in json.load(sys.stdin)["blocks"]) else "no")')"
+check 'deleting the block takes it off the wire' 200 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$TRANSFER_IP")"
+check 'and the path flows again' 404 "$(code -H "X-Forwarded-For: $TRANSFER_IP" "$(from anything)")"
+IMPORT_JSON="$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary "$EXPORT_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/import")"
+check 'importing the document lands the block again' 1 \
+  "$(printf '%s' "$IMPORT_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["blocks"]["added"])')"
+check 'and the wire enforces it, redirect and all' yes \
+  "$(curl -s -D- -o /dev/null -H "X-Forwarded-For: $TRANSFER_IP" "$(from anything)" \
+      | tr -d '\r' | grep -qi '^location: https://honeypot.example.org/seen' && echo yes || echo no)"
+check 'importing the same document again adds nothing' '0 0' \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$EXPORT_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/import" \
+      | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["blocks"]["added"], d["rules"]["added"])')"
+BEFORE_IMPORT_BLOCKS="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
+  | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+check 'a document from another version is refused naming the version' yes \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      -d '{"version":999,"blocks":[{"ip":"203.0.113.152"}]}' \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/import" | grep -q '999' && echo yes || echo no)"
+check 'and it wrote nothing' "$BEFORE_IMPORT_BLOCKS" \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
+      | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+check 'the transfer row is removable again, so the run ends clean' 200 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$TRANSFER_IP")"
+
 echo '- volume budget'
 STATE0_JSON="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state")"
 check 'the budget is off until an operator writes one' Off \

@@ -163,29 +163,68 @@ public sealed class AlertNotifier : BackgroundService
         // Nothing is replayed from memory on purpose: whatever this process was
         // holding is in the table, and whatever a previous process left is picked
         // up here. That is the whole of "eventually".
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                await DrainAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                // The queue itself is unreachable. Counted, because a worker that
-                // cannot read its own queue is the same blindness as an endpoint
-                // that is down, and quieter.
-                _health.RecordFailure(Pillar, ex);
-                _log.LogWarning(ex, "AlertNotifier: the delivery queue could not be read.");
-            }
+                try
+                {
+                    await DrainAsync(stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    // The queue itself is unreachable. Counted, because a worker that
+                    // cannot read its own queue is the same blindness as an endpoint
+                    // that is down, and quieter.
+                    _health.RecordFailure(Pillar, ex);
+                    _log.LogWarning(ex, "AlertNotifier: the delivery queue could not be read.");
+                }
 
-            using var wait = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            wait.CancelAfter(TimeSpan.FromSeconds(PollSeconds));
-            try { _ = await _wake.Reader.ReadAsync(wait.Token); }
-            catch (OperationCanceledException) { }
+                using var wait = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                wait.CancelAfter(TimeSpan.FromSeconds(PollSeconds));
+                try { _ = await _wake.Reader.ReadAsync(wait.Token); }
+                catch (OperationCanceledException) { }
+            }
+        }
+        finally
+        {
+            // A row this process claimed but never finished must not sit behind its
+            // own claim until the reclaim window expires. The window exists for a
+            // process that was killed and cannot say anything; a process that is
+            // being stopped can, and saying it is the difference between "the next
+            // process picks up what is owed" and "it picks it up five minutes
+            // later". Measured: with no release here, the restart test below stalled
+            // on the claim its own predecessor left.
+            await ReleaseOwnClaimsAsync();
+        }
+    }
+
+    /// <summary>Give back the owed rows this process holds a claim on. Runs after
+    /// the stopping token has fired, so it uses its own bounded one: a database
+    /// that is already gone must not hold the process open on shutdown, and the
+    /// reclaim window is the backstop for exactly that case.</summary>
+    private async Task ReleaseOwnClaimsAsync()
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var released = await db.AlertPushes
+                .Where(p => p.ClaimedBy == _processId && p.PushedAt == null && p.GivenUpAt == null)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(p => p.ClaimedBy, (string?)null)
+                    .SetProperty(p => p.ClaimedAt, (DateTimeOffset?)null), timeout.Token);
+            if (released > 0)
+                _log.LogInformation("AlertNotifier: released {Rows} owed deliveries this process had claimed.", released);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "AlertNotifier: could not release this process's claims; the reclaim window will do it.");
         }
     }
 

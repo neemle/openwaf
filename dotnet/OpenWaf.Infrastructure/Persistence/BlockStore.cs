@@ -373,6 +373,69 @@ public sealed class BlockStore
         return (AddResult.StorageFailure, "the block list could not be written: the block is NOT in effect");
     }
 
+    /// <summary>What an imported operator block ended as. Different from
+    /// <see cref="AddResult"/> because an import is not a re-write: a row that
+    /// is already there is reported as already there and left alone, so the
+    /// same document applied twice lands once (OPEN-61).</summary>
+    public enum ImportResult { Added, AlreadyThere, StorageFailure }
+
+    /// <summary>
+    /// Land one operator block from a transferred document.
+    ///
+    /// Two differences from <see cref="AddOperatorAsync"/>, and both are the
+    /// transfer's rulings rather than implementation detail. The expiry is an
+    /// instant carried by the document, not a number of minutes from now — a
+    /// block that expires in ten minutes on the edge it came from expires in ten
+    /// minutes here. And a live row for the same source is not refreshed: the
+    /// operator who imports twice gets the same table, not a table whose expiry
+    /// moved under them.
+    /// </summary>
+    public async Task<(ImportResult Result, string? Error)> ImportOperatorAsync(
+        string address, string? reason, string? redirectTo, DateTimeOffset? expiresAt,
+        DateTimeOffset now, CancellationToken ct = default)
+    {
+        if (!SourceKey.TryParse(address, out _, out var normalized))
+            return (ImportResult.StorageFailure, $"not an IP address: {address}");
+
+        var key = SourceKey.For(normalized.ToString(), _policy.Current);
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+                var live = await db.Blocks.AnyAsync(
+                    b => b.SourceKey == key && b.Source == BlockSource.Operator
+                         && (b.ExpiresAt == null || b.ExpiresAt > now), ct);
+                if (live) return (ImportResult.AlreadyThere, null);
+
+                db.Blocks.Add(new BlockEntry
+                {
+                    SourceKey = key,
+                    Source = BlockSource.Operator,
+                    CreatedAt = now,
+                    Reason = reason,
+                    RedirectTo = redirectTo,
+                    ExpiresAt = expiresAt
+                });
+                await db.SaveChangesAsync(ct);
+                return (ImportResult.Added, null);
+            }
+            catch (DbUpdateException ex) when (attempt == 0)
+            {
+                _log.LogWarning(ex, "BlockStore: concurrent import on {Key}; retrying against the winner's row.", key);
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "BlockStore: import of an operator block failed for {Key}.", key);
+                return (ImportResult.StorageFailure, "the block list could not be written: the block is NOT in effect");
+            }
+        }
+
+        return (ImportResult.StorageFailure, "the block list could not be written: the block is NOT in effect");
+    }
+
     /// <summary>
     /// Delete blocks, optionally restricted to one provenance. The provenance
     /// filter is not cosmetic: "clear the automatic bans" must never be able to
