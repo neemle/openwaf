@@ -529,6 +529,29 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   // first: otherwise the answer is the streak's 403 and the scene proves
   // nothing about the row it removed.
   await adminDelete('/admin-api/blocks?source=engine');
+
+  // The same question asked from the page (OPEN-69). The dry run answers the
+  // volume pillar from the counters the checks above have already shown to be one
+  // over budget — and asking it here is a read, so the counters still say the same
+  // afterwards.
+  await page.fill('#askIp', PATH_BUDGET_IP);
+  await page.fill('#askPath', PATH_BUDGET_PATH);
+  await page.click('#askDecide');
+  await page.waitForFunction(() => /volume:/.test(document.getElementById('askanswer').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+  const asked = (await page.textContent('#askanswer')).replace(/\s+/g, ' ');
+  check('the page can ask what the edge would answer, and the volume pillar answers it',
+    /volume: Enforce . refused_now/.test(asked) && /OVER/.test(asked), asked.slice(0, 240));
+  const beforeRerender = (await cells('#raterules tbody tr')).find((r) => (r[0] || '') === `${PATH_BUDGET_PATH}*`);
+  await page.click('#refresh');
+  await page.waitForFunction((pat) => {
+    const tr = [...document.querySelectorAll('#raterules tbody tr')].find((r) => r.children[0].textContent === pat);
+    return !!tr && Number(tr.children[5].textContent) >= 1;
+  }, `${PATH_BUDGET_PATH}*`, { timeout: 15000 }).catch(() => {});
+  const afterRerender = (await cells('#raterules tbody tr')).find((r) => (r[0] || '') === `${PATH_BUDGET_PATH}*`);
+  check('asking the dry run from the page did not move the counters',
+    !!beforeRerender && !!afterRerender && beforeRerender.join('|') === afterRerender.join('|'),
+    `${JSON.stringify(beforeRerender)} then ${JSON.stringify(afterRerender)}`);
   const countedRow = (await cells('#raterules tbody tr')).find((r) => (r[0] || '') === `${PATH_BUDGET_PATH}*`);
   check('the page says who the budget counted and who is over it now',
     !!countedRow && Number(countedRow[3]) >= 1 && Number(countedRow[4]) >= 1 && Number(countedRow[5]) >= 1,

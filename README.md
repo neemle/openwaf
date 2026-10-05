@@ -417,7 +417,8 @@ GET    /admin-api/countries/summary sources and refusals per country, from the a
 GET    /admin-api/geo               which database is loaded and how old it is
 GET    /admin-api/state             snapshot age, tracked sources, counts, push state
 GET    /admin-api/decide?ip=&path=&country=   what the edge WOULD answer that request,
-                                    and which pillar said so
+                                    which pillar said so, and what the volume
+                                    counters say about that source right now
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -825,7 +826,15 @@ GET /admin-api/decide?ip=203.0.113.7&path=/wp-admin
     { "pillar": "operatorBlock","outcome": "not_reached" },
     { "pillar": "engineBan",   "outcome": "not_reached" },
     { "pillar": "geo",         "outcome": "not_enforced_in_this_mode", "note": "the geo pillar is off" },
-    { "pillar": "rate",        "outcome": "not_evaluated", "note": "a preview does not consume the live counter" } ] }
+    { "pillar": "rate",        "outcome": "not_evaluated", "note": "answered by the `volume` section of this preview, which reads the counters without spending them" } ],
+  "volume": { "mode": "Enforce", "scope": "this-process", "verdict": "refused_now", "reached": true,
+              "edgeBudget": { "count": 4, "limitPerWindow": 2, "windowSeconds": 60,
+                              "windowStartsAt": "…", "windowEndsAt": "…", "secondsLeft": 37,
+                              "overBudget": true },
+              "pathBudgets": [ { "id": 1, "pattern": "/wp-admin*", "limitPerWindow": 20,
+                                 "windowSeconds": 60, "counted": true, "count": 6,
+                                 "overBudget": false, "windowEndsAt": "…", "secondsLeft": 51 } ],
+              "note": "the edge-wide budget is already crossed for this source: in Enforce mode this request is answered 429 for the rest of that window, and a path budget pauses only the path it names" } }
 ```
 
 The `pillars` list is the point. A verdict says what would happen; the trace says
@@ -837,13 +846,34 @@ goes further and says whether a live ban for that source exists, because "nothin
 was known about this address" and "something was known and the mode chose not to
 act" are the two answers operators keep reading as one.
 
-What it cannot answer is stated in the body rather than left out: the **rate
-pillar** is a live counter this call must not spend, and the **streak** depends on
-responses the upstream has not produced yet. A bare `pass` without those two
+What it cannot answer is stated in the body rather than left out: the **streak**
+depends on responses the upstream has not produced yet. A bare `pass` without it
 would be a wrong answer, not an incomplete one. It changes nothing — no counter,
 no streak, no budget, no alert — and the answer is labelled with the snapshot it
 was computed from (`snapshotAgeSeconds`, `snapshotTtlSeconds`, `snapshotStale`),
 because a block written a second ago lands when the snapshot refreshes.
+
+The volume half of that gap is closed (OPEN-69). The `volume` section answers what
+the counters of this process say about that source right now: the mode, the
+edge-wide window (`count`, `limitPerWindow`, `windowSeconds`, when it ends and how
+many seconds are left), and one row per live path budget whose pattern matches the
+asked path — in the order the guard evaluates them, by the same matcher. The
+`verdict` keeps the four answers apart: `not_counted` (the pillar is off, so there
+is no budget to cross), `no_source` (no address was asked, and a budget is a claim
+about a source), `refused_now` (a counter this request falls inside is already past
+its budget), `would_be_counted`. `reached: false` says an earlier pillar answers
+the request, so the guard would never consult the counter for it and nothing would
+be spent. A budget that is in force for this path but has counted nothing for this
+source yet prints `counted: false` rather than `count: 0` — "0 of 2" and "nothing
+yet" are answers an operator acts on differently.
+
+Reading rather than spending is the invariant: the section is built from peek
+reads, so N dry runs leave `count` exactly where it was and write no alert. A
+preview that answered by counting its own question would refuse the next real
+request because somebody pressed a button, and the tool for finding an over-tight
+budget would itself be the cause of it. The counters are this process's
+(`scope: "this-process"`), and the answer says so rather than letting a preview on
+one edge speak for another.
 
 Input is refused, not guessed: an unknown query parameter is a 400 (the same
 guard every admin endpoint runs), and an `ip` that is not a full address is a 400
@@ -1159,7 +1189,12 @@ sources counted, windows running, over budget now — with the last one marked, 
 a form that writes one with a pattern, two numbers, a note and an optional expiry.
 The line under the table distinguishes a database with no rate-rule table from an
 operator who wrote no budgets, which is the difference between a migration to
-apply and a decision not to make. The line under it
+apply and a decision not to make. The page also asks the dry run
+directly (OPEN-69): an address and a path, and the answer prints the verdict, the
+path rule that spoke if one did, the edge-wide window with the seconds left in it,
+and one line per path budget whose pattern matches the asked path. The volume line
+is the part that makes the button safe to press on a live site — it is read off the
+counters, and the gate asserts that asking leaves those counters where they were. The line under it
 says which of the two answers an empty table is — "off, nothing is being
 counted" or "counting, nobody is over budget yet" — and says plainly that the
 counting is this process's. That bar is the honest limit of the word
@@ -1355,9 +1390,9 @@ have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
 alert-push queue, the config transfer, the second token, the startup refusals, the change
 log and that log on the console, the operator's ranges, the netblock watch and
-the per-path request budgets:
-build 0 warnings / 0 errors, unit **361/361**, integration **337/337 in 30 s**,
-console **120 assertions, 0 failed**, smoke **passed 169, failed 0**, and compose **300 passed,
+the per-path request budgets and the volume answer of the dry run:
+build 0 warnings / 0 errors, unit **371/371**, integration **345/345 in 43 s**,
+console **122 assertions, 0 failed**, smoke **passed 182, failed 0**, and compose **304 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the

@@ -189,9 +189,14 @@ public static class DecisionTrace
             case "geo" when policy.Geo == GeoMode.Off:
                 return "the geo pillar is off";
             case "rate":
+                // The pillar is not in the engine — a count is kept while requests
+                // arrive — but since OPEN-69 it is no longer unasked: the `volume`
+                // section of the same answer reads the counters without spending
+                // them, and the note says where to look rather than leaving the
+                // row as a silence.
                 return policy.Rate == RateMode.Off
-                    ? "the volume pillar is off, and a preview never spends the budget anyway"
-                    : "a preview does not consume the live counter";
+                    ? "the volume pillar is off: nothing is counted, and this preview's `volume` section says so"
+                    : "answered by the `volume` section of this preview, which reads the counters without spending them";
             default:
                 return null;
         }

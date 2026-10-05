@@ -146,6 +146,14 @@ internal static class AdminConsole
 <div id="raterulenote" class="muted"></div>
 <div class="scroll"><table id="raterules"><thead><tr><th>pattern</th><th class="num">requests</th><th class="num">window s</th><th class="num">sources counted</th><th class="num">windows running</th><th class="num">over budget now</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
 
+<h2>Ask what the edge would answer</h2>
+<div class="bar">
+  <input id="askIp" placeholder="address" autocomplete="off" size="18">
+  <input id="askPath" placeholder="path, e.g. /wp-login.php" autocomplete="off" size="26">
+  <button id="askDecide">ask</button>
+</div>
+<div id="askanswer" class="muted"></div>
+
 <h2>Sources the edge is watching</h2>
 <div class="bar">
   <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
@@ -797,6 +805,50 @@ el('addRateRule').onclick = async () => {
     el('rateRuleNote').value = ''; el('rateRuleTtl').value = '';
     done('path budget added for ' + pattern);
     load();
+  }
+};
+
+el('askDecide').onclick = async () => {
+  // The dry run asked from the page. It is a read: the edge says so in the body,
+  // and the volume half of the answer (OPEN-69) is read off the counters without
+  // spending them — which is the whole reason this button is safe to press while
+  // the site is live.
+  const ip = el('askIp').value.trim();
+  const path = el('askPath').value.trim() || '/';
+  if (!ip) { note('an address first — a verdict is a claim about a source', true); return; }
+  const r = await apiRaw('/admin-api/decide?ip=' + encodeURIComponent(ip) + '&path=' + encodeURIComponent(path));
+  if (failed(r)) return;
+  const d = r.body;
+  const v = d.volume || {};
+  const lines = [];
+  lines.push('would answer: ' + (d.verdict || '?') + (d.blocked ? ' (' + d.status + ')' : '')
+    + (d.reason ? ' — ' + d.reason : ''));
+  const rule = d.rule;
+  if (rule) lines.push('path rule ' + rule.id + ' ' + rule.pattern + ' (' + rule.action + ')');
+  const edge = v.edgeBudget;
+  lines.push('volume: ' + (v.mode || '?') + ' · ' + (v.verdict || '?') + ' · ' + (v.scope || '?')
+    + (edge ? ' · edge budget ' + edge.count + ' of ' + edge.limitPerWindow
+        + ' per ' + edge.windowSeconds + ' s, ' + edge.secondsLeft + ' s left'
+        + (edge.overBudget ? ' — OVER' : '') : ' · edge budget: no running window'));
+  const budgets = v.pathBudgets || [];
+  if (budgets.length) {
+    lines.push('path budgets for this path: ' + budgets.map((b) => b.pattern + ' '
+      + (b.counted ? b.count + ' of ' + b.limitPerWindow + ' per ' + b.windowSeconds + ' s'
+        : 'in force, nothing counted for this source yet')
+      + (b.overBudget ? ' — OVER (pauses this path only, not a ban)' : '')).join(' · '));
+  } else {
+    lines.push('path budgets for this path: none — the edge-wide budget is the only one');
+  }
+  lines.push(v.note || '');
+  // textContent, not innerHTML: the address and the path came from the operator's
+  // keyboard, and an answer page that renders them as markup is an XSS in the one
+  // place the operator goes to look at an attack.
+  const box = el('askanswer');
+  box.textContent = '';
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
   }
 };
 

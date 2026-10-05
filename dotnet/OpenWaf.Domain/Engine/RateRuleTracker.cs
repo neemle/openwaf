@@ -108,6 +108,31 @@ public sealed class RateRuleTracker
         }
     }
 
+    /// <summary>What the counters already say about one source for one rule,
+    /// without moving them. The dry run (OPEN-69) has to be able to ask "is this
+    /// source over its path budget right now" — and a preview that answered by
+    /// counting the question itself would spend the budget it is asking about, so
+    /// the next real request would be refused because someone pressed a button.
+    /// Null means there is no running window for this pair: not "zero requests",
+    /// which is a different answer and the one an operator acts on differently.</summary>
+    public RuleRateObservation? Peek(RateRule rule, string sourceKey, DateTimeOffset now)
+    {
+        if (string.IsNullOrEmpty(sourceKey)) return null;
+        lock (_gate)
+        {
+            if (!_states.TryGetValue((rule.Id, sourceKey), out var state)) return null;
+            var end = state.WindowStart + state.WindowLength;
+            if (now >= end) return null;
+            return new RuleRateObservation(
+                state.Count,
+                rule.LimitPerWindow > 0 && state.Count > rule.LimitPerWindow,
+                state.WindowStart, end,
+                // A peek has no crossing: the crossing is an event on a counted
+                // request, and this call counts nothing.
+                BreachStarted: false);
+        }
+    }
+
     /// <summary>How many sources this rule is holding a window for, live or not —
     /// the number that says whether the rule is counting anything at all.</summary>
     public int TrackedCount(long ruleId)

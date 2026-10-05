@@ -729,7 +729,8 @@ internal static partial class AdminEndpoints
         // are named in the body rather than left out, because a bare "pass"
         // without them is a wrong answer, not an incomplete one.
         group.MapGet("/decide", (string? ip, string? path, string? country,
-            EdgeStateStore state, IGeoIpLookup geo, HttpContext ctx) =>
+            EdgeStateStore state, IGeoIpLookup geo, RateTracker rates, RateRuleTracker rateRules,
+            HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "ip", "path", "country"))
                 return Results.BadRequest(new { error = unknown });
@@ -814,6 +815,19 @@ internal static partial class AdminEndpoints
                     note = matchedRule.Note,
                     expiresAt = matchedRule.ExpiresAt
                 },
+                // The volume pillar (OPEN-69). It is not in DecisionEngine — a
+                // count has to be kept while requests arrive, not read off a
+                // snapshot — so the preview answered every other pillar and stayed
+                // silent about this one, which is the pillar operators most often
+                // read as a ban. What this section says is what the counters of
+                // this process say right now, read without spending them: a preview
+                // that answered by counting its own question would refuse the next
+                // real request because somebody pressed a button.
+                volume = VolumePreview.For(policy, snapshot, askedPath, askedKey, rates, rateRules, now,
+                    // The guard runs the volume pillar only for a request no other pillar has
+                    // answered, so the preview says the same: a refusal from an earlier pillar
+                    // never reaches the counter and never spends it.
+                    decision.Verdict == EdgeVerdict.Pass),
                 // The order, pillar by pillar, with the reason each one after the
                 // answering pillar did not speak. This is the part that makes the
                 // answer actionable: it says which pillar to change.

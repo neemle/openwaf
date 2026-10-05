@@ -1727,6 +1727,33 @@ check 'removing the budget reopens the path, and the volume is left as it was' '
        "$EDGE/admin-api/policy" >/dev/null; \
      code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$EDGE/budgeted")"
 
+# The dry run answers the volume pillar (OPEN-69), on the shipped image: the
+# preview used to answer every pillar and stay silent about the one whose number
+# the operator is choosing.
+echo '- the shipped dry run answers the volume pillar'
+DRY_ON_JSON='{"rateMode":"enforce","rateLimitPerWindow":1000,"rateWindowSeconds":120}'
+DRY_RULE_JSON='{"pattern":"/dryrun*","limitPerWindow":2,"windowSeconds":120}'
+DRY_IP=198.51.100.92
+admin -X PUT -H 'Content-Type: application/json' --data-binary "$DRY_ON_JSON" \
+  "$EDGE/admin-api/policy" >/dev/null
+code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  --data-binary "$DRY_RULE_JSON" "$EDGE/admin-api/rate-rules" >/dev/null
+check 'the shipped preview answers the volume pillar for a source with nothing counted' 'yes' \
+  "$(admin "$EDGE/admin-api/decide?ip=$DRY_IP&path=/dryrun" | python3 -c 'import sys,json;v=json.load(sys.stdin)["volume"];print("yes" if v["verdict"]=="would_be_counted" and v["edgeBudget"] is None and v["pathBudgets"][0]["counted"] is False else "no")')"
+for _ in 1 2 3; do code -H "X-Forwarded-For: $DRY_IP" "$EDGE/dryrun" >/dev/null; done
+check 'the shipped preview says this source is over that budget now' 'yes' \
+  "$(admin "$EDGE/admin-api/decide?ip=$DRY_IP&path=/dryrun" | python3 -c 'import sys,json;v=json.load(sys.stdin)["volume"];b=v["pathBudgets"][0];print("yes" if v["verdict"]=="refused_now" and b["count"]==3 and b["overBudget"] else "no")')"
+check 'six shipped previews leave the counters exactly where they were' '1 1' \
+  "$(for _ in 1 2 3 4 5 6; do admin "$EDGE/admin-api/decide?ip=$DRY_IP&path=/dryrun" >/dev/null; done; \
+     admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;r=json.load(sys.stdin)[0];print(r["trackedSources"], r["overBudgetNow"])')"
+DRY_RULE_ID="$(admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')"
+check 'the scene cleans itself, so the volume is left as it was found' 'not_counted' \
+  "$(admin -X DELETE "$EDGE/admin-api/rate-rules/$DRY_RULE_ID" >/dev/null; \
+     admin -X PUT -H 'Content-Type: application/json' --data-binary '{"rateMode":"Off"}' \
+       "$EDGE/admin-api/policy" >/dev/null; \
+     admin "$EDGE/admin-api/decide?ip=$DRY_IP&path=/dryrun" \
+       | python3 -c 'import sys,json;print(json.load(sys.stdin)["volume"]["verdict"])')"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

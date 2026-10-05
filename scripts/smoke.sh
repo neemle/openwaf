@@ -737,6 +737,68 @@ rm -f /tmp/openwaf-upstream/login.txt
 curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
   --data-binary "$RATE_OFF_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null
 
+# The dry run answers the volume pillar (OPEN-69). The preview used to answer
+# every pillar and stay silent about the one whose number the operator is choosing;
+# the claim worth testing on the wire is that it answers it without spending it.
+echo '- the dry run answers the volume pillar'
+echo 'dry run' > /tmp/openwaf-upstream/dryrun.txt
+DRY_ON_JSON='{"rateMode":"enforce","rateLimitPerWindow":1000,"rateWindowSeconds":120}'
+DRY_RULE_JSON='{"pattern":"/dryrun*","limitPerWindow":2,"windowSeconds":120}'
+DRY_IP=192.0.2.88
+decide() { curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/decide?ip=$1&path=$2"; }
+check 'the volume switch is on for this scene' Enforce \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$DRY_ON_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["rateMode"])')"
+check 'a source with no running window is answered as nothing counted, not as zero of the limit' yes \
+  "$(decide "$DRY_IP" /dryrun.txt \
+    | python3 -c 'import sys,json;v=json.load(sys.stdin)["volume"];print("yes" if v["verdict"]=="would_be_counted" and v["edgeBudget"] is None and v["pathBudgets"]==[] else "no")')"
+check 'a written path budget appears in the preview for its path' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$DRY_RULE_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules")"
+check 'and it says so before it has counted anything for this source' yes \
+  "$(decide "$DRY_IP" /dryrun.txt \
+    | python3 -c 'import sys,json;b=json.load(sys.stdin)["volume"]["pathBudgets"][0];print("yes" if b["pattern"]=="/dryrun*" and not b["counted"] and b["count"] is None else "no")')"
+check 'the first two requests on that path are proxied' '200 200' \
+  "$(code -H "X-Forwarded-For: $DRY_IP" "$(from dryrun.txt)") $(code -H "X-Forwarded-For: $DRY_IP" "$(from dryrun.txt)")"
+check 'the third crosses the budget' 429 \
+  "$(code -H "X-Forwarded-For: $DRY_IP" "$(from dryrun.txt)")"
+check 'the preview now says this source is over that budget' yes \
+  "$(decide "$DRY_IP" /dryrun.txt \
+    | python3 -c 'import sys,json;v=json.load(sys.stdin)["volume"];b=v["pathBudgets"][0];print("yes" if v["verdict"]=="refused_now" and b["count"]==3 and b["overBudget"] and b["secondsLeft"]>=1 else "no")')"
+check 'a path the budget does not name is answered without it' yes \
+  "$(decide "$DRY_IP" /wp-admin \
+    | python3 -c 'import sys,json;v=json.load(sys.stdin)["volume"];print("yes" if v["pathBudgets"]==[] and v["verdict"]=="would_be_counted" else "no")')"
+# The counters of the listing are the same counters the preview reads, so the pair
+# is compared before and after: a preview that answered by counting its own
+# question would move them, and the next real request would be refused because
+# somebody pressed a button.
+BUDGET_COUNTERS='import sys,json;r=json.load(sys.stdin)[0];print(r["trackedSources"], r["overBudgetNow"])'
+check 'the listing says one source is over that budget' '1 1' \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+      | python3 -c "$BUDGET_COUNTERS")"
+check 'six previews leave those counters exactly where they were' '1 1' \
+  "$(for _ in 1 2 3 4 5 6; do decide "$DRY_IP" /dryrun.txt >/dev/null; done; \
+      curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+      | python3 -c "$BUDGET_COUNTERS")"
+check 'the pillar row that used to be a silence names the volume section' yes \
+  "$(decide "$DRY_IP" /dryrun.txt \
+    | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if any("volume" in (p.get("note") or "") for p in d["pillars"] if p["pillar"]=="rate") else "no")')"
+check 'with the pillar off the preview says nothing is counted' yes \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RATE_OFF_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null; \
+      decide "$DRY_IP" /dryrun.txt \
+    | python3 -c 'import sys,json;v=json.load(sys.stdin)["volume"];print("yes" if v["verdict"]=="not_counted" and v["edgeBudget"] is None else "no")')"
+DRY_RULE_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')"
+check 'the scene cleans itself, so the rest of the gate runs on the stack it expects' 0 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$DRY_RULE_ID" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+      | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+rm -f /tmp/openwaf-upstream/dryrun.txt
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \
