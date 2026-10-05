@@ -352,6 +352,65 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     (ip) => ![...document.querySelectorAll('#blocks tbody tr')].some((tr) => tr.children[0].textContent === ip),
     WRITE_IP, { timeout: 15000 }).catch(() => {});
 
+  // A range, written from the same field (OPEN-66). Two things are asserted here
+  // that an API test cannot see: the page says which shape a row is — a /29 that
+  // refuses eight addresses is not a row of the same size as any other — and the
+  // per-row delete removes it under the name the edge stored, not the spelling
+  // somebody typed into the box.
+  const RANGE_BASE = 96 + Math.floor(Math.random() * 4) * 8;
+  const RANGE_NET = `203.0.113.${RANGE_BASE}/29`;
+  const RANGE_SLOPPY = `203.0.113.${RANGE_BASE + 5}/29`;
+  const RANGE_INSIDE = `203.0.113.${RANGE_BASE + 3}`;
+  const RANGE_OUTSIDE = `203.0.113.${RANGE_BASE + 8}`;
+
+  const beforeRange = await probe(RANGE_INSIDE);
+  check('before the range, an address inside it reaches the upstream',
+    beforeRange.status === 404, `probe from ${RANGE_INSIDE} answered ${beforeRange.status}`);
+
+  await page.fill('#blockIp', RANGE_SLOPPY);
+  await page.fill('#blockReason', 'console gate: a netblock');
+  await page.click('#addBlock');
+  await page.waitForFunction((net) => [...document.querySelectorAll('#blocks tbody tr')]
+      .some((tr) => tr.children[0].textContent.startsWith(net) && /range/.test(tr.children[0].textContent)),
+    RANGE_NET, { timeout: 15000 }).catch(() => {});
+  const rangeRows = await cells('#blocks tbody tr');
+  check('the page writes a CIDR as one ban and marks the row as a range',
+    rangeRows.some((r) => r[0].startsWith(RANGE_NET) && /range/.test(r[0])
+      && /netblock/.test(r[2] || '')),
+    JSON.stringify(rangeRows.map((r) => [r[0], r[2]])));
+  check('and one range is one row however it is spelled',
+    rangeRows.filter((r) => r[0].startsWith(RANGE_NET)).length === 1,
+    JSON.stringify(rangeRows.filter((r) => r[0].startsWith(RANGE_NET)).map((r) => r[0])));
+
+  let rangeWire = await probe(RANGE_INSIDE);
+  for (let i = 0; i < 10 && rangeWire.status === 404; i++) {
+    await new Promise((r) => setTimeout(r, 1000)); rangeWire = await probe(RANGE_INSIDE);
+  }
+  check('the range drawn on the page is enforced on the wire for an address inside it',
+    rangeWire.status === 301 || rangeWire.status === 403,
+    `probe from ${RANGE_INSIDE} answered ${rangeWire.status}`);
+  const outsideRange = await probe(RANGE_OUTSIDE);
+  check('and the address one past its end is served',
+    outsideRange.status === 404, `probe from ${RANGE_OUTSIDE} answered ${outsideRange.status}`);
+
+  const summaryPills = await page.$$eval('#summary .pill', (els) => els.map((e) => e.textContent.trim()));
+  check('the summary counts ranges apart from address blocks',
+    summaryPills.some((p) => /^ranges 1$/.test(p)), JSON.stringify(summaryPills));
+
+  await page.click(`#blocks tbody button[data-act="delblock"][data-k="${RANGE_NET}"]`);
+  await page.waitForFunction((net) => ![...document.querySelectorAll('#blocks tbody tr')]
+      .some((tr) => tr.children[0].textContent.startsWith(net)),
+    RANGE_NET, { timeout: 15000 }).catch(() => {});
+  let rangeWire2 = await probe(RANGE_INSIDE);
+  for (let i = 0; i < 10 && rangeWire2.status !== 404; i++) {
+    await new Promise((r) => setTimeout(r, 1000)); rangeWire2 = await probe(RANGE_INSIDE);
+  }
+  check('the per-row delete removes the range by the name the edge stored',
+    !(await cells('#blocks tbody tr')).some((r) => r[0].startsWith(RANGE_NET))
+      && rangeWire2.status === 404,
+    `probe from ${RANGE_INSIDE} answered ${rangeWire2.status}`);
+
+
   await page.fill('#allowMatch', WRITE_CIDR);
   await page.fill('#allowNote', 'console gate: allow entry');
   await page.fill('#allowTtl', '60');

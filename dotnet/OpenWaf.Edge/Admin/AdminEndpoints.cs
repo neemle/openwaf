@@ -73,7 +73,7 @@ internal static partial class AdminEndpoints
             if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
                 return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
 
-            var (added, error) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo,
+            var (added, error, target) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo,
                 req.ExpiresInMinutes, DateTimeOffset.UtcNow, ct);
             // Two different failures used to arrive as the same 400. A rejected
             // input and a storage failure are not the same event: one is fixed
@@ -90,8 +90,11 @@ internal static partial class AdminEndpoints
             // instead of it: a rule the operator believes they have is the worse
             // failure, so a record that cannot be written is counted and the
             // request still answers what it means.
+            // The normalised spelling, not what was typed: 198.51.100.37/24 and
+            // 198.51.100.0/24 are one row, and a change log that recorded both
+            // spellings would be a log an operator cannot match the table against.
             await changes.RecordAsync(ConfigChangeLog.SectionBlocks, ConfigChangeLog.ActionAdded,
-                req.Ip, req.Reason, ct: ct);
+                target ?? req.Ip, req.Reason, ct: ct);
             return Results.NoContent();
         });
 
@@ -113,7 +116,12 @@ internal static partial class AdminEndpoints
                 return StorageUnavailable("the block list could not be read or written: NOTHING was deleted");
             if (n > 0)
                 await changes.RecordAsync(ConfigChangeLog.SectionBlocks, ConfigChangeLog.ActionRemoved,
-                    key ?? parsed?.ToString().ToLowerInvariant() ?? "all", $"deleted {n}", ct: ct);
+                    // The spelling the row was stored under, so the record of the
+                    // removal names the same target the record of the add did.
+                    key is not null && NetworkBans.TryNormalize(key, out var removed, out _)
+                        ? removed
+                        : key ?? parsed?.ToString().ToLowerInvariant() ?? "all",
+                    $"deleted {n}", ct: ct);
             return Results.Ok(new { deleted = n });
         });
 
@@ -761,6 +769,10 @@ note = t.Note
             snapshotTtlSeconds = Math.Round(state.RefreshTtl.TotalSeconds, 1),
             trackedSources = tracker.TrackedCount,
             operatorBlocks = state.Current.OperatorBlocks.Count,
+            // Ranges are counted apart because they are not comparable: one row
+            // here can be a thousand addresses, and a number that mixes them
+            // answers neither "how many things did I write" nor "how wide is it".
+            operatorRanges = state.Current.OperatorRanges.Count,
             engineBans = state.Current.EngineBans.Count,
             // The count of exemptions the engine is honouring, not the count of
             // rows. Measured on the shipped image: one minute after the edge
@@ -861,6 +873,7 @@ note = t.Note
             // that predates the feature has every other table, and "no rules"
             // and "the rules table is not there" have to be different answers.
             requestRulesAvailable = state.RulesAvailable,
+            operatorRangesAvailable = state.RangesAvailable,
             requestRulesError = state.RulesError,
             // The schema this edge is serving against (OPEN-55). A database that
             // predates a table used to be invisible: the pillar it needs answered

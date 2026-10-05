@@ -437,6 +437,26 @@ already carries an expiry moves it — the second call means its own duration fr
 now — and 0 or 5,256,001 is a 400 naming the field rather than a permanent block
 bought by a zero in a box.
 
+An operator's block is an address **or a netblock**. `POST /admin-api/blocks`
+answered `not an IP address` for `203.0.113.96/29` while the allowlist control
+beside it accepted one, so a scanner rotating through a rented /29 cost one row
+and one write per address, and the operator's answer to it — one line — was not
+something the config export could carry. A CIDR now has its own table and is
+matched by containment on the raw peer address, the same field the allowlist is
+matched on, after the exact operator block and before the engine's own ban; the
+verdict stays `block_operator`, so nothing downstream had to learn a new reason.
+What is written is normalised before it is stored: `203.0.113.37/28` is stored
+as `203.0.113.32/28`, a `/32` or `/128` is stored as the bare address it already
+was, and the one value refused on meaning rather than form is the full-width
+prefix — `"0.0.0.0/0" covers every address there is, including the one this was
+written from; that is a shutdown, not a ban on a source`. One list answers both
+shapes: `GET /admin-api/blocks` merges them and says which row is which with
+`kind`, `DELETE ?key=` takes the CIDR as it was typed, and `?source=engine`
+still cannot reach an operator's range. A request pays for the number of
+**distinct prefix lengths** in the table, not the number of ranges — the index
+buckets by prefix and asks a set for the address masked to it, most specific
+first — so a hundred /24s cost a request no more than one does.
+
 Every capped listing now says how much it cut, and a limit nobody meant is
 refused instead of reinterpreted. `?limit=` used to be clamped: with 1,103
 sources recorded, `GET /admin-api/observations?limit=100000` answered 200 with
@@ -1021,9 +1041,13 @@ the runtime image is distroless with no external assets, so there is no world
 outline and no tile server. A geographic map would be a decoration this page
 could not load at the moment it is wanted.
 It also writes, with the two controls an incident actually reaches for: block
-one address with a reason, and allowlist an address or CIDR with a note and an
-optional expiry (the "my customer is locked out" control — an allow entry
-outranks every ban). Each ban row has a delete that removes that row, each allow
+one address or netblock with a reason, and allowlist an address or CIDR with a
+note and an optional expiry (the "my customer is locked out" control — an allow
+entry outranks every ban). A range row prints the CIDR it is stored under and
+says `range` beside it, and the delete is the same control keyed by that name;
+the summary pill counts ranges apart from address blocks (`ranges 2`), because
+"how many things have I blocked" and "how many addresses" stop being the same
+question once one row can be a /29. Each ban row has a delete that removes that row, each allow
 row a remove, and each country row a rule toggle plus — only when a rule
 actually exists — a "remove rule" button. An allow entry whose expiry has passed
 stays in the table and says "EXPIRED, the edge no longer honours it", and the pill
@@ -1194,9 +1218,9 @@ On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
 alert-push queue, the config transfer, the second token, the startup refusals, the change
-log and that log on the console: build 0 warnings / 0 errors, unit **313/313**,
-integration **298/298 in 34 s**,
-console **98 assertions, 0 failed**, smoke **passed 127, failed 0**, and compose **278 passed,
+log and that log on the console, and the operator's ranges: build 0 warnings /
+0 errors, unit **334/334**, integration **312/312 in 31 s**,
+console **105 assertions, 0 failed**, smoke **passed 137, failed 0**, and compose **285 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the

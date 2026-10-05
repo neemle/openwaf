@@ -95,7 +95,7 @@ internal static class AdminConsole
   <span id="status" class="muted">no token</span>
 </div>
 <div class="bar">
-  <input id="blockIp" placeholder="block this address" autocomplete="off" size="18">
+  <input id="blockIp" placeholder="block address or CIDR" autocomplete="off" size="18">
   <input id="blockReason" placeholder="reason" autocomplete="off" size="20">
   <input id="blockTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
   <button id="addBlock">block</button>
@@ -288,6 +288,12 @@ async function load() {
     el('blocknote').textContent = blocksRes.truncated
       ? 'showing the newest ' + blocks.length + ' of ' + blocksRes.total + ' — clearing by provenance removes all ' + blocksRes.total + ', not just this page'
       : blocksRes.total + (blocksRes.total === '1' ? ' entry' : ' entries');
+    // A row here can be a network rather than an address (OPEN-66), and the two
+    // are not the same claim: one refuses one source, the other refuses every
+    // address inside it. The line says which shape the table holds and what
+    // outranks it, because the alternative is an operator reading a /24 as a row
+    // of the same size as any other.
+    el('blocknote').textContent += ' \u00b7 a range row refuses every address inside it, and an allow entry still outranks it';
     // The observation listing is capped too, and it is the table an operator
     // reads to decide which sources the edge has actually seen. Until the API
     // said how many there are, "newest 25" and "the whole window" looked the
@@ -359,6 +365,10 @@ async function load() {
       '<span class="pill">tracked ' + esc(state.trackedSources) + '</span> ' +
       '<span class="pill">engine bans ' + esc(state.engineBans) + '</span> ' +
       '<span class="pill">operator blocks ' + esc(state.operatorBlocks) + '</span> ' +
+      // Counted apart from the blocks on purpose: one range row can be a
+      // thousand addresses, so a single number mixing the two answers neither
+      // "how many decisions did I write" nor "how wide are they".
+      '<span class="pill">ranges ' + esc(state.operatorRanges) + '</span> ' +
       // Live exemptions, not rows: the pill used to count rows, which is how a
       // page could say "allow entries 1" about an exemption the edge had
       // already stopped honouring.
@@ -377,7 +387,13 @@ async function load() {
         : '<span class="pill warn">geo database not loaded</span>');
     el('mode').value = state.mode;
     el('blocks').tBodies[0].innerHTML = (blocks || []).map((b) => row([
-      { h: srcBtn(b.sourceKey) }, { v: b.source }, { v: b.reason },
+      // A range is not a source, so it is not offered as a filter question: the
+      // observations table holds addresses, and clicking a /24 would ask for a
+      // source that can never be there.
+      { h: b.kind === 'range'
+        ? esc(b.sourceKey) + ' <span class="muted">range</span>'
+        : srcBtn(b.sourceKey) },
+      { v: b.source }, { v: b.reason },
       { v: b.live ? (b.expiresAt || '').replace('T', ' ').slice(0, 19) : 'expired' },
       { v: (b.lastStatusCode || '') + ' ' + (b.lastPath || ''), n: true },
       { h: '<button data-act="delblock" data-k="' + esc(b.sourceKey) + '">delete</button>' }

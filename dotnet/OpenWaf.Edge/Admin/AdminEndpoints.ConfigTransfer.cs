@@ -61,6 +61,16 @@ internal static partial class AdminEndpoints
                 .OrderBy(b => b.SourceKey)
                 .Select(b => new { b.SourceKey, b.Reason, b.RedirectTo, b.ExpiresAt })
                 .ToListAsync(ct);
+            // A range ban travels in the same section as an address block
+            // (OPEN-66), because it is the same kind of claim — the operator's —
+            // and a document whose blocks section means "the operator's blocks
+            // except the wide ones" is a document that has to be read twice to be
+            // trusted. The expiry ruling is identical: an instant, not a duration.
+            var rangeRows = await db.NetworkBans.AsNoTracking()
+                .Where(b => b.ExpiresAt == null || b.ExpiresAt > now)
+                .OrderBy(b => b.Match)
+                .Select(b => new { b.Match, b.Reason, b.RedirectTo, b.ExpiresAt })
+                .ToListAsync(ct);
             var engineLeftBehind = await db.Blocks.AsNoTracking()
                 .CountAsync(b => b.Source == BlockSource.Engine && (b.ExpiresAt == null || b.ExpiresAt > now), ct);
 
@@ -91,7 +101,7 @@ internal static partial class AdminEndpoints
                 edgeId = Environment.MachineName,
                 counts = new
                 {
-                    blocks = blockRows.Count,
+                    blocks = blockRows.Count + rangeRows.Count,
                     allow = allowRows.Count,
                     rules = ruleRows.Count,
                     countries = countryRows.Count
@@ -105,7 +115,8 @@ internal static partial class AdminEndpoints
                     p.MaxTrackedSources, p.Ipv4KeyPrefixLength, p.Ipv6KeyPrefixLength, p.EngineBlockStatus,
                     p.OperatorBlockStatus, p.DefaultRedirectTargets.ToArray(), p.Rate.ToString(),
                     p.RateLimitPerWindow, p.RateWindow.TotalSeconds),
-                blocks = blockRows.Select(b => new ExportedBlock(b.SourceKey, b.Reason, b.RedirectTo, b.ExpiresAt)),
+                blocks = blockRows.Select(b => new ExportedBlock(b.SourceKey, b.Reason, b.RedirectTo, b.ExpiresAt))
+                    .Concat(rangeRows.Select(b => new ExportedBlock(b.Match, b.Reason, b.RedirectTo, b.ExpiresAt))),
                 allow = allowRows.Select(a => new ExportedAllow(a.Match, a.Note, a.ExpiresAt)),
                 rules = ruleRows.Select(r => new ExportedRule(
                     r.Pattern, r.Action.ToString().ToLowerInvariant(), r.Note, r.ExpiresAt)),

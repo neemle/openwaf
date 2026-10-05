@@ -5,7 +5,7 @@ using OpenWaf.Domain.Security;
 namespace OpenWaf.Infrastructure.Persistence;
 
 /// <summary>
-/// Ten tables, all small. The edge never queries them on the request path —
+/// Eleven tables, all small. The edge never queries them on the request path —
 /// <see cref="EdgeStateStore"/> holds the snapshot it reads — so the schema is
 /// sized for operator inspection and for explaining a ban after the fact, not
 /// for throughput.
@@ -22,6 +22,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
     public DbSet<RequestRule> RequestRules => Set<RequestRule>();
     public DbSet<AlertPush> AlertPushes => Set<AlertPush>();
     public DbSet<ConfigChange> ConfigChanges => Set<ConfigChange>();
+    public DbSet<NetworkBan> NetworkBans => Set<NetworkBan>();
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
@@ -44,6 +45,25 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
             e.Property(b => b.LastCity).HasMaxLength(128);
             e.Property(b => b.LastRegion).HasMaxLength(128);
             e.Property(b => b.Source).HasConversion<int>();
+        });
+
+        mb.Entity<NetworkBan>(e =>
+        {
+            // A ban on a network rather than an address (OPEN-66). Its own table
+            // rather than a flag on block_entries: block_entries is keyed on the
+            // source key, and a range is not a key — the exact-key lookup that
+            // enforces an address block would answer "is this address exactly
+            // this network address", which is not the question.
+            e.ToTable("network_bans");
+            e.HasKey(b => b.Id);
+            // One row per normalised network: 198.51.100.37/24 and
+            // 198.51.100.0/24 are one claim, and two rows for it is two rows an
+            // operator has to notice and remove.
+            e.HasIndex(b => b.Match).IsUnique();
+            e.HasIndex(b => b.ExpiresAt);
+            e.Property(b => b.Match).HasMaxLength(64).IsRequired();
+            e.Property(b => b.Reason).HasMaxLength(1024);
+            e.Property(b => b.RedirectTo).HasMaxLength(512);
         });
 
         mb.Entity<ConfigChange>(e =>

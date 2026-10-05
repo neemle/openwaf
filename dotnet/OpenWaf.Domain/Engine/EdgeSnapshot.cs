@@ -20,6 +20,13 @@ public sealed record EdgeSnapshot
         = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, BlockEntry> EngineBans { get; init; }
         = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
+    /// <summary>The operator's range bans (OPEN-66), in the prefix-bucketed
+    /// shape the request path can afford to ask. Kept out of
+    /// <see cref="OperatorBlocks"/> because a range is not a key: it is a
+    /// containment claim, and matching it by key would answer "is this address
+    /// exactly this network address" rather than "is it inside it".</summary>
+    public NetworkBanIndex OperatorRanges { get; init; } = NetworkBanIndex.Empty;
+
     public IReadOnlyList<AllowEntry> AllowEntries { get; init; } = [];
     public IReadOnlyDictionary<string, CountryRule> Countries { get; init; }
         = new Dictionary<string, CountryRule>(StringComparer.OrdinalIgnoreCase);

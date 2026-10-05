@@ -299,6 +299,43 @@ namespace OpenWaf.Infrastructure.Persistence.Migrations
                     b.ToTable("edge_alerts", (string)null);
                 });
 
+            modelBuilder.Entity("OpenWaf.Domain.Security.NetworkBan", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Match")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("RedirectTo")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("Match")
+                        .IsUnique();
+
+                    b.ToTable("network_bans", (string)null);
+                });
+
             modelBuilder.Entity("OpenWaf.Domain.Security.RequestRule", b =>
                 {
                     b.Property<long>("Id")

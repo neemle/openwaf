@@ -1,4 +1,5 @@
 using OpenWaf.Domain.Security;
+using OpenWaf.Infrastructure.Persistence;
 
 namespace OpenWaf.Edge.Admin;
 
@@ -6,6 +7,11 @@ internal sealed record BlockDto(
     long Id,
     string SourceKey,
     string Source,
+    /// <summary>"address" or "range" (OPEN-66). One list, two shapes, and the
+    /// row has to say which it is: a /24 that refuses every visitor inside it is
+    /// not a narrower claim than one address, and a page that draws them the same
+    /// way teaches an operator to mis-read their own list.</summary>
+    string Kind,
     DateTimeOffset CreatedAt,
     DateTimeOffset? ExpiresAt,
     bool Live,
@@ -125,7 +131,17 @@ internal sealed record ObservationDto(
 internal static class DtoMapper
 {
     public static BlockDto ToDto(this BlockEntry b, DateTimeOffset now) => new(
-        b.Id, b.SourceKey, b.Source == BlockSource.Operator ? "operator" : "engine",
+        b.Id, b.SourceKey, b.Source == BlockSource.Operator ? "operator" : "engine", "address",
         b.CreatedAt, b.ExpiresAt, b.IsLive(now), b.Reason, b.RedirectTo, b.ConsecutiveRefusals,
         b.LastStatusCode, b.LastPath, b.LastUserAgent, b.LastCountryCode, b.LastCity);
+
+    // The operator's list is one list (OPEN-66), so the row shape is one shape
+    // whichever table it came from. A range carries no per-source evidence —
+    // there is no source behind it yet — so those fields are null rather than
+    // invented.
+    public static BlockDto ToDto(this BlockStore.BlockRow row, DateTimeOffset now) => new(
+        row.Id, row.Target, row.Source, row.IsRange ? "range" : "address",
+        row.CreatedAt, row.ExpiresAt, row.IsLive(now), row.Reason, row.RedirectTo,
+        row.Entry?.ConsecutiveRefusals, row.Entry?.LastStatusCode, row.Entry?.LastPath,
+        row.Entry?.LastUserAgent, row.Entry?.LastCountryCode, row.Entry?.LastCity);
 }

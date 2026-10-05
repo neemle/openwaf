@@ -1620,6 +1620,37 @@ check 'a removal is recorded as a removal' 'yes' \
      admin "$EDGE/admin-api/changes?section=block" | python3 -c "import sys,json;print('yes' if any(c['target']=='$CH_IP' and c['action']=='removed' for c in json.load(sys.stdin)) else 'no')")"
 check 'the country rule the import wrote is removable, so the volume stays clean' '204' \
   "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/countries/fr")"
+
+echo '- an operator bans a range on the shipped image'
+# The same feature on the deployed image (OPEN-66): the operator's block control
+# takes a netblock, and the guard enforces it by containment. Aligned base, chosen
+# per run, so a row left in the data volume by an earlier run cannot answer for
+# this one.
+RANGE_BASE=$(( 96 + (RANDOM % 4) * 8 ))
+RANGE_NET="203.0.113.$RANGE_BASE/29"
+RANGE_INSIDE="203.0.113.$(( RANGE_BASE + 3 ))"
+RANGE_OUTSIDE="203.0.113.$(( RANGE_BASE + 8 ))"
+# Same rule as the payloads at the top of this file: the body is built in a
+# variable, not with escaped quotes inside a command substitution.
+RANGE_JSON="{\"ip\":\"$RANGE_NET\",\"reason\":\"shipped netblock\"}"
+check 'the shipped edge takes a CIDR as a block' '204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RANGE_JSON" "$EDGE/admin-api/blocks")"
+check 'a source inside the range is refused on the wire' '301' \
+  "$(code -H "X-Forwarded-For: $RANGE_INSIDE" "$EDGE/anything")"
+check 'a source one address past its end is served' '404' \
+  "$(code -H "X-Forwarded-For: $RANGE_OUTSIDE" "$EDGE/anything")"
+check 'the shipped listing says which shape the row is' 'range' \
+  "$(admin "$EDGE/admin-api/blocks" | python3 -c "import sys,json;print(next(c['kind'] for c in json.load(sys.stdin) if c['sourceKey']=='$RANGE_NET'))")"
+check 'a range over every address is refused on the shipped image' '400' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"ip":"0.0.0.0/0","reason":"shutdown"}' "$EDGE/admin-api/blocks")"
+check 'the shipped state counts ranges apart' 'yes' \
+  "$(admin "$EDGE/admin-api/state" | python3 -c "import sys,json;print('yes' if json.load(sys.stdin).get('operatorRanges') == 1 else 'no')")"
+check 'the range is removable by its name, so the volume stays clean' '404' \
+  "$(code -X DELETE -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" \
+       "$EDGE/admin-api/blocks?source=operator&key=$RANGE_NET" >/dev/null; \
+     code -H "X-Forwarded-For: $RANGE_INSIDE" "$EDGE/anything")"
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

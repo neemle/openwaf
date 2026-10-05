@@ -154,7 +154,9 @@ public static class DecisionTrace
             : $"an allow entry matched this address: {decision.Reason}",
         EdgeVerdict.BlockRule => $"a request rule blocked this path ({decision.Reason})",
         EdgeVerdict.PassRuleObserved => $"a request rule matched and is set to observe ({decision.Reason})",
-        EdgeVerdict.BlockOperator => "the operator's own list",
+        EdgeVerdict.BlockOperator => decision.Range is null
+            ? "the operator's own list"
+            : $"the operator's own list, a range: {decision.Range}",
         EdgeVerdict.BlockEngine => "a ban this edge wrote from the responses this source produced",
         EdgeVerdict.GeoReject => decision.Reason,
         EdgeVerdict.BlockRate => "over the request budget",

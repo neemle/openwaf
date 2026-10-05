@@ -77,7 +77,11 @@ public static class ConfigTransfer
     public static string? ExplainBlock(ExportedBlock block)
     {
         if (string.IsNullOrWhiteSpace(block.Ip)) return "ip is required";
-        if (!SourceKey.TryParse(block.Ip, out _, out _)) return $"not an IP address: {block.Ip}";
+        // An address or a network (OPEN-66): the document that carries an
+        // edge's decisions has to carry the range ban too, and the guard here is
+        // the one POST /admin-api/blocks applies, so a row refused one at a time
+        // is refused in a document too.
+        if (!NetworkBans.TryNormalize(block.Ip, out _, out var targetProblem)) return targetProblem;
         if (!EntryLimits.NoteOk(block.Reason))
             return $"reason must be at most {EntryLimits.NoteMaxLength} characters; got {block.Reason!.Length}";
         if (block.RedirectTo is not null && !RedirectTarget.IsSendable(block.RedirectTo))

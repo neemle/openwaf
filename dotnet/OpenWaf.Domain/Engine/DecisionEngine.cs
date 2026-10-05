@@ -91,6 +91,23 @@ public static class DecisionEngine
             return new EdgeDecision(EdgeVerdict.BlockOperator, status, location, manual.Reason, key, manual.ExpiresAt);
         }
 
+        // The operator's ranges, after the address-level entry and before the
+        // engine's own ban (OPEN-66). Both halves of that position are the
+        // ruling: a range is a human's claim about who is refused, so it outranks
+        // what this edge decided from responses; and it is still the operator's
+        // list, so the allowlist above it outranks it — an exemption inside a
+        // banned netblock is an exemption.
+        //
+        // Matched on the raw peer address, not on the source key, for the same
+        // reason the allowlist is: "198.51.100.0/24" has to mean the network the
+        // operator wrote, not whatever this build's key granularity groups.
+        if (snapshot.OperatorRanges.TryMatch(clientIp, now, out var range))
+        {
+            var (rangeStatus, rangeLocation) = BlockResponse(policy, range.RedirectTo, policy.OperatorBlockStatus);
+            return new EdgeDecision(EdgeVerdict.BlockOperator, rangeStatus, rangeLocation,
+                range.Reason, key, range.ExpiresAt, Range: range.Match);
+        }
+
         if (policy.Mode == EnforcementMode.Enforce
             && snapshot.EngineBans.TryGetValue(key, out var ban) && ban.IsLive(now))
         {

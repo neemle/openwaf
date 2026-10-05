@@ -70,6 +70,15 @@ public sealed class EdgeStateStore
     /// so — see <see cref="RefreshAsync"/>.</summary>
     public bool RulesAvailable { get; private set; } = true;
 
+    /// <summary>Whether the operator's range bans (OPEN-66) could be read on the
+    /// last refresh. Same rule as the rules flag: a database that predates the
+    /// table enforces everything it has and says what it cannot see.</summary>
+    public bool RangesAvailable { get; private set; } = true;
+
+    public string? RangesError => Volatile.Read(ref _rangesError);
+
+    private string? _rangesError;
+
     /// <summary>Why the rules could not be read, for the operator surface.</summary>
     public string? RulesError => Volatile.Read(ref _rulesError);
 
@@ -164,6 +173,26 @@ public sealed class EdgeStateStore
                 else engineBans[b.SourceKey] = b;
             }
 
+            // The range read stands alone for the same reason the rule read does:
+            // `network_bans` is the newest table in the schema, and a database
+            // created before it has every other table. Failing this read must not
+            // take a ban written a minute ago down with it.
+            NetworkBanIndex ranges;
+            try
+            {
+                ranges = new NetworkBanIndex(await db.NetworkBans.AsNoTracking().ToListAsync(ct));
+                RangesAvailable = true;
+                Volatile.Write(ref _rangesError, null);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                ranges = NetworkBanIndex.Empty;
+                RangesAvailable = false;
+                Volatile.Write(ref _rangesError, ex.Message);
+                _log.LogWarning(ex,
+                    "EdgeStateStore: the range-ban table could not be read; enforcing the rest of the list without it.");
+            }
+
             var countryMap = new Dictionary<string, CountryRule>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in countries) countryMap[c.Code] = c;
 
@@ -178,7 +207,8 @@ public sealed class EdgeStateStore
                 EngineBans = engineBans,
                 AllowEntries = allow,
                 Countries = countryMap,
-                RequestRules = rules
+                RequestRules = rules,
+                OperatorRanges = ranges
             };
         }
         catch (Exception ex)

@@ -537,6 +537,64 @@ check 'clearing engine bans leaves operator rows' '{"deleted":1}' \
 check 'an operator row survives it' 1 \
   "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
 
+# This scene clears the engine's list wholesale, so it runs after the scenes
+# that live off an engine row of their own; a range is not in that list, but
+# the clear is not scoped to it.
+echo '- an operator bans a range'
+# A netblock, not one address (OPEN-66). The block API answered "not an IP
+# address" for a CIDR while the allowlist accepted one, so a scanner rotating
+# inside one /29 cost one write and one row per address — and the export of an
+# edge's decisions could not carry the range either. The base is aligned to the
+# prefix and chosen per run, so a leftover row in the database cannot satisfy the
+# assertions.
+RANGE_BASE=$(( 96 + (RANDOM % 4) * 8 ))
+RANGE_NET="203.0.113.$RANGE_BASE/29"
+RANGE_INSIDE="203.0.113.$(( RANGE_BASE + 3 ))"
+RANGE_OUTSIDE="203.0.113.$(( RANGE_BASE + 8 ))"
+# The bodies live in single-quoted-safe variables: an escaped-quote body
+# written straight inside a command substitution is the thing this file has
+# been bitten by before (see the payloads at the top).
+RANGE_JSON="{\"ip\":\"$RANGE_NET\",\"reason\":\"netblock scanning\"}"
+RANGE_SLOPPY_JSON="{\"ip\":\"203.0.113.$(( RANGE_BASE + 5 ))/29\",\"reason\":\"typed sloppily\"}"
+check 'a CIDR is a block, not a rejected input' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$RANGE_JSON" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'every address inside the range is refused' 301 \
+  "$(code -H "X-Forwarded-For: $RANGE_INSIDE" "$(from anything)")"
+check 'the address one past its end is served' 404 \
+  "$(code -H "X-Forwarded-For: $RANGE_OUTSIDE" "$(from anything)")"
+check 'the listing says which shape the row is' range \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks" \
+      | python3 -c "import sys,json;print(next(c['kind'] for c in json.load(sys.stdin) if c['sourceKey']=='$RANGE_NET'))")"
+check 'one range is one row however it is spelled' 1 \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary "$RANGE_SLOPPY_JSON" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks" \
+       | python3 -c "import sys,json;print(len([c for c in json.load(sys.stdin) if c['sourceKey']=='$RANGE_NET']))")"
+check 'a range over every address is refused and says why' yes \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       -d '{"ip":"0.0.0.0/0","reason":"shutdown dressed as a ban"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks" \
+     | grep -q 'every address' && echo yes || echo no)"
+check 'the range is recorded under the name the row is stored under' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes?section=block" \
+      | python3 -c "import sys,json;print('yes' if any(c['target']=='$RANGE_NET' and c['action']=='added' for c in json.load(sys.stdin)) else 'no')")"
+check 'the state counts ranges apart from address blocks' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state" \
+      | python3 -c "import sys,json;print('yes' if json.load(sys.stdin).get('operatorRanges') == 1 else 'no')")"
+# Provenance is part of a clear: the engine's list is not the operator's, and a
+# /29 the operator wrote is not in it.
+check 'clearing the engine bans leaves the range in force' 301 \
+  "$(curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" >/dev/null; \
+     code -H "X-Forwarded-For: $RANGE_INSIDE" "$(from anything)")"
+check 'and the range is removable by its name' 404 \
+  "$(curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=operator&key=$RANGE_NET" >/dev/null; \
+     code -H "X-Forwarded-For: $RANGE_INSIDE" "$(from anything)")"
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

@@ -13,7 +13,12 @@ public sealed record EdgeDecision(
     /// <summary>The pattern that matched, for a rule verdict. The rule id is in
     /// Reason; the pattern is what an operator reads in the log and the alert,
     /// because an id means nothing without the page in front of them.</summary>
-    string? RulePattern = null)
+    string? RulePattern = null,
+    /// <summary>The range that covered this address, for an operator block that
+    /// came from a range rather than from the address itself (OPEN-66). The
+    /// verdict is the same claim — the operator's list refused this source — and
+    /// this is what makes the row that refused it findable.</summary>
+    string? Range = null)
 {
     public bool IsBlocked => Verdict is EdgeVerdict.BlockOperator or EdgeVerdict.BlockEngine
         or EdgeVerdict.GeoReject or EdgeVerdict.BlockRule;
