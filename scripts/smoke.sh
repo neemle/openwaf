@@ -832,9 +832,9 @@ check 'with a path the dossier and the dry run give the same verdict' yes \
   "$(python3 -c '
 import json,subprocess
 d=json.loads(subprocess.run(["curl","-s","-H","X-Admin-Token: '$TOKEN'",
-  "http://127.0.0.1:'$EDGE_PORT'/admin-api/source?ip='$DOS_INSIDE'&path=/wp-admin"],capture_output=True,text=True).stdout)
+  "http://127.0.0.1:'"$EDGE_PORT"'/admin-api/source?ip='$DOS_INSIDE'&path=/wp-admin"],capture_output=True,text=True).stdout)
 p=json.loads(subprocess.run(["curl","-s","-H","X-Admin-Token: '$TOKEN'",
-  "http://127.0.0.1:'$EDGE_PORT'/admin-api/decide?ip='$DOS_INSIDE'&path=/wp-admin"],capture_output=True,text=True).stdout)
+  "http://127.0.0.1:'"$EDGE_PORT"'/admin-api/decide?ip='$DOS_INSIDE'&path=/wp-admin"],capture_output=True,text=True).stdout)
 print("yes" if d["wouldAnswer"]["verdict"]==p["verdict"]==d["verdict"]=="block_operator" else "no")')"
 check 'a question it cannot answer is refused by name' '400 400' \
   "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/source?ip=192.0.2") \
