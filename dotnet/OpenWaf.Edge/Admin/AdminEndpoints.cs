@@ -1485,6 +1485,278 @@ note = t.Note
             });
         });
 
+        // Where does this appear? (OPEN-74). The words an operator remembers are
+        // not the fields the listings filter on: "ticket 441" sits in a block's
+        // reason, in an exemption's note, in a path rule's note and in the change
+        // log's detail, and six weeks later that phrase is all there is to go on.
+        // Asking it today means opening eight listings and reading every row,
+        // because not one of them looks at the text.
+        //
+        // Two things make this more than a grep across tables. What an operator
+        // remembers is often an address, and the row that governs an address does
+        // not name it — a /28 covers the office without ever carrying its number —
+        // so an address query also returns the rows that cover it and says that is
+        // why they are in the answer. And the query is data, not LIKE's grammar:
+        // "100%" has to search as "100%", which means escaping the wildcards
+        // instead of answering about everything that happens to start with 100.
+        group.MapGet("/find", async (string? q, int? limit,
+            EdgeStateStore state, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "q", "limit"))
+                return Results.BadRequest(new { error = unknown });
+            if (string.IsNullOrWhiteSpace(q))
+                return Results.BadRequest(new { error = "q is required: this surface answers where a text appears" });
+            var asked = q.Trim();
+            if (asked.Length < SearchMinQueryLength || asked.Length > SearchMaxQueryLength)
+                return Results.BadRequest(new {
+                    error = $"q must be {SearchMinQueryLength}..{SearchMaxQueryLength} characters; got {asked.Length}"
+                });
+            var take = limit ?? SearchDefaultLimit;
+            if (take < SearchMinLimit || take > SearchMaxLimit)
+                return Results.BadRequest(new { error = $"limit must be {SearchMinLimit}..{SearchMaxLimit}; got {take}" });
+
+            var now = DateTimeOffset.UtcNow;
+            var policy = state.GetOrRefresh().Policy;
+            var pattern = "%" + EscapeLikeWildcards(asked) + "%";
+            var isAddress = IsAnAddress(asked);
+            // The key, not the address — the rule the dossier and the story both
+            // had to learn: a v6 source is filed under its /64, so asking about
+            // the address the socket carried would miss the ban that answers it.
+            var key = isAddress ? SourceKey.For(asked, policy) : null;
+
+            var hits = new List<SearchHit>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var store in SearchStoreNames) counts[store] = 0;
+
+            bool Add(string store, long? id, string? match, string? rule, string? text,
+                DateTimeOffset at, bool? live, DateTimeOffset? expiresAt, string why)
+            {
+                // One row can arrive twice: a range whose text matches and which
+                // also covers the queried address. It is still one row, and the
+                // text match is the better reason for being in the answer.
+                if (id is not null && !seen.Add(store + "#" + id.Value)) return false;
+                hits.Add(new SearchHit(store, id, match, rule, text, at, live, expiresAt, why));
+                return true;
+            }
+
+            // Which field carried the text. The store's own query already decided
+            // the row belongs here; this names the part, so a hit in a block's
+            // reason is not mistaken for a hit on a path rule's pattern.
+            static (string? text, string? field) MatchedIn(string needle,
+                (string? value, string field)[] candidates)
+            {
+                foreach (var c in candidates)
+                    if (c.value is not null && c.value.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                        return (c.value, c.field);
+                return (null, null);
+            }
+            static string Why(string? field) => field is null ? "text matched" : $"text matched {field}";
+
+            // 1. The blocks this edge holds — the operator's and its own alike.
+            counts["block"] = await db.Blocks.AsNoTracking()
+                .Where(b => EF.Functions.Like(b.SourceKey, pattern, LikeEscape)
+                    || EF.Functions.Like(b.Reason, pattern, LikeEscape)
+                    || EF.Functions.Like(b.LastPath, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var b in await db.Blocks.AsNoTracking()
+                .Where(b => EF.Functions.Like(b.SourceKey, pattern, LikeEscape)
+                    || EF.Functions.Like(b.Reason, pattern, LikeEscape)
+                    || EF.Functions.Like(b.LastPath, pattern, LikeEscape))
+                .OrderByDescending(b => b.CreatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[]
+                    { (b.Reason, "reason"), (b.LastPath, "last path"), (b.SourceKey, "source key") });
+                Add("block", b.Id, b.SourceKey, null, m.text, b.CreatedAt,
+                    b.IsLive(now), b.ExpiresAt, Why(m.field));
+            }
+
+            // 2. The ranges the operator banned.
+            counts["range"] = await db.NetworkBans.AsNoTracking()
+                .Where(r => EF.Functions.Like(r.Match, pattern, LikeEscape)
+                    || EF.Functions.Like(r.Reason, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var r in await db.NetworkBans.AsNoTracking()
+                .Where(r => EF.Functions.Like(r.Match, pattern, LikeEscape)
+                    || EF.Functions.Like(r.Reason, pattern, LikeEscape))
+                .OrderByDescending(r => r.CreatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[] { (r.Match, "match"), (r.Reason, "reason") });
+                Add("range", r.Id, r.Match, null, m.text, r.CreatedAt, r.IsLive(now), r.ExpiresAt, Why(m.field));
+            }
+
+            // 3. The exemptions, which outrank every ban and are the first thing
+            // an operator needs to find before lifting one.
+            counts["allow"] = await db.AllowEntries.AsNoTracking()
+                .Where(a => EF.Functions.Like(a.Match, pattern, LikeEscape)
+                    || EF.Functions.Like(a.Note, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var a in await db.AllowEntries.AsNoTracking()
+                .Where(a => EF.Functions.Like(a.Match, pattern, LikeEscape)
+                    || EF.Functions.Like(a.Note, pattern, LikeEscape))
+                .OrderByDescending(a => a.CreatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[] { (a.Match, "match"), (a.Note, "note") });
+                Add("allow", a.Id, a.Match, null, m.text, a.CreatedAt, a.IsLive(now), a.ExpiresAt, Why(m.field));
+            }
+
+            // 4 and 5. The path rules and the path budgets.
+            counts["pathRule"] = await db.RequestRules.AsNoTracking()
+                .Where(r => EF.Functions.Like(r.Pattern, pattern, LikeEscape)
+                    || EF.Functions.Like(r.Note, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var r in await db.RequestRules.AsNoTracking()
+                .Where(r => EF.Functions.Like(r.Pattern, pattern, LikeEscape)
+                    || EF.Functions.Like(r.Note, pattern, LikeEscape))
+                .OrderByDescending(r => r.CreatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[] { (r.Pattern, "pattern"), (r.Note, "note") });
+                Add("pathRule", r.Id, null, r.Pattern, m.text, r.CreatedAt, r.IsLive(now), r.ExpiresAt, Why(m.field));
+            }
+            counts["pathBudget"] = await db.RateRules.AsNoTracking()
+                .Where(r => EF.Functions.Like(r.Pattern, pattern, LikeEscape)
+                    || EF.Functions.Like(r.Note, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var r in await db.RateRules.AsNoTracking()
+                .Where(r => EF.Functions.Like(r.Pattern, pattern, LikeEscape)
+                    || EF.Functions.Like(r.Note, pattern, LikeEscape))
+                .OrderByDescending(r => r.CreatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[] { (r.Pattern, "pattern"), (r.Note, "note") });
+                Add("pathBudget", r.Id, null, r.Pattern, m.text, r.CreatedAt, r.IsLive(now), r.ExpiresAt, Why(m.field));
+            }
+
+            // 6. The alerts. Their detail is the sentence this edge wrote itself,
+            // which is often the only place an incident was ever narrated.
+            counts["alert"] = await db.Alerts.AsNoTracking()
+                .Where(a => EF.Functions.Like(a.Kind, pattern, LikeEscape)
+                    || EF.Functions.Like(a.SourceKey, pattern, LikeEscape)
+                    || EF.Functions.Like(a.Detail, pattern, LikeEscape)
+                    || EF.Functions.Like(a.LastPath, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var a in await db.Alerts.AsNoTracking()
+                .Where(a => EF.Functions.Like(a.Kind, pattern, LikeEscape)
+                    || EF.Functions.Like(a.SourceKey, pattern, LikeEscape)
+                    || EF.Functions.Like(a.Detail, pattern, LikeEscape)
+                    || EF.Functions.Like(a.LastPath, pattern, LikeEscape))
+                .OrderByDescending(a => a.CreatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[]
+                    { (a.Detail, "detail"), (a.Kind, "kind"), (a.SourceKey, "source key"), (a.LastPath, "last path") });
+                Add("alert", a.Id, a.SourceKey, null, m.text, a.CreatedAt, null, null, Why(m.field));
+            }
+
+            // 7. The operator's own change records — including the ones whose
+            // subject has since been deleted, which is what makes them worth
+            // searching: the row is gone, the sentence about it is not.
+            counts["change"] = await db.ConfigChanges.AsNoTracking()
+                .Where(c => EF.Functions.Like(c.Target, pattern, LikeEscape)
+                    || EF.Functions.Like(c.Detail, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var c in await db.ConfigChanges.AsNoTracking()
+                .Where(c => EF.Functions.Like(c.Target, pattern, LikeEscape)
+                    || EF.Functions.Like(c.Detail, pattern, LikeEscape))
+                .OrderByDescending(c => c.At).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[] { (c.Target, "target"), (c.Detail, "detail") });
+                Add("change", c.Id, c.Target, null, m.text, c.At, null, null, Why(m.field));
+            }
+
+            // 8. The country rules. Their code is two characters, so the name is
+            // searched too — "Germany" is what an operator remembers, "DE" is what
+            // the row stores.
+            counts["countryRule"] = await db.CountryRules.AsNoTracking()
+                .Where(c => EF.Functions.Like(c.Code, pattern, LikeEscape)
+                    || EF.Functions.Like(c.Name, pattern, LikeEscape))
+                .CountAsync(ct);
+            foreach (var c in await db.CountryRules.AsNoTracking()
+                .Where(c => EF.Functions.Like(c.Code, pattern, LikeEscape)
+                    || EF.Functions.Like(c.Name, pattern, LikeEscape))
+                .OrderByDescending(c => c.UpdatedAt).Take(take).ToListAsync(ct))
+            {
+                var m = MatchedIn(asked, new (string?, string)[] { (c.Code, "code"), (c.Name, "name") });
+                Add("countryRule", null, c.Code, null, m.text, c.UpdatedAt, c.IsAllowed ? true : (bool?)null, null,
+                    Why(m.field));
+            }
+
+            // The address bonus. A text search finds the rows that name the
+            // address; the rows that answer for it are the ones that cover it, and
+            // those never carry its number.
+            if (isAddress)
+            {
+                foreach (var b in await db.Blocks.AsNoTracking()
+                    .Where(b => b.SourceKey == key)
+                    .OrderByDescending(b => b.CreatedAt).Take(take).ToListAsync(ct))
+                    if (Add("block", b.Id, b.SourceKey, null, b.Reason ?? b.LastPath, b.CreatedAt,
+                            b.IsLive(now), b.ExpiresAt, $"this edge files {asked} under {key}"))
+                        counts["block"]++;
+
+                foreach (var r in (await db.NetworkBans.AsNoTracking().ToListAsync(ct))
+                    .Where(r => NetworkMatch.Matches(asked, r.Match)))
+                    if (Add("range", r.Id, r.Match, null, r.Reason, r.CreatedAt, r.IsLive(now), r.ExpiresAt,
+                            $"{r.Match} covers {asked}"))
+                        counts["range"]++;
+
+                foreach (var a in (await db.AllowEntries.AsNoTracking().ToListAsync(ct))
+                    .Where(a => NetworkMatch.Matches(asked, a.Match)))
+                    if (Add("allow", a.Id, a.Match, null, a.Note, a.CreatedAt, a.IsLive(now), a.ExpiresAt,
+                            $"{a.Match} covers {asked}"))
+                        counts["allow"]++;
+
+                foreach (var c in (await db.ConfigChanges.AsNoTracking().ToListAsync(ct))
+                    .Where(c => string.Equals(c.Target, asked, StringComparison.Ordinal)
+                        || string.Equals(c.Target, key, StringComparison.Ordinal)
+                        || NetworkMatch.Matches(asked, c.Target)))
+                    if (Add("change", c.Id, c.Target, null, c.Detail, c.At, null, null,
+                            $"a change to {c.Target}, which is this source or a range covering it"))
+                        counts["change"]++;
+            }
+
+            // Newest first. This is a search, not a story: the row an operator
+            // wants is the one they wrote most recently. (/history reads oldest
+            // first because it narrates, and reading a story backwards turns "the
+            // exemption, then the ban" into the opposite. Neither default is wrong
+            // for the other question.)
+            hits.Sort((x, y) => y.At.CompareTo(x.At));
+            var shown = hits.Take(take).ToList();
+            var matched = counts.Values.Sum();
+
+            return Results.Ok(new
+            {
+                query = asked,
+                scope = "database",
+                matched,
+                shown = shown.Count,
+                limit = take,
+                truncated = matched > shown.Count,
+                counts,
+                matching = new
+                {
+                    mode = "substring",
+                    wildcardsEscaped = true,
+                    note = "case-insensitive as the database does it, which is ASCII-only; the query's own "
+                        + "backslash, percent and underscore are searched as themselves"
+                },
+                asAddress = isAddress
+                    ? new
+                    {
+                        ip = asked,
+                        sourceKey = key,
+                        ipv4PrefixLength = policy.Ipv4KeyPrefixLength,
+                        ipv6PrefixLength = policy.Ipv6KeyPrefixLength,
+                        note = "the query is an address, so the answer also carries the rows that cover it "
+                            + "rather than name it"
+                    }
+                    : null,
+                results = shown,
+                note = matched == 0
+                    ? "nothing matched; `counts` names every store that was searched, so an empty answer is "
+                        + "an answer and not a surface that read nothing"
+                    : "newest first; each row names the store it came from and the field that matched, or says "
+                        + "the row covers the queried address"
+            });
+        });
+
         // The enforcement horizon (OPEN-72). Every dated entry this edge holds —
         // an operator's block, a range, an engine ban, an exemption, a path rule, a
         // path budget — stops answering on its own, and nothing anywhere shows what
@@ -1889,6 +2161,29 @@ note = t.Note
     private const int HistoryMinLimit = 1;
     private const int HistoryMaxLimit = 2000;
 
+    // Where does this appear? (OPEN-74). Two characters is the floor because a
+    // one-character search is a dump of every store rather than an answer; 128 is
+    // the ceiling because it is the longest target the change log stores, so a
+    // longer query cannot match the thing it was aimed at.
+    private const int SearchMinQueryLength = 2;
+    private const int SearchMaxQueryLength = 128;
+    private const int SearchDefaultLimit = 100;
+    private const int SearchMinLimit = 1;
+    private const int SearchMaxLimit = 500;
+
+    // LIKE's escape character. These stores are operator prose — reasons, notes,
+    // alert details — and prose carries percents and underscores, so the query is
+    // escaped instead of being handed to LIKE as grammar.
+    private const string LikeEscape = "\\";
+
+    private static readonly string[] SearchStoreNames =
+        ["block", "range", "allow", "pathRule", "pathBudget", "alert", "change", "countryRule"];
+
+    /// <summary>Escape LIKE's wildcards. The escape character itself goes first,
+    /// or the escapes the other two add would be escaped by the next pass.</summary>
+    private static string EscapeLikeWildcards(string value)
+        => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
     // The enforcement horizon (OPEN-72). A day is the ceiling because that is the
     // longest thing an operator plans for; asking for a year would turn a horizon
     // into a dump of every dated row.
@@ -2183,3 +2478,22 @@ internal sealed record HorizonAfter(
     bool WouldBeRefused,
     string By,
     string Note);
+
+/// <summary>One row that matched the search (OPEN-74), carrying the store it came
+/// from and the field that held the text, so a hit in a block's reason is not
+/// mistaken for a hit on a path rule's pattern. `Live` is null for the stores that
+/// are events rather than states — an alert, a change record — because "is it in
+/// force" is not a question they answer; a `false` there would say the row was
+/// switched off. `Why` is the reason the row is in the answer at all: a field name
+/// for a text match, a sentence for a row that is here because it covers the
+/// queried address.</summary>
+internal sealed record SearchHit(
+    string Store,
+    long? Id,
+    string? Match,
+    string? Pattern,
+    string? Text,
+    DateTimeOffset At,
+    bool? Live,
+    DateTimeOffset? ExpiresAt,
+    string Why);

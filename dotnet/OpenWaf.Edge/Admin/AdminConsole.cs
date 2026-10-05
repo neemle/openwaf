@@ -176,6 +176,13 @@ internal static class AdminConsole
 </div>
 <div id="historyanswer" class="muted"></div>
 
+<h2>Where does this appear?</h2>
+<div class="bar">
+  <input id="findq" placeholder="a note, a reason, a path, an address" autocomplete="off" size="30">
+  <button id="askFind">search every store</button>
+</div>
+<div id="findanswer" class="muted"></div>
+
 <h2>Sources the edge is watching</h2>
 <div class="bar">
   <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
@@ -1064,6 +1071,52 @@ el('askHistory').onclick = async () => {
   }
   if (d.note) lines.push(d.note);
   const box = el('historyanswer');
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
+  }
+};
+
+el('askFind').onclick = async () => {
+  // Where does this appear? (OPEN-74). The phrase an operator remembers is not a
+  // field any listing filters on: it sits in a block's reason, an exemption's
+  // note, a path rule's note and the change log's detail. One box asks all eight
+  // stores at once. An address is worth more than a substring here - the row that
+  // answers for it is often a range that never names it - so the endpoint returns
+  // those too and says that is why they are in the answer.
+  const q = el('findq').value.trim();
+  if (!q) { note('some text first - this searches what an operator wrote', true); return; }
+  if (q.length < 2) { note('two characters at least - one is a dump, not a search', true); return; }
+  // Emptied before the call, and the first line names the query that was asked
+  // for: a scene waiting for an answer must never read the previous one.
+  el('findanswer').textContent = '';
+  const r = await apiRaw('/admin-api/find?q=' + encodeURIComponent(q));
+  if (failed(r)) return;
+  const d = r.body || {};
+  const c = d.counts || {};
+  const lines = [];
+  lines.push('asked: "' + (d.query || q) + '" - ' + (d.matched === undefined ? '?' : d.matched)
+    + ' rows' + (d.truncated ? ' (showing ' + d.shown + ' of them)' : '')
+    + ' - block ' + (c.block ?? '?') + ', range ' + (c.range ?? '?')
+    + ', allow ' + (c.allow ?? '?') + ', path rule ' + (c.pathRule ?? '?')
+    + ', path budget ' + (c.pathBudget ?? '?') + ', alert ' + (c.alert ?? '?')
+    + ', change ' + (c.change ?? '?') + ', country ' + (c.countryRule ?? '?'));
+  const a = d.asAddress;
+  if (a) lines.push('as an address: filed as ' + (a.sourceKey || '?')
+    + ' - rows that cover it are in the answer too, and say so');
+  for (const row of (d.results || [])) {
+    const when = (row.at || '').replace('T', ' ').slice(0, 19);
+    const what = row.match || row.pattern || '?';
+    let line = row.store + ' \u00b7 ' + what + ' \u00b7 ' + when;
+    if (row.live === true) line += ' \u00b7 in force';
+    else if (row.live === false) line += ' \u00b7 EXPIRED ' + ((row.expiresAt || '').replace('T', ' ').slice(0, 19));
+    if (row.text) line += ' \u00b7 ' + row.text;
+    line += ' \u00b7 ' + (row.why || '');
+    lines.push(line);
+  }
+  if (d.note) lines.push(d.note);
+  const box = el('findanswer');
   for (const line of lines) {
     const div = document.createElement('div');
     div.textContent = line;

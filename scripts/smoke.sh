@@ -1139,6 +1139,139 @@ b=json.load(open("/tmp/his-blocks2.json")); a=json.load(open("/tmp/his-allow2.js
 print(len([r for r in b if r["sourceKey"] in ("192.0.2.171","192.0.2.168/29")]),
       len([r for r in a if r["match"]=="192.0.2.171"]))')"
 
+# Where does this appear? (OPEN-74). The words an operator remembers are not a
+# field any listing filters on: the same phrase sits in a block's reason, an
+# exemption's note, a path rule's note and a path budget's note, and asking it
+# means opening eight listings. One call asks all eight at once — and an address
+# query returns the rows that cover the address rather than name it, which is the
+# answer a text match cannot give.
+echo '- one search across every store'
+FND_IP=192.0.2.181
+FND_NET=192.0.2.176/29        # .176 - .183
+FND_PHRASE='ticket%20441'
+FND_NONE='nothing%20like%20this'
+findq() { curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=$1${2:+&$2}"; }
+find_rows() {
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/fnd-b.json
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" -o /tmp/fnd-a.json
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules" -o /tmp/fnd-r.json
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" -o /tmp/fnd-t.json
+  python3 -c '
+import json
+b=json.load(open("/tmp/fnd-b.json")); a=json.load(open("/tmp/fnd-a.json"))
+r=json.load(open("/tmp/fnd-r.json")); t=json.load(open("/tmp/fnd-t.json"))
+print(sum(1 for x in b if "ticket 441" in (x.get("reason") or "")),
+      sum(1 for x in a if "ticket 441" in (x.get("note") or "")),
+      sum(1 for x in r if "ticket 441" in (x.get("note") or "")),
+      sum(1 for x in t if "ticket 441" in (x.get("note") or "")))'
+}
+check 'the same phrase is written into four different stores' '204 204 204 204 204' \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$FND_IP"'","reason":"ticket 441 closed"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"192.0.2.182","reason":"100% sure about this one"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$FND_NET"'","note":"ticket 441 a_b window"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"pattern":"/find-gate*","action":"block","note":"ticket 441 path"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rules") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"pattern":"/find-login*","limitPerWindow":3,"windowSeconds":120,"note":"ticket 441 budget"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules")"
+check 'one query comes back from every store that holds it, and counts each' '1 0 1 1 1 4 8' \
+  "$(findq "$FND_PHRASE" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); c=d["counts"]
+print(c["block"], c["range"], c["allow"], c["pathRule"], c["pathBudget"], c["change"], d["matched"])')"
+check 'every row names its store and the field that carried the text' yes \
+  "$(findq "$FND_PHRASE" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+by={r["store"]:r for r in d["results"]}
+print("yes" if all(k in by for k in ("block","allow","pathRule","pathBudget","change"))
+      and by["block"]["why"]=="text matched reason" and by["block"]["match"]=="192.0.2.181"
+      and by["allow"]["why"]=="text matched note" and by["allow"]["match"]=="192.0.2.176/29"
+      and by["pathRule"]["why"]=="text matched note" and by["pathRule"]["pattern"]=="/find-gate*"
+      and by["pathBudget"]["pattern"]=="/find-login*"
+      and by["change"]["why"]=="text matched detail"
+      else "no")')"
+check 'the query is data and not LIKE grammar: "100%" finds the percent' yes \
+  "$(findq '100%25' | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+by={r["store"]:r for r in d["results"]}
+print("yes" if d["counts"]["block"]==1 and by["block"]["text"]=="100% sure about this one"
+      and all("100%" in (r["text"] or "") for r in d["results"])
+      and d["matching"]["wildcardsEscaped"] else "no")')"
+check 'and an underscore is an underscore, not any one character' yes \
+  "$(findq 'a_b' | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+by={r["store"]:r for r in d["results"]}
+print("yes" if d["counts"]["allow"]==1 and by["allow"]["text"]=="ticket 441 a_b window"
+      and all("a_b" in (r["text"] or "") for r in d["results"]) else "no")')"
+check 'an address query finds the entry that covers it and says that is why' yes \
+  "$(findq "$FND_IP" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+by=[r for r in d["results"] if r["store"]=="allow"]
+print("yes" if d["asAddress"]["sourceKey"]=="192.0.2.181" and len(by)==1
+      and by[0]["match"]=="192.0.2.176/29" and "covers 192.0.2.181" in by[0]["why"]
+      and d["counts"]["allow"]==1 and d["counts"]["block"]==1 else "no")')"
+check 'an address outside the range is not told it is inside it' yes \
+  "$(findq '192.0.2.190' | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print("yes" if d["counts"]["range"]==0 and not d["results"] else "no")')"
+check 'an empty answer names all eight stores it searched' yes \
+  "$(findq "$FND_NONE" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); c=d["counts"]
+print("yes" if d["matched"]==0 and not d["results"] and len(c)==8 and not any(c.values())
+      and "counts" in d["note"] else "no")')"
+check 'a limit says how much it left out' '8 1 1' \
+  "$(findq "$FND_PHRASE" 'limit=1' | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(d["matched"], d["shown"], 1 if d["truncated"] else 0)')"
+check 'a query it cannot answer with is refused by name' '400 400 400 400 400' \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/find") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=x") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=$FND_PHRASE&store=block") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=$FND_PHRASE&limit=0") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=%20%20")"
+check 'the read-only token searches, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=$FND_PHRASE") \
+$(code "http://127.0.0.1:$EDGE_PORT/admin-api/find?q=$FND_PHRASE")"
+check 'asking it eight times wrote nothing: the stores hold the same rows' \
+  "$(find_rows)" \
+  "$(for _ in 1 2 3 4; do findq "$FND_PHRASE" >/dev/null; findq "$FND_IP" >/dev/null; done; find_rows)"
+FND_ALLOW_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" \
+  | python3 -c 'import sys,json;print([a["id"] for a in json.load(sys.stdin) if a["match"]=="192.0.2.176/29"][0])')"
+FND_RULE_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules" \
+  | python3 -c 'import sys,json;print([r["id"] for r in json.load(sys.stdin) if r["pattern"]=="/find-gate*"][0])')"
+FND_RATE_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+  | python3 -c 'import sys,json;print([r["id"] for r in json.load(sys.stdin) if r["pattern"]=="/find-login*"][0])')"
+check 'the scene cleans itself' '0 0 0 0' \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=$FND_IP" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=$FND_IP" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=192.0.2.182" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow/$FND_ALLOW_ID" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rules/$FND_RULE_ID" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$FND_RATE_ID" >/dev/null; \
+     find_rows)"
+
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

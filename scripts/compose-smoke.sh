@@ -1919,6 +1919,62 @@ check 'the scene cleans itself' 0 \
      admin "$EDGE/admin-api/blocks?live=false" \
        | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$HIS_IP"'","'"$HIS_NET"'")]))')"
 
+# Where does this appear? (OPEN-74), on the shipped image: one query across the
+# stores the operator's decisions live in, including the rows that cover an
+# address rather than name it.
+echo '- the shipped edge searches every store at once'
+FND_IP=198.51.100.195
+FND_NET=198.51.100.192/29     # .192 - .199
+findq() { admin "$EDGE/admin-api/find?q=$1${2:+&$2}"; }
+check 'the shipped edge writes the same phrase into three stores' '204 204 204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$FND_IP"'","reason":"ticket 441 closed"}' "$EDGE/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$FND_NET"'","note":"ticket 441 window"}' "$EDGE/admin-api/allow") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"pattern":"/find-gate*","action":"block","note":"ticket 441 path"}' "$EDGE/admin-api/rules")"
+check 'the shipped query comes back from every store that holds it' '1 1 1' \
+  "$(findq 'ticket%20441' | python3 -c '
+import sys,json
+c=json.load(sys.stdin)["counts"]
+print(c["block"], c["allow"], c["pathRule"])')"
+check 'the shipped search treats "100%" as text, not as LIKE grammar' yes \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"198.51.100.196","reason":"100% sure"}' "$EDGE/admin-api/blocks" >/dev/null; \
+     findq '100%25' | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+print("yes" if d["counts"]["block"]==1 and all("100%" in (r["text"] or "") for r in d["results"])
+      else "no")')"
+check 'the shipped search finds the entry that covers an address and says so' yes \
+  "$(findq "$FND_IP" | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+by=[r for r in d["results"] if r["store"]=="allow"]
+print("yes" if d["asAddress"]["sourceKey"]=="'"$FND_IP"'" and len(by)==1
+      and by[0]["match"]=="'"$FND_NET"'" and "covers '"$FND_IP"'" in by[0]["why"] else "no")')"
+check 'the shipped search answers an empty query with all eight stores counted' yes \
+  "$(findq 'nothing%20like%20this' | python3 -c '
+import sys,json
+d=json.load(sys.stdin); c=d["counts"]
+print("yes" if d["matched"]==0 and len(c)==8 and not any(c.values()) else "no")')"
+check 'the shipped search refuses a one-character query and an unknown parameter' '400 400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/find?q=x") \
+$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/find?q=ticket&store=block")"
+check 'the shipped read-only token searches, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/find?q=ticket%20441") \
+$(code "$EDGE/admin-api/find?q=ticket%20441")"
+FND_ALLOW_ID="$(admin "$EDGE/admin-api/allow?live=false" | python3 -c 'import sys,json;print([a["id"] for a in json.load(sys.stdin) if a["match"]=="'"$FND_NET"'"][0])')"
+FND_RULE_ID="$(admin "$EDGE/admin-api/rules" | python3 -c 'import sys,json;print([r["id"] for r in json.load(sys.stdin) if r["pattern"]=="/find-gate*"][0])')"
+check 'the scene cleans itself' 0 \
+  "$(admin -X DELETE "$EDGE/admin-api/blocks?key=$FND_IP" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/blocks?key=198.51.100.196" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/allow/$FND_ALLOW_ID" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/rules/$FND_RULE_ID" >/dev/null; \
+     admin "$EDGE/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$FND_IP"'","'"$FND_NET"'","198.51.100.196")]))')"
+
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

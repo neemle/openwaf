@@ -1657,6 +1657,87 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       !torn.includes(HIST_RANGE) && !torn.includes(HIST_IP), JSON.stringify(torn));
   }
 
+  // Where does this appear? (OPEN-74): one box asks every store the operator's
+  // decisions live in at once, and an address query returns the rows that cover
+  // the address rather than name it. Seeded through the page's own forms so the
+  // rows the panel prints are the rows this run wrote.
+  {
+    const FND_NET = '192.0.2.248/29';   // .248 - .255
+    const FND_IP = '192.0.2.249';       // inside it
+    const FND_PHRASE = 'console gate: find scene';
+
+    await page.fill('#blockIp', FND_IP);
+    await page.fill('#blockReason', FND_PHRASE);
+    await page.click('#addBlock');
+    await page.waitForFunction((k) => [...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), FND_IP, { timeout: 15000 }).catch(() => {});
+    await page.fill('#allowMatch', FND_NET);
+    await page.fill('#allowNote', FND_PHRASE);
+    await page.fill('#allowTtl', '60');
+    await page.click('#addAllow');
+    await page.waitForFunction((m) => [...document.querySelectorAll('#allow tbody tr')]
+      .some((tr) => (tr.children[0].textContent || '').trim() === m), FND_NET,
+      { timeout: 15000 }).catch(() => {});
+
+    const askFind = async (q) => {
+      await page.evaluate(() => { document.getElementById('findanswer').textContent = ''; });
+      await page.fill('#findq', q);
+      await page.click('#askFind');
+      await page.waitForFunction((asked) => (document.getElementById('findanswer').textContent || '')
+        .indexOf('asked: "' + asked + '"') === 0, q, { timeout: 15000 }).catch(() => {});
+      return page.$$eval('#findanswer div', (ds) => ds.map((d) => d.textContent));
+    };
+
+    const foundBefore = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k).sort());
+    const hits = await askFind(FND_PHRASE);
+    const blockLine = hits.find((l) => (l || '').startsWith('block \u00b7'));
+    const allowLine = hits.find((l) => (l || '').startsWith('allow \u00b7'));
+    const changeLine = hits.find((l) => (l || '').startsWith('change \u00b7'));
+    check('one box finds one phrase in a block reason, an exemption note and the change log',
+      !!blockLine && !!allowLine && !!changeLine, JSON.stringify(hits));
+    check('each hit names its store and the field that carried the text',
+      /text matched reason/.test(blockLine || '') && /text matched note/.test(allowLine || '')
+        && /text matched detail/.test(changeLine || ''), JSON.stringify([blockLine, allowLine, changeLine]));
+    check('the header counts every store it searched, not only the ones that answered',
+      /^asked: "console gate: find scene" - \d+ rows - block 1, range \d+, allow 1, path rule \d+, path budget \d+, alert \d+, change \d+, country \d+$/.test(hits[0] || ''),
+      JSON.stringify(hits[0]));
+
+    const covering = await askFind(FND_IP);
+    const coverLine = covering.find((l) => (l || '').startsWith('allow \u00b7'));
+    check('an address query returns the exemption that covers it and says that is why',
+      !!coverLine && coverLine.includes(FND_NET)
+        && new RegExp('covers ' + FND_IP.replace(/\./g, '\\.')).test(coverLine),
+      JSON.stringify(covering));
+    check('the address query says which key this edge files the address under',
+      covering.some((l) => /^as an address: filed as 192\.0\.2\.249 - rows that cover it/.test(l || '')),
+      JSON.stringify(covering.slice(0, 2)));
+
+    const none = await askFind('nothing like this at all');
+    check('an empty answer says so and still counts all eight stores',
+      /^asked: "nothing like this at all" - 0 rows - block 0, range 0, allow 0, path rule 0, path budget 0, alert 0, change 0, country 0$/.test(none[0] || '')
+        && none.some((l) => /nothing matched/.test(l || '')), JSON.stringify(none));
+
+    const foundAfter = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k).sort());
+    check('searching four times wrote nothing to the operator list',
+      JSON.stringify(foundAfter) === JSON.stringify(foundBefore), JSON.stringify(foundAfter));
+
+    const allowKey = await page.$$eval('#allow tbody tr', (trs, t) => {
+      const tr = trs.find((r) => (r.children[0].textContent || '').trim() === t);
+      const b = tr && tr.querySelector('button[data-act="delallow"]');
+      return b ? b.dataset.k : '';
+    }, FND_NET);
+    if (allowKey) await page.click(`#allow tbody button[data-act="delallow"][data-k="${allowKey}"]`);
+    await page.click(`#blocks tbody button[data-act="delblock"][data-k="${FND_IP}"]`);
+    await page.waitForFunction((k) => ![...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), FND_IP, { timeout: 15000 }).catch(() => {});
+    const torn = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k));
+    check('the search seeds left the operator list the way they were found',
+      !torn.includes(FND_IP), JSON.stringify(torn));
+  }
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

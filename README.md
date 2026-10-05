@@ -434,6 +434,12 @@ GET    /admin-api/expiring?within=  what stops being enforced inside the window
 GET    /admin-api/history?ip=       one source's story: every dated record naming
                                     it or covering its address, oldest first
                                     (within=1..129600 min, 7d default; limit=200)
+GET    /admin-api/find?q=&limit=    where a phrase appears: blocks, ranges,
+                                    exemptions, path rules, path budgets, alerts,
+                                    change records and country rules, each row
+                                    naming its store and the field that matched;
+                                    an address query also returns the rows that
+                                    COVER it (q=2..128 chars, limit 100, max 500)
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -1424,6 +1430,61 @@ holds no records at all" are different answers. The window is 1..129600 minutes
 up most of a story are kept); `limit` is 200 by default and says how much it left
 out. The read-only token can ask it, and six asks write nothing.
 
+### Where does this appear?
+
+`GET /admin-api/find?q=<text>&limit=<n>` answers the question no listing can. An
+operator has a phrase — a ticket number, a customer's name, the words they typed
+into a reason six weeks ago — and nothing else. That phrase is not a field any
+listing filters on: it sits in a block's reason, an exemption's note, a path
+rule's note, a path budget's note, an alert's detail and the change log's detail,
+and asking it by hand means opening eight listings and reading every row.
+
+```
+GET /admin-api/find?q=ticket%20441
+{ "query": "ticket 441", "scope": "database", "matched": 8, "shown": 8,
+  "limit": 100, "truncated": false,
+  "counts": { "block": 1, "range": 0, "allow": 1, "pathRule": 1, "pathBudget": 1,
+              "alert": 0, "change": 4, "countryRule": 0 },
+  "matching": { "mode": "substring", "wildcardsEscaped": true, "note": "…" },
+  "results": [
+    { "store": "change", "id": 41, "match": "203.0.113.64/29", "pattern": null,
+      "text": "netblock from ticket 441", "at": "…", "live": null,
+      "expiresAt": null, "why": "text matched detail" },
+    { "store": "allow", "id": 12, "match": "203.0.113.64/29", "pattern": null,
+      "text": "ticket 441 window", "at": "…", "live": true, "expiresAt": "…",
+      "why": "text matched note" },
+    { "store": "block", "id": 7, "match": "203.0.113.69", "pattern": null,
+      "text": "closed after ticket 441", "at": "…", "live": true,
+      "expiresAt": null, "why": "text matched reason" } ] }
+```
+
+**The query is data, not LIKE's grammar.** `q=100%` searches the four characters
+`100%`, not "anything that starts with 100": the backslash, the percent and the
+underscore are escaped and the match runs as `LIKE … ESCAPE '\'`. Unescaped, a
+`%` in an operator's own sentence would answer about rows nobody asked about, so
+the gate searches `100%`, `a_b` and a literal backslash to hold that.
+
+**An address query returns the rows that cover it, not only the rows that name
+it.** That is the part a grep cannot do. Searching `203.0.113.69` returns the
+`/29` that refuses it — no row contains that address — and the row says why it is
+there: `"why": "203.0.113.64/29 covers 203.0.113.69"`. Blocks are matched on the
+key this edge files the address under, the same rule the dossier and the story
+learned: with a `/29` key, searching `.90` finds the ban stored as
+`203.0.113.88/29` and prints `this edge files 203.0.113.90 under
+203.0.113.88/29`. A row that matches by text *and* covers the address is answered
+once, with the text match as its reason.
+
+**`counts` is per store and is that store's whole answer**, not the rows this
+call happened to return, so `matched: 0` over eight zeroed stores is a different
+sentence from a surface that read nothing — and a `limit` truncates the merged
+answer without pretending a store had nothing else in it. Rows come newest-first:
+this is a search, not a story, and the row an operator wants is the one they
+wrote last. `q` is 2..128 characters — one character is a dump rather than an
+answer, and 128 is the longest target the change log stores — `limit` is 100 by
+default and 500 at most, and an unknown query parameter is refused by name. It is
+a read: the read-only token can ask it, and eight asks leave every store holding
+the same rows.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1480,7 +1541,12 @@ address, the block written on it, the exemption, the alerts, the operator's own
 change records and the sightings — each line stamped, marked `in force` or
 `EXPIRED …`, with the reason the row carries. The header names the key the address
 is filed under and counts what was searched, so an address with nothing recorded
-reads as an answer rather than as a broken panel.
+reads as an answer rather than as a broken panel. Under the story sits the search
+(OPEN-74): a phrase in and one button, and the page prints one line per row that
+carries it — the store it came from, what it is keyed by, when it was written,
+`in force` or `EXPIRED …`, the text that matched and the field it matched in —
+or, for an address query, that the row covers the address rather than names it.
+The header counts all eight stores, so an empty answer reads as an answer.
 It also writes, with the two controls an incident actually reaches for: block
 one address or netblock with a reason, and allowlist an address or CIDR with a
 note and an optional expiry (the "my customer is locked out" control — an allow
@@ -1670,10 +1736,11 @@ into one green line. macOS host, this tree, re-measured 2026-10-05 with the dura
 alert-push queue, the config transfer, the second token, the startup refusals, the change
 log and that log on the console, the operator's ranges, the netblock watch and
 the per-path request budgets, the volume answer of the dry run, one address
-answered in one call, the sources a budget is pausing, the enforcement horizon and one
-source told in order:
-build 0 warnings / 0 errors, unit **377/377**, integration **383/383 in 34 s**,
-console **151 assertions, 0 failed**, smoke **passed 230, failed 0**, and compose **331 passed,
+answered in one call, the sources a budget is pausing, the enforcement horizon, one
+source told in order and one search across every store the operator's decisions
+live in:
+build 0 warnings / 0 errors, unit **377/377**, integration **394/394 in 1 m 16 s**,
+console **159 assertions, 0 failed**, smoke **passed 243, failed 0**, and compose **339 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. One integration run and
 four console runs earned their keep in this cycle. The integration run caught a product
 defect, not a test one: the alert push queue's worker was registered as a hosted service
