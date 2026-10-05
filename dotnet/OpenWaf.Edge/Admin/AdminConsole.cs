@@ -145,6 +145,7 @@ internal static class AdminConsole
 <h2>Path budgets</h2>
 <div id="raterulenote" class="muted"></div>
 <div class="scroll"><table id="raterules"><thead><tr><th>pattern</th><th class="num">requests</th><th class="num">window s</th><th class="num">sources counted</th><th class="num">windows running</th><th class="num">over budget now</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
+<div id="budgetsources" class="muted"></div>
 
 <h2>Ask what the edge would answer</h2>
 <div class="bar">
@@ -520,7 +521,8 @@ async function load() {
       { v: r.live === false
         ? (r.expiresAt || '').replace('T', ' ').slice(0, 19) + ' — EXPIRED, the edge no longer honours it'
         : (r.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
-      { h: '<button data-act="delraterule" data-k="' + esc(r.id) + '">remove</button>' }
+      { h: '<button data-act="whobudget" data-k="' + esc(r.id) + '">who</button> '
+        + '<button data-act="delraterule" data-k="' + esc(r.id) + '">remove</button>' }
     ])).join('') || row([{ v: 'none — every path shares the one edge-wide budget above' }]);
     el('raterulenote').textContent = state.rateRulesAvailable === false
       ? 'NOT READ — this database has no rate-rule table (' + (state.rateRulesError || 'no reason given')
@@ -859,6 +861,39 @@ el('askDecide').onclick = async () => {
   }
 };
 
+async function showBudgetSources(id) {
+  // Who a path budget is pausing (OPEN-71). The table has always said "3 over
+  // budget"; this names them, and puts the one lever an operator actually wants
+  // beside each — drop this source's window, not the budget for everyone.
+  const r = await apiRaw('/admin-api/rate-rules/' + encodeURIComponent(id) + '/sources');
+  const box = el('budgetsources');
+  box.textContent = '';
+  if (failed(r)) return;
+  const d = r.body || {};
+  const head = document.createElement('div');
+  head.textContent = 'budget ' + (d.id || id) + ' ' + (d.pattern || '') + ' — ' + (d.limitPerWindow || '?')
+    + ' per ' + (d.windowSeconds || '?') + ' s · ' + (d.total || 0) + ' source(s) inside a window · '
+    + (d.scope || '?') + (d.live === false ? ' · THIS BUDGET IS EXPIRED, it enforces nothing' : '');
+  box.appendChild(head);
+  const note = document.createElement('div');
+  note.textContent = d.howToRead || '';
+  box.appendChild(note);
+  for (const src of (d.sources || [])) {
+    const line = document.createElement('div');
+    line.textContent = src.sourceKey + ' — ' + src.count + ' of ' + (d.limitPerWindow || '?')
+      + (src.overBudget
+        ? ' OVER: answered 429 on this path for ' + src.secondsLeft + ' more s'
+        : ', ' + src.secondsLeft + ' s left in its window') + ' ';
+    const btn = document.createElement('button');
+    btn.dataset.act = 'letout';
+    btn.dataset.k = String(d.id || id);
+    btn.dataset.s = src.sourceKey;
+    btn.textContent = 'let out';
+    line.appendChild(btn);
+    box.appendChild(line);
+  }
+}
+
 el('askSource').onclick = async () => {
   // The dossier (OPEN-70). One address in, everything this edge knows about it
   // out: the exemption that covers it, the operator's block on it or on a network
@@ -957,7 +992,22 @@ document.addEventListener('click', async (e) => {
       if (!failed(r)) done('path rule removed');
     } else if (b.dataset.act === 'delraterule') {
       const r = await apiRaw('/admin-api/rate-rules/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
-      if (!failed(r)) done('path budget removed');
+      if (!failed(r)) { done('path budget removed'); el('budgetsources').textContent = ''; }
+    } else if (b.dataset.act === 'whobudget') {
+      await showBudgetSources(b.dataset.k);
+    } else if (b.dataset.act === 'letout') {
+      // One source out of one budget. The answer says what it is: the counter
+      // restarts at zero, the budget still applies, and the other sources stay
+      // where they were.
+      const r = await apiRaw('/admin-api/rate-rules/' + encodeURIComponent(b.dataset.k)
+        + '/sources?source=' + encodeURIComponent(b.dataset.s), { method: 'DELETE' });
+      if (!failed(r)) {
+        const d = r.body || {};
+        done(d.cleared
+          ? 'window dropped for ' + d.sourceKey + ' — it counts from zero again, this is not an exemption'
+          : 'nothing was dropped: ' + (d.note || 'this source has no running window on this budget'));
+        await showBudgetSources(b.dataset.k);
+      }
     } else if (b.dataset.act === 'country') {
       const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
       if (!failed(r)) done('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'));

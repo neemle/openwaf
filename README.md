@@ -412,6 +412,9 @@ GET    /admin-api/rules             path patterns, in the order they are enforce
 GET    /admin-api/rate-rules        per-path request budgets, with what each is counting
                                     POST {"pattern","limitPerWindow","windowSeconds","note","expiresInMinutes"}
                                     DELETE /admin-api/rate-rules/{id}
+GET    /admin-api/rate-rules/{id}/sources     which sources this budget is inside
+                                    GET is a read; DELETE ?source=<key> drops one
+                                    source's window on this budget only
 GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=false
 GET    /admin-api/countries/summary sources and refusals per country, from the aggregates
 GET    /admin-api/geo               which database is loaded and how old it is
@@ -1255,6 +1258,59 @@ What it costs: one glob match per live budget per request, and one counter per
 (rule, source) pair inside the cap. A budget travels in the export/import document
 as the `rateRules` section, and it is one of the sections the change log records.
 
+### Who a budget is pausing, and letting one source out
+
+The budget listing has carried three numbers per budget since the feature landed —
+sources counted, windows running, over budget now — and no name. "3 over budget"
+is the half an operator cannot act on, and the only lever for one of those three
+was `DELETE /admin-api/rate-rules/{id}`: take the budget off every source on the
+site to release one office behind one NAT. The edge-wide budget never had this
+hole, because `/admin-api/rate` names its sources.
+
+```
+GET /admin-api/rate-rules/3/sources
+{ "id": 3, "pattern": "/login*", "limitPerWindow": 5, "windowSeconds": 120,
+  "live": true, "scope": "this-process",
+  "keyRule": { "ipv4PrefixLength": 32, "ipv6PrefixLength": 64 },
+  "total": 2,
+  "sources": [ { "sourceKey": "203.0.113.7", "count": 6, "overBudget": true,
+                 "windowStartsAt": "…", "windowEndsAt": "…", "secondsLeft": 41 },
+               { "sourceKey": "198.51.100.0/24", "count": 2, "overBudget": false,
+                 "windowStartsAt": "…", "windowEndsAt": "…", "secondsLeft": 88 } ],
+  "howToRead": "the counters live in this process, so N edges allow N budgets; an over-budget source is answered 429 on this path only, and clearing one source restarts its window at zero rather than exempting it" }
+```
+
+The entries are **source keys**, not addresses — the same key the budget counts
+under, with the prefix rule printed beside it, which is why a /24 can appear in
+the list. Busiest first, live windows only, paged with `X-Total-Count` and
+`X-Truncated` like every other listing, and `total` is the same number the
+listing's `windowsRunning` reports: the names come from the same state as the
+three counters, not from a second ledger. `howToRead` says which kind of empty an
+empty list is — "counting, nobody inside a window right now" and "this budget has
+expired" are different answers, and `sources: []` cannot tell them apart.
+
+```
+DELETE /admin-api/rate-rules/3/sources?source=203.0.113.7
+{ "id": 3, "sourceKey": "203.0.113.7", "asked": "203.0.113.7", "cleared": true,
+  "note": "203.0.113.7 starts its window on this budget from zero at its next request: this is a counter reset, not an exemption, and the budget still applies to it and to every other source" }
+```
+
+**This is not an exemption, and the answer says so.** The window restarts at zero
+and the budget starts counting this source again from there; for "let them through
+whatever they do" the control is the allowlist, which outranks every pillar. Every
+other source stays paused. An operator who types the address instead of the key
+gets the key this edge files it under — the answer names the key it actually
+dropped, because the others sharing that key are still paused. A second clear
+finds nothing to clear and answers `cleared: false` rather than repeating the
+first answer, and writes no second record; the first one is in the change log
+under `rate rule / changed`, because "why did this source stop being paused" is
+the question the log exists for.
+
+The read-only token reads the list and gets a **403** on the clear — the token is
+known and its level is the answer; a 401 would tell the operator to go chase a
+secret. Reading the list spends nothing: N reads leave `count` and `overBudgetNow`
+where they were, so the page that exists to show a pause cannot cause one.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1273,6 +1329,12 @@ apply and a decision not to make. The page also asks the dry run
 directly (OPEN-69): an address and a path, and the answer prints the verdict, the
 path rule that spoke if one did, the edge-wide window with the seconds left in it,
 and one line per path budget whose pattern matches the asked path.
+Each budget row has a **who** button (OPEN-71): the panel names the sources it is
+inside, with each one's count against the limit and the seconds left in its
+window, and puts a **let out** button beside every one of them — the status line
+then repeats what the API says, that the counter restarts at zero and this is not
+an exemption.
+
 Beside it sits the dossier (OPEN-70): one address in, and the page prints the key
 that address is filed under, the verdict, the exemption or block behind it —
 naming the range when the row is a range and not the address — the engine's ban
@@ -1478,11 +1540,11 @@ have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
 alert-push queue, the config transfer, the second token, the startup refusals, the change
 log and that log on the console, the operator's ranges, the netblock watch and
-the per-path request budgets, the volume answer of the dry run and one address
-answered in one call:
-build 0 warnings / 0 errors, unit **374/374**, integration **356/356 in 39 s**,
-console **126 assertions, 0 failed**, smoke **passed 192, failed 0**, and compose **311 passed,
-0 failed** against the built image at 262 MB, 0 containers left behind. The console run is the one that earned its keep: the dossier scene waited for "an answer is in the box", which the previous answer still sitting there satisfies, so every assertion after the first read the address asked one click earlier — three failures that named it exactly, and a scene that now empties the box and waits for the address it asked by name. The smoke story from the
+the per-path request budgets, the volume answer of the dry run, one address
+answered in one call and the sources a budget is pausing:
+build 0 warnings / 0 errors, unit **377/377**, integration **365/365 in 31 s**,
+console **129 assertions, 0 failed**, smoke **passed 202, failed 0**, and compose **317 passed,
+0 failed** against the built image at 262 MB, 0 containers left behind. Two console runs earned their keep in a row. The first: the dossier scene waited for "an answer is in the box", which the previous answer still sitting there satisfies, so every assertion after the first read the address asked one click earlier. The second: two scenes failed with `answered 403`, because the gate's own probes are refusals and the streak pillar had by then banned the probe addresses — a correct edge and a scene that could not retry past a one-hour ban. Both now clear that one ban by name (`?source=engine&key=`), which leaves the engine bans the netblock scene reads standing. The smoke story from the
 previous cycle is kept here because the numbers are read next to it: the edge used
 to be started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the

@@ -221,6 +221,85 @@ public sealed class RateRuleTrackerTests
         Assert.Equal(T0, next.WindowStart);
     }
 
+    // Who a budget is pausing (OPEN-71). The listing has shown three numbers per
+    // budget and no name, so the operator could see "3 over budget" and had one
+    // lever for it: delete the budget for everyone.
+    [Fact]
+    public void One_budget_can_be_asked_which_sources_are_inside_it()
+    {
+        var tracker = new RateRuleTracker();
+        var login = Rule(1, "/login*", 2);
+        var api = Rule(7, "/api/*", 5);
+
+        tracker.Record(login, "203.0.113.1", T0);
+        tracker.Record(login, "203.0.113.1", T0.AddSeconds(1));
+        tracker.Record(login, "203.0.113.1", T0.AddSeconds(2));   // 3 of 2: over
+        tracker.Record(login, "203.0.113.2", T0);                 // 1 of 2: inside
+        tracker.Record(login, "203.0.113.3", T0.AddSeconds(-600)); // window ran out
+        tracker.Record(api, "203.0.113.1", T0);                   // a different budget
+
+        var rows = tracker.SourcesFor(1, 2, T0.AddSeconds(3), 10, 0);
+        // Busiest first, this budget only, live windows only, and the over-budget
+        // flag computed from the limit the caller passed — not from a copy.
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("203.0.113.1", rows[0].SourceKey);
+        Assert.Equal(3, rows[0].Count);
+        Assert.True(rows[0].OverBudget);
+        Assert.Equal("203.0.113.2", rows[1].SourceKey);
+        Assert.False(rows[1].OverBudget);
+        Assert.Equal(2, tracker.LiveWindowCount(1, T0.AddSeconds(3)));
+        Assert.Equal(1, tracker.LiveWindowCount(7, T0.AddSeconds(3)));
+    }
+
+    [Fact]
+    public void The_source_list_pages_and_keeps_one_order_across_the_pages()
+    {
+        var tracker = new RateRuleTracker();
+        var rule = Rule(1, "/login*", 10);
+        for (var i = 0; i < 5; i++)
+            for (var n = 0; n <= i; n++)
+                tracker.Record(rule, $"203.0.113.{i}", T0.AddSeconds(n));
+
+        // Same count and same key order on every call, so a page boundary cannot
+        // show one source twice and hide another.
+        var first = tracker.SourcesFor(1, 10, T0.AddSeconds(10), 2, 0).Select(r => r.SourceKey).ToList();
+        var second = tracker.SourcesFor(1, 10, T0.AddSeconds(10), 2, 2).Select(r => r.SourceKey).ToList();
+        Assert.Equal(["203.0.113.4", "203.0.113.3"], first);
+        Assert.Equal(["203.0.113.2", "203.0.113.1"], second);
+        Assert.Equal(5, tracker.LiveWindowCount(1, T0.AddSeconds(10)));
+        Assert.Empty(tracker.SourcesFor(1, 10, T0.AddSeconds(10), 2, 5));
+    }
+
+    [Fact]
+    public void Dropping_one_source_lets_it_out_without_touching_the_others()
+    {
+        var tracker = new RateRuleTracker();
+        var login = Rule(1, "/login*", 1);
+        var api = Rule(7, "/api/*", 1);
+
+        tracker.Record(login, "office", T0);
+        tracker.Record(login, "office", T0.AddSeconds(1));   // over
+        tracker.Record(login, "attacker", T0);
+        tracker.Record(login, "attacker", T0.AddSeconds(1)); // over
+        tracker.Record(api, "office", T0);
+
+        Assert.True(tracker.ForgetRuleSource(1, "office"));
+        // Only this budget, only this source: the other source is still over it,
+        // and the same source is still counted on the other budget.
+        Assert.Equal(1, tracker.LiveWindowCount(1, T0.AddSeconds(2)));
+        Assert.Equal(["attacker"], tracker.SourcesFor(1, 1, T0.AddSeconds(2), 10, 0)
+            .Select(r => r.SourceKey));
+        Assert.Equal(1, tracker.LiveWindowCount(7, T0.AddSeconds(2)));
+        // A second drop has nothing to drop, and says so rather than answering
+        // the same way as the first.
+        Assert.False(tracker.ForgetRuleSource(1, "office"));
+        Assert.False(tracker.ForgetRuleSource(1, ""));
+        // And the source is not exempt: its next request starts a window at one.
+        var again = tracker.Record(login, "office", T0.AddSeconds(3));
+        Assert.Equal(1, again.Count);
+        Assert.False(again.OverBudget);
+    }
+
     [Fact]
     public void An_unidentifiable_source_is_not_counted()
     {

@@ -1788,6 +1788,43 @@ check 'the scene cleans itself' 0 \
      admin "$EDGE/admin-api/blocks?live=false" \
        | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$DOS_IP"'","'"$DOS_NET"'")]))')"
 
+
+# Who a path budget is pausing (OPEN-71), on the shipped image: the listing has
+# named three numbers per budget and no source, so the only lever for one paused
+# source was to take the budget off every source on the site.
+echo '- the shipped budget says who it is pausing'
+BUD_IP=198.51.100.161
+BUD_IP2=198.51.100.162
+admin -X PUT -H 'Content-Type: application/json' --data-binary "$DRY_ON_JSON" \
+  "$EDGE/admin-api/policy" >/dev/null
+code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  --data-binary '{"pattern":"/budgeted*","limitPerWindow":2,"windowSeconds":300,"note":"who scene"}' \
+  "$EDGE/admin-api/rate-rules" >/dev/null
+BUD_RULE_ID="$(admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;print([r["id"] for r in json.load(sys.stdin) if r["pattern"]=="/budgeted*"][0])')"
+for _ in 1 2 3 4; do code -H "X-Forwarded-For: $BUD_IP" "$EDGE/budgeted" >/dev/null; done
+for _ in 1 2 3 4; do code -H "X-Forwarded-For: $BUD_IP2" "$EDGE/budgeted" >/dev/null; done
+check 'the shipped budget names both sources and says both are over' yes \
+  "$(admin "$EDGE/admin-api/rate-rules/$BUD_RULE_ID/sources" | python3 -c 'import sys,json;d=json.load(sys.stdin);r=d["sources"];print("yes" if d["total"]==2 and len(r)==2 and all(x["overBudget"] for x in r) and d["scope"]=="this-process" else "no")')"
+check 'the shipped names and the shipped counters are the same state' yes \
+  "$(admin "$EDGE/admin-api/rate-rules" -o /tmp/cbud_row.json; \
+     admin "$EDGE/admin-api/rate-rules/$BUD_RULE_ID/sources" -o /tmp/cbud_src.json; \
+     python3 -c "import json;row=[x for x in json.load(open('/tmp/cbud_row.json')) if x['id']==$BUD_RULE_ID][0];d=json.load(open('/tmp/cbud_src.json'));print('yes' if row['liveWindows']==d['total'] and row['overBudgetNow']==sum(1 for x in d['sources'] if x['overBudget']) else 'no')")"
+check 'the shipped edge lets one source out and calls it a reset, not an exemption' yes \
+  "$(admin -X DELETE "$EDGE/admin-api/rate-rules/$BUD_RULE_ID/sources?source=$BUD_IP" \
+      | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["cleared"] and "not an exemption" in d["note"] else "no")')"
+check 'the let-out source is served again, the neighbour is still paused' '404 429' \
+  "$(code -H "X-Forwarded-For: $BUD_IP" "$EDGE/budgeted") \
+$(code -H "X-Forwarded-For: $BUD_IP2" "$EDGE/budgeted")"
+check 'the shipped read-only token reads the list and cannot clear it' '200 403' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/rate-rules/$BUD_RULE_ID/sources") \
+$(code -X DELETE -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" \
+     "$EDGE/admin-api/rate-rules/$BUD_RULE_ID/sources?source=$BUD_IP2")"
+check 'the scene cleans itself' 0 \
+  "$(admin -X DELETE "$EDGE/admin-api/rate-rules/$BUD_RULE_ID" >/dev/null; \
+     admin -X PUT -H 'Content-Type: application/json' --data-binary '{"rateMode":"Off"}' \
+       "$EDGE/admin-api/policy" >/dev/null; \
+     admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

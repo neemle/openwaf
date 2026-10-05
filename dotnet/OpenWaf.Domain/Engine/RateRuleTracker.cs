@@ -166,6 +166,92 @@ public sealed class RateRuleTracker
         }
     }
 
+    /// <summary>The sources one budget is currently holding a window for, busiest
+    /// first, with what each window says right now (OPEN-71).
+    ///
+    /// The listing has shown three numbers per budget since OPEN-68 — sources
+    /// counted, windows running, over budget now — and no name. "3 over budget"
+    /// is the half an operator cannot act on: the only lever for one of those
+    /// three was to delete the budget for the whole site. The edge-wide budget
+    /// never had this hole, because <see cref="RateTracker.LiveRates"/> names its
+    /// sources.
+    ///
+    /// The limit travels in as an argument rather than being stored with the
+    /// window, so there is exactly one copy of the number a budget enforces: the
+    /// row's. A second copy inside the counter is a second number that can
+    /// disagree with the first, and the disagreement would be invisible.
+    ///
+    /// Live windows only, and nothing is spent: this is the same state the guard
+    /// reads, read without moving it.</summary>
+    public IReadOnlyList<RuleSourceWindow> SourcesFor(
+        long ruleId, int limitPerWindow, DateTimeOffset now, int limit, int offset)
+    {
+        var take = Math.Max(1, limit);
+        var skip = Math.Max(0, offset);
+        lock (_gate)
+        {
+            List<RuleSourceWindow>? rows = null;
+            foreach (var s in _states.Values)
+            {
+                if (s.Rule != ruleId) continue;
+                var end = s.WindowStart + s.WindowLength;
+                if (now >= end) continue;
+                rows ??= [];
+                rows.Add(new RuleSourceWindow(
+                    s.SourceKey, s.Count,
+                    limitPerWindow > 0 && s.Count > limitPerWindow,
+                    s.WindowStart, end));
+            }
+            if (rows is null) return [];
+            // Busiest first: the source nearest a refusal is the one an operator
+            // reads about, and a stable tie-break on the key keeps two calls
+            // showing the same order across a page boundary.
+            rows.Sort((a, b) => b.Count != a.Count
+                ? b.Count.CompareTo(a.Count)
+                : string.CompareOrdinal(a.SourceKey, b.SourceKey));
+            return rows.Skip(skip).Take(take).ToList();
+        }
+    }
+
+    /// <summary>How many live windows this budget holds — the same count the
+    /// listing's <c>windowsRunning</c> reports, so a paged source list can say
+    /// whether it is complete.</summary>
+    public int LiveWindowCount(long ruleId, DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            var n = 0;
+            foreach (var s in _states.Values)
+            {
+                if (s.Rule != ruleId) continue;
+                if (now >= s.WindowStart + s.WindowLength) continue;
+                n++;
+            }
+            return n;
+        }
+    }
+
+    /// <summary>Drop one source's window on one budget: the control for "my office
+    /// is caught by the login budget, let them through" that is not "delete the
+    /// budget for every source on the site" (OPEN-71).
+    ///
+    /// What it is not, stated because the difference is the whole point: it is not
+    /// an exemption. The window restarts at zero on the next request, and the
+    /// budget starts counting this source again from there — an exemption is the
+    /// allowlist, which outranks every pillar. True means a window was dropped;
+    /// false means there was none to drop, which is a different answer from
+    /// "the source is not being paused".</summary>
+    public bool ForgetRuleSource(long ruleId, string sourceKey)
+    {
+        if (string.IsNullOrEmpty(sourceKey)) return false;
+        lock (_gate)
+        {
+            if (!_states.Remove((ruleId, sourceKey), out var s)) return false;
+            RemoveNode(s);
+            return true;
+        }
+    }
+
     /// <summary>How many sources this rule is holding a window for, live or not —
     /// the number that says whether the rule is counting anything at all.</summary>
     public int TrackedCount(long ruleId)
@@ -276,3 +362,12 @@ public sealed record RuleWindowObservation(
     DateTimeOffset WindowStart,
     DateTimeOffset WindowEnd,
     int WindowSeconds);
+
+/// <summary>One source inside one budget right now: what it has spent, whether
+/// that is past the limit, and when its window ends.</summary>
+public sealed record RuleSourceWindow(
+    string SourceKey,
+    int Count,
+    bool OverBudget,
+    DateTimeOffset WindowStart,
+    DateTimeOffset WindowEnd);

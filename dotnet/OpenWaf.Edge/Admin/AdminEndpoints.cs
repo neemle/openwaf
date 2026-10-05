@@ -389,6 +389,125 @@ internal static partial class AdminEndpoints
             return Results.NoContent();
         });
 
+        // Who a path budget is pausing (OPEN-71). The listing has carried three
+        // numbers per budget since OPEN-68 — sources counted, windows running,
+        // over budget now — and no name, so "3 over budget" was the half an
+        // operator could not act on: the only lever for one of those three was to
+        // delete the budget for the whole site. The edge-wide budget never had
+        // this hole, because /admin-api/rate names its sources.
+        //
+        // The rows are the same state the guard reads, read without moving it, and
+        // the limit is passed in from the rule row rather than copied into the
+        // counter — one copy of the number a budget enforces.
+        group.MapGet("/rate-rules/{id:long}/sources", async (long id, int? limit, int? offset,
+            OpenWafDbContext db, RateRuleTracker rateRules, EdgePolicyProvider policyProvider,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var now = DateTimeOffset.UtcNow;
+            var rule = await db.RateRules.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct);
+            if (rule is null) return Results.NotFound(new { error = $"no rate rule with id {id}" });
+            var live = rule.ExpiresAt is null || rule.ExpiresAt > now;
+            var rows = rateRules.SourcesFor(id, rule.LimitPerWindow, now, take, skip);
+            // The same count the listing's `windowsRunning` reports, so a page can
+            // say whether it is the whole answer.
+            var total = rateRules.LiveWindowCount(id, now);
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            var policy = policyProvider.Current;
+            return Results.Ok(new
+            {
+                id = rule.Id,
+                pattern = rule.Pattern,
+                limitPerWindow = rule.LimitPerWindow,
+                windowSeconds = rule.WindowSeconds,
+                note = rule.Note,
+                expiresAt = rule.ExpiresAt,
+                live,
+                // The windows are keyed on the source key, not on the address the
+                // operator typed, and the rule that produced the key travels with
+                // the list — otherwise a /64 entry reads as an address that is not
+                // the one they are looking for.
+                scope = "this-process",
+                keyRule = new
+                {
+                    ipv4PrefixLength = policy.Ipv4KeyPrefixLength,
+                    ipv6PrefixLength = policy.Ipv6KeyPrefixLength
+                },
+                total,
+                sources = rows.Select(r => new
+                {
+                    sourceKey = r.SourceKey,
+                    count = r.Count,
+                    overBudget = r.OverBudget,
+                    windowStartsAt = r.WindowStart,
+                    windowEndsAt = r.WindowEnd,
+                    secondsLeft = SecondsLeft(r.WindowEnd, now)
+                }),
+                // What an empty list means here, in the list: "the budget is
+                // counting and nobody is inside a window" and "this budget is dead"
+                // are different answers, and `sources: []` alone cannot tell them.
+                howToRead = !live
+                    ? "this budget has expired: the guard no longer consults it, and the windows below are what is left of it"
+                    : total == 0
+                        ? "the budget is live and counting, and no source is inside a running window right now — which is not the same as nobody ever having asked"
+                        : "the counters live in this process, so N edges allow N budgets; an over-budget source is answered 429 on this path only, and clearing one source restarts its window at zero rather than exempting it"
+            });
+        });
+
+        // Drop one source's window on one budget: the control for "my office is
+        // caught by the login budget" that is not "take the budget off every source
+        // on the site". It is not an exemption and the answer says so — the window
+        // restarts at zero and the budget starts counting this source again from
+        // there. For "let them through whatever they do", the allowlist is the
+        // control, and it outranks every pillar.
+        group.MapDelete("/rate-rules/{id:long}/sources", async (long id, string? source,
+            OpenWafDbContext db, RateRuleTracker rateRules, EdgeStateStore state,
+            ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new { error = unknown });
+            if (string.IsNullOrWhiteSpace(source))
+                return Results.BadRequest(new { error = "source is required: name the source key whose window on this budget should be dropped" });
+            var rule = await db.RateRules.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct);
+            if (rule is null) return Results.NotFound(new { error = $"no rate rule with id {id}" });
+
+            var asked = source.Trim();
+            var clearedKey = asked;
+            var dropped = rateRules.ForgetRuleSource(id, asked);
+            if (!dropped && IsAnAddress(asked))
+            {
+                // The list prints keys; an operator types an address. Trying the
+                // key this edge would file that address under is the difference
+                // between "nothing was cleared" and the right source being let out
+                // — and the answer names the key it actually dropped.
+                // The snapshot's policy, not a provider's cached copy: this is the
+                // key the guard counted under, and a stale prefix length would
+                // answer "nothing was cleared" for a source that is paused.
+                var derived = SourceKey.For(asked, state.GetOrRefresh().Policy);
+                if (!string.Equals(derived, asked, StringComparison.Ordinal))
+                {
+                    dropped = rateRules.ForgetRuleSource(id, derived);
+                    if (dropped) clearedKey = derived;
+                }
+            }
+            if (dropped)
+                await changes.RecordAsync(ConfigChangeLog.SectionRateRules, ConfigChangeLog.ActionChanged,
+                    id.ToString(), $"window dropped for {clearedKey} — the counter restarts at zero, this is not an exemption", ct: ct);
+            return Results.Ok(new
+            {
+                id,
+                sourceKey = clearedKey,
+                asked = asked,
+                cleared = dropped,
+                note = dropped
+                    ? $"{clearedKey} starts its window on this budget from zero at its next request: this is a counter reset, not an exemption, and the budget still applies to it and to every other source"
+                    : "this source has no running window on this budget, so nothing was cleared — which is not the same as it being exempt"
+            });
+        });
+
         // The policy answer carries its provenance in headers, the same way a
         // capped listing carries its completeness there. The body is the policy
         // this edge is enforcing — that is what the operator asked for and what

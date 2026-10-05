@@ -397,6 +397,18 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the summary counts ranges apart from address blocks',
     summaryPills.some((p) => /^ranges 1$/.test(p)), JSON.stringify(summaryPills));
 
+  // The gate's own probes are refusals — the upstream has no /probe — so by now
+  // the streak pillar has banned the probe address on its own, and an engine ban
+  // outlives the retry loop below by the whole ban duration. This assertion is
+  // about the range row, so that one ban is cleared by name first: clearing every
+  // engine ban would take the netblock offers down with it, and the next scene
+  // reads those.
+  const adminDelete = async (path) => {
+    const r = await fetch(`${EDGE}${path}`, { method: 'DELETE', headers: { 'X-Admin-Token': TOKEN } });
+    await r.body.cancel();
+  };
+  await adminDelete(`/admin-api/blocks?source=engine&key=${encodeURIComponent(RANGE_INSIDE)}`);
+
   await page.click(`#blocks tbody button[data-act="delblock"][data-k="${RANGE_NET}"]`);
   await page.waitForFunction((net) => ![...document.querySelectorAll('#blocks tbody tr')]
       .some((tr) => tr.children[0].textContent.startsWith(net)),
@@ -460,10 +472,6 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
 
   // Clean up: the range, and the engine bans that produced it, so the scenes
   // after this one run on the stack they expect.
-  const adminDelete = async (path) => {
-    const r = await fetch(`${EDGE}${path}`, { method: 'DELETE', headers: { 'X-Admin-Token': TOKEN } });
-    await r.body.cancel();
-  };
   await adminDelete(`/admin-api/blocks?source=operator&key=${encodeURIComponent(NETBLOCK)}`);
   await adminDelete('/admin-api/blocks?source=engine');
   let cleanedWire = await probe(NET_FRESH);
@@ -556,6 +564,37 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the page says who the budget counted and who is over it now',
     !!countedRow && Number(countedRow[3]) >= 1 && Number(countedRow[4]) >= 1 && Number(countedRow[5]) >= 1,
     JSON.stringify(countedRow || 'no row'));
+
+  // Who the budget is pausing, and letting one source out of it (OPEN-71). The
+  // table has always said "1 over budget"; the operator reading it had one lever
+  // — remove the budget for every source on the site.
+  await page.evaluate((pat) => {
+    const tr = [...document.querySelectorAll('#raterules tbody tr')].find((r) => r.children[0].textContent === pat);
+    const b = tr && tr.querySelector('button[data-act="whobudget"]');
+    if (b) b.click();
+  }, `${PATH_BUDGET_PATH}*`);
+  await page.waitForFunction(() => /budget \d+ /.test(document.getElementById('budgetsources').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+  const who = (await page.textContent('#budgetsources')).replace(/\s+/g, ' ');
+  check('the page names the source a path budget is pausing, with its count against the limit',
+    /3 of 2 OVER: answered 429 on this path/.test(who) && /this-process/.test(who), who.slice(0, 300));
+
+  await page.evaluate(() => {
+    const b = document.querySelector('#budgetsources button[data-act="letout"]');
+    if (b) b.click();
+  });
+  await page.waitForFunction(() => /window dropped for/.test(document.getElementById('status').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+  const letOut = await page.textContent('#status');
+  check('one button lets one source out and says it is a counter reset, not an exemption',
+    /window dropped for/.test(letOut) && /not an exemption/.test(letOut), letOut);
+  check('the source that was let out reaches the upstream again on that path',
+    (await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH)) === 404,
+    `probe from ${PATH_BUDGET_IP} on ${PATH_BUDGET_PATH} after being let out`);
+  // Same reason as above: the probes this scene drew are refusals, and the streak
+  // pillar has now banned this address too. The check below is about the budget
+  // row, so the engine's own ban on this one address is cleared by name first.
+  await adminDelete(`/admin-api/blocks?source=engine&key=${encodeURIComponent(PATH_BUDGET_IP)}`);
 
   await page.evaluate((pat) => {
     const tr = [...document.querySelectorAll('#raterules tbody tr')].find((r) => r.children[0].textContent === pat);

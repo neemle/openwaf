@@ -843,6 +843,68 @@ check 'asking it six times wrote nothing: the operator list still holds those tw
   "$(for _ in 1 2 3 4 5 6; do dossier "$DOS_IP" >/dev/null; dossier "$DOS_INSIDE" >/dev/null; done; \
      curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
        | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("192.0.2.121","192.0.2.128/29")]))')"
+
+# Who a path budget is pausing (OPEN-71). The listing has carried three numbers
+# per budget since OPEN-68 and no name, so "2 over budget" was the half an
+# operator could not act on: the only lever for one of those two was to take the
+# budget off every source on the site.
+echo '- a budget says who it is pausing, and one source can be let out'
+BUD_IP=192.0.2.141
+BUD_IP2=192.0.2.142
+BUD_ON_JSON='{"rateMode":"enforce","rateLimitPerWindow":1000,"rateWindowSeconds":300}'
+BUD_RULE_JSON='{"pattern":"/budgeted*","limitPerWindow":2,"windowSeconds":300,"note":"who scene"}'
+echo 'budgeted' > /tmp/openwaf-upstream/budgeted.txt
+curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary "$BUD_ON_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null
+check 'a budget is written for one path' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary "$BUD_RULE_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules")"
+BUD_RULE_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+  | python3 -c 'import sys,json;print([r["id"] for r in json.load(sys.stdin) if r["pattern"]=="/budgeted*"][0])')"
+check 'two sources cross it' '429 429' \
+  "$(for _ in 1 2 3; do code -H "X-Forwarded-For: $BUD_IP" "$(from budgeted.txt)" >/dev/null; done; \
+     for _ in 1 2 3; do code -H "X-Forwarded-For: $BUD_IP2" "$(from budgeted.txt)" >/dev/null; done; \
+     code -H "X-Forwarded-For: $BUD_IP" "$(from budgeted.txt)") \
+$(code -H "X-Forwarded-For: $BUD_IP2" "$(from budgeted.txt)")"
+check 'the budget names both sources, busiest first, with what each has spent' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$BUD_RULE_ID/sources" \
+    | python3 -c 'import sys,json;d=json.load(sys.stdin);r=d["sources"];print("yes" if d["total"]==2 and len(r)==2 and all(x["overBudget"] for x in r) and r[0]["count"]>=4 and d["scope"]=="this-process" and d["keyRule"]["ipv4PrefixLength"]==32 else "no")')"
+# The invariant that keeps this from being a second ledger: the names come from
+# the same state as the three numbers the operator already reads.
+check 'the names and the three counters are the same state' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+       -o /tmp/bud_row.json; \
+     curl -s -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$BUD_RULE_ID/sources" \
+       -o /tmp/bud_src.json; \
+     python3 -c "import json;row=[x for x in json.load(open('/tmp/bud_row.json')) if x['id']==$BUD_RULE_ID][0];d=json.load(open('/tmp/bud_src.json'));print('yes' if row['liveWindows']==d['total'] and row['overBudgetNow']==sum(1 for x in d['sources'] if x['overBudget']) and row['trackedSources']>=d['total'] else 'no')")"
+check 'one source is let out, and the answer says it is a reset and not an exemption' yes \
+  "$(curl -s -X DELETE -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$BUD_RULE_ID/sources?source=$BUD_IP" \
+    | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["cleared"] and d["sourceKey"]=="'"$BUD_IP"'" and "not an exemption" in d["note"] else "no")')"
+check 'the let-out source is served again on that path, the neighbour is still paused' '200 429' \
+  "$(code -H "X-Forwarded-For: $BUD_IP" "$(from budgeted.txt)") \
+$(code -H "X-Forwarded-For: $BUD_IP2" "$(from budgeted.txt)")"
+check 'and the list now shows the let-out source counting from one, not exempt' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$BUD_RULE_ID/sources" \
+    | python3 -c "import sys,json;d=json.load(sys.stdin);m=[x for x in d['sources'] if x['sourceKey']=='$BUD_IP'];print('yes' if len(m)==1 and m[0]['count']==1 and not m[0]['overBudget'] else 'no')")"
+check 'an unknown budget is a 404 and a missing source is a 400' '404 400' \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/999999/sources") \
+$(code -X DELETE -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$BUD_RULE_ID/sources")"
+check 'the clearing left a record of itself' 1 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/changes" \
+      | python3 -c "import sys,json;print(len([c for c in json.load(sys.stdin) if c['section']=='rate rule' and c['action']=='changed' and c['target']=='$BUD_RULE_ID']))")"
+check 'the scene cleans itself' 0 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$BUD_RULE_ID" >/dev/null; \
+     curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"rateMode":"Off"}' "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+       | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+rm -f /tmp/openwaf-upstream/budgeted.txt
+
 check 'the scene cleans itself' 0 \
   "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
        "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=192.0.2.121" >/dev/null; \
