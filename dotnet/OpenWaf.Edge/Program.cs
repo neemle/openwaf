@@ -114,7 +114,6 @@ builder.Services.AddSingleton<AlertNotifier>(sp => new AlertNotifier(
     sp.GetRequiredService<DurabilityHealth>(),
     sp.GetRequiredService<ILogger<AlertNotifier>>(),
     alertWebhookUrl, alertWebhookTimeout, alertPushAttempts, alertPushRetrySeconds));
-builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertNotifier>());
 builder.Services.AddSingleton<AlertWriter>();
 // The record of a deliberate config change (OPEN-64). Best-effort by design:
 // the change has already been applied when this writes, and a change refused
@@ -132,6 +131,15 @@ builder.Services.AddSingleton<IGeoIpLookup>(sp => new MaxMindGeoIpLookup(
 // What the schema step did at startup, read back on /admin-api/state (OPEN-55).
 builder.Services.AddSingleton<SchemaUpgradeReport>();
 builder.Services.AddHostedService<EdgeStateWarmer>();
+// Hosted services are started in registration order, and the warmer is the step
+// that creates the tables. The notifier used to be registered above it, so its
+// first queue read ran against a database this same process had not created yet:
+// measured on a cold start, the queue sweep failed with SQLite Error 1:
+// 'no such table: alert_push_queue', and that sentence became
+// alertWebhookLastError — the state page blaming the endpoint for the edge's own
+// startup order. Every worker that touches durable state is registered below the
+// warmer for that reason; the singleton stays where the endpoints resolve it.
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertNotifier>());
 // Registered as themselves as well as hosted services: the admin surface and
 // the tests need to reach the writer to force a flush, and AddHostedService
 // alone does not make the implementation resolvable.

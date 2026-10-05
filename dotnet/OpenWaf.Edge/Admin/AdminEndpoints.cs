@@ -1321,6 +1321,149 @@ note = t.Note
             });
         });
 
+        // The enforcement horizon (OPEN-72). Every dated entry this edge holds —
+        // an operator's block, a range, an engine ban, an exemption, a path rule, a
+        // path budget — stops answering on its own, and nothing anywhere shows what
+        // stops soon or what takes over when it does. The classic incident: an
+        // office inside a banned /28 gets a 60-minute exemption, the minute passes,
+        // the office is refused again, and the person who wrote the exemption no
+        // longer remembers the range underneath it.
+        //
+        // "What takes over" is not a second implementation of the pillar order. It
+        // is the real DecisionEngine run over a snapshot with exactly this one entry
+        // removed, so the answer cannot disagree with the wire.
+        group.MapGet("/expiring", async (int? within,
+            EdgeStateStore state, IGeoIpLookup geo, OpenWafDbContext db,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "within")) return Results.BadRequest(new { error = unknown });
+            var minutes = within ?? HorizonDefaultMinutes;
+            if (minutes < HorizonMinMinutes || minutes > HorizonMaxMinutes)
+                return Results.BadRequest(new { error = $"within must be {HorizonMinMinutes}..{HorizonMaxMinutes} minutes; got {minutes}" });
+
+            var now = DateTimeOffset.UtcNow;
+            var until = now.AddMinutes(minutes);
+            var snapshot = state.GetOrRefresh();
+            var policy = snapshot.Policy;
+
+            var blocks = await db.Blocks.AsNoTracking()
+                .Where(b => b.ExpiresAt != null && b.ExpiresAt > now && b.ExpiresAt <= until)
+                .ToListAsync(ct);
+            var liveRanges = await db.NetworkBans.AsNoTracking()
+                .Where(b => b.ExpiresAt == null || b.ExpiresAt > now)
+                .ToListAsync(ct);
+            var allows = await db.AllowEntries.AsNoTracking()
+                .Where(a => a.ExpiresAt != null && a.ExpiresAt > now && a.ExpiresAt <= until)
+                .ToListAsync(ct);
+            var rules = await db.RequestRules.AsNoTracking()
+                .Where(r => r.ExpiresAt != null && r.ExpiresAt > now && r.ExpiresAt <= until)
+                .ToListAsync(ct);
+            var budgets = await db.RateRules.AsNoTracking()
+                .Where(r => r.ExpiresAt != null && r.ExpiresAt > now && r.ExpiresAt <= until)
+                .ToListAsync(ct);
+
+            // The address to ask the engine about for a key or a match: the network
+            // address of the group is inside the group, so it is answered by it.
+            static string? ProbeOf(string? keyOrMatch)
+            {
+                if (string.IsNullOrWhiteSpace(keyOrMatch) || keyOrMatch == "*") return null;
+                var slash = keyOrMatch.IndexOf('/');
+                return slash < 0 ? keyOrMatch : keyOrMatch[..slash];
+            }
+
+            static EdgeSnapshot WithoutBlock(EdgeSnapshot s, string key, bool engine)
+            {
+                var kept = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
+                foreach (var kv in (engine ? s.EngineBans : s.OperatorBlocks))
+                    if (!string.Equals(kv.Key, key, StringComparison.Ordinal)) kept[kv.Key] = kv.Value;
+                return s with { OperatorBlocks = engine ? s.OperatorBlocks : kept, EngineBans = engine ? kept : s.EngineBans };
+            }
+
+            EdgeSnapshot WithoutAllow(EdgeSnapshot s, long id)
+                => s with { AllowEntries = s.AllowEntries.Where(a => a.Id != id).ToList() };
+
+            HorizonAfter? AnswersAfter(EdgeSnapshot after, string? probe)
+            {
+                if (probe is null) return null;
+                var country = policy.Geo == GeoMode.Off ? null : geo.Lookup(probe);
+                var d = DecisionEngine.Decide(after, probe, "/", now, country);
+                var by = d.Verdict switch
+                {
+                    EdgeVerdict.PassAllowlisted => "an allow entry",
+                    EdgeVerdict.BlockOperator => d.Range ?? d.SourceKey ?? "the operator's list",
+                    EdgeVerdict.BlockEngine => d.SourceKey ?? "this edge's own ban",
+                    EdgeVerdict.BlockRule => d.RulePattern is { } p ? $"path rule {p}" : d.Reason ?? "a path rule",
+                    EdgeVerdict.PassRuleObserved => d.RulePattern is { } p2 ? $"path rule {p2} (observe)" : "a path rule",
+                    EdgeVerdict.GeoReject => d.Reason ?? "the geo pillar",
+                    EdgeVerdict.PassBypassed => "an always-pass prefix",
+                    _ => "nothing"
+                };
+                return new HorizonAfter(
+                    EdgeVerdictLabel.For(d.Verdict), d.IsBlocked, by,
+                    d.IsBlocked
+                        ? $"when this entry ages out, this source is refused again by {by}"
+                        : $"when this entry ages out, nothing else refuses this source");
+            }
+
+            const string PatternHasNoAnswer =
+                "a path rule and a path budget describe a set of paths, not one request: ask /admin-api/decide?ip=&path= for the path you care about";
+
+            var rows = new List<HorizonRow>();
+            foreach (var b in blocks.Where(b => b.Source == BlockSource.Operator))
+                rows.Add(new HorizonRow("block", b.Id, b.SourceKey, null, b.Reason, b.ExpiresAt!.Value,
+                    MinutesUntil(b.ExpiresAt.Value, now),
+                    AnswersAfter(WithoutBlock(snapshot, b.SourceKey, false), ProbeOf(b.SourceKey)), null));
+            foreach (var b in blocks.Where(b => b.Source != BlockSource.Operator))
+                rows.Add(new HorizonRow("engine ban", b.Id, b.SourceKey, null, b.Reason, b.ExpiresAt!.Value,
+                    MinutesUntil(b.ExpiresAt.Value, now),
+                    AnswersAfter(WithoutBlock(snapshot, b.SourceKey, true), ProbeOf(b.SourceKey)), null));
+            foreach (var r in liveRanges.Where(r => r.ExpiresAt != null && r.ExpiresAt > now && r.ExpiresAt <= until))
+                rows.Add(new HorizonRow("range", r.Id, r.Match, null, r.Reason, r.ExpiresAt!.Value,
+                    MinutesUntil(r.ExpiresAt.Value, now),
+                    AnswersAfter(snapshot with { OperatorRanges = new NetworkBanIndex(liveRanges.Where(x => x.Id != r.Id)) },
+                        ProbeOf(r.Match)), null));
+            foreach (var a in allows)
+                rows.Add(new HorizonRow("allow", a.Id, a.Match, null, a.Note, a.ExpiresAt!.Value,
+                    MinutesUntil(a.ExpiresAt.Value, now),
+                    AnswersAfter(WithoutAllow(snapshot, a.Id), ProbeOf(a.Match)), null));
+            foreach (var r in rules)
+                rows.Add(new HorizonRow("path rule", r.Id, null, r.Pattern, r.Note, r.ExpiresAt!.Value,
+                    MinutesUntil(r.ExpiresAt.Value, now), null, PatternHasNoAnswer));
+            foreach (var r in budgets)
+                rows.Add(new HorizonRow("path budget", r.Id, null, r.Pattern, r.Note, r.ExpiresAt!.Value,
+                    MinutesUntil(r.ExpiresAt.Value, now), null, PatternHasNoAnswer));
+            // Nearest first: the entry an operator has to act on today is the one
+            // at the top of the list, not the one with the largest id.
+            rows.Sort((x, y) => x.ExpiresAt.CompareTo(y.ExpiresAt));
+
+            return Results.Ok(new
+            {
+                withinMinutes = minutes,
+                asOf = now,
+                scope = "database",
+                count = rows.Count,
+                expiring = rows,
+                // Dead rows stay in the tables — retention ages out engine bans and
+                // observations, an operator's own rows are not the machine's to
+                // delete — so "nothing expires soon" and "there are no dated
+                // entries" are different answers.
+                alreadyExpired = new
+                {
+                    block = await db.Blocks.CountAsync(b => b.Source == BlockSource.Operator
+                        && b.ExpiresAt != null && b.ExpiresAt <= now, ct),
+                    range = await db.NetworkBans.CountAsync(b => b.ExpiresAt != null && b.ExpiresAt <= now, ct),
+                    engineBan = await db.Blocks.CountAsync(b => b.Source == BlockSource.Engine
+                        && b.ExpiresAt != null && b.ExpiresAt <= now, ct),
+                    allow = await db.AllowEntries.CountAsync(a => a.ExpiresAt != null && a.ExpiresAt <= now, ct),
+                    pathRule = await db.RequestRules.CountAsync(r => r.ExpiresAt != null && r.ExpiresAt <= now, ct),
+                    pathBudget = await db.RateRules.CountAsync(r => r.ExpiresAt != null && r.ExpiresAt <= now, ct)
+                },
+                note = rows.Count == 0
+                    ? "nothing with an expiry stops being enforced inside this window; `alreadyExpired` says whether there are dated entries at all"
+                    : "thenAnswers is the real DecisionEngine run over the state with only this entry removed; entries that never expire are not listed, and neither are entries expiring beyond this window"
+            });
+        });
+
         // The record of deliberate changes to the operator's config (OPEN-64).
         // Newest first, capped and paged like every other listing, and readable
         // by the read-only token: it is a read, and a dashboard that can see the
@@ -1571,6 +1714,19 @@ note = t.Note
         }
     };
 
+    // The enforcement horizon (OPEN-72). A day is the ceiling because that is the
+    // longest thing an operator plans for; asking for a year would turn a horizon
+    // into a dump of every dated row.
+    private const int HorizonDefaultMinutes = 30;
+    private const int HorizonMinMinutes = 1;
+    private const int HorizonMaxMinutes = 1440;
+
+    /// <summary>Whole minutes until an entry stops being enforced, never negative:
+    /// an entry inside the window is at least one minute away by the filter that
+    /// selected it, and "-4" would read as a clock error.</summary>
+    private static int MinutesUntil(DateTimeOffset expiresAt, DateTimeOffset now)
+        => Math.Max(0, (int)Math.Ceiling((expiresAt - now).TotalMinutes));
+
     private const int DossierAlertLimit = 5;
 
     /// <summary>Whole seconds left in a window, never negative: a window that has
@@ -1817,3 +1973,24 @@ note = t.Note
         return SourceKey.TryParse(match, out _, out _);
     }
 }
+
+/// <summary>One dated entry that stops being enforced inside the horizon, and —
+/// for the address-shaped kinds — what answers once it is gone.</summary>
+internal sealed record HorizonRow(
+    string Kind,
+    long Id,
+    string? Match,
+    string? Pattern,
+    string? Note,
+    DateTimeOffset ExpiresAt,
+    int MinutesLeft,
+    HorizonAfter? ThenAnswers,
+    string? WhyNoAnswer);
+
+/// <summary>The verdict the edge would give this source with only the named entry
+/// removed, in the words the log and the dry run use.</summary>
+internal sealed record HorizonAfter(
+    string Verdict,
+    bool WouldBeRefused,
+    string By,
+    string Note);

@@ -913,6 +913,123 @@ check 'the scene cleans itself' 0 \
      curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
        | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("192.0.2.121","192.0.2.128/29")]))')"
 
+# What stops being enforced soon (OPEN-72). A list of expiry dates tells an
+# operator nothing about what the site will be doing tomorrow: the row has to
+# carry the answer that takes over when the entry ages out, or "expires at 06:00"
+# is a timestamp to interpret by hand at 05:55.
+echo '- the enforcement horizon'
+HOR_IP=192.0.2.151
+HOR_NET=192.0.2.152/29          # .152 - .159
+HOR_INSIDE=192.0.2.155
+horizon() { curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/expiring?within=${1:-30}"; }
+check 'the operator writes a block, a range, an allow and a path rule that all expire today' '204 204 204 204' \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HOR_IP"'","reason":"horizon block","expiresInMinutes":45}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HOR_NET"'","reason":"horizon range","expiresInMinutes":20}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"192.0.2.155","note":"horizon allow","expiresInMinutes":60}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"pattern":"/horizon-gate*","action":"block","note":"horizon rule","expiresInMinutes":25}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rules")"
+check 'the horizon lists them nearest first, from the database' yes \
+  "$(horizon 90 | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+rows=[r for r in d["expiring"] if r["match"] in ("192.0.2.151","192.0.2.152/29","192.0.2.155") or r["pattern"]=="/horizon-gate*"]
+order=[r["match"] or r["pattern"] for r in rows]
+print("yes" if d["scope"]=="database" and d["count"]>=4 and order==["192.0.2.152/29","/horizon-gate*","192.0.2.151","192.0.2.155"] else "no")')"
+check 'the allow says which range refuses its address once it ages out' yes \
+  "$(horizon 90 | python3 -c '
+import sys,json
+rows=[r for r in json.load(sys.stdin)["expiring"] if r["kind"]=="allow" and r["match"]=="192.0.2.155"]
+t=rows[0]["thenAnswers"] if rows else None
+print("yes" if t and t["verdict"]=="block_operator" and t["wouldBeRefused"] and t["by"]=="192.0.2.152/29" else "no")')"
+check 'a block with nothing underneath says the source goes free' yes \
+  "$(horizon 90 | python3 -c '
+import sys,json
+rows=[r for r in json.load(sys.stdin)["expiring"] if r["kind"]=="block" and r["match"]=="192.0.2.151"]
+t=rows[0]["thenAnswers"] if rows else None
+print("yes" if t and t["verdict"]=="pass" and not t["wouldBeRefused"] and "nothing else refuses" in t["note"] else "no")')"
+check 'a range answers for its own network address, not for the notation' yes \
+  "$(horizon 90 | python3 -c '
+import sys,json
+rows=[r for r in json.load(sys.stdin)["expiring"] if r["kind"]=="range" and r["match"]=="192.0.2.152/29"]
+t=rows[0]["thenAnswers"] if rows else None
+print("yes" if t and t["verdict"]=="pass" and not t["wouldBeRefused"] else "no")')"
+check 'a path rule says why it has no single answer and points at the dry run' yes \
+  "$(horizon 90 | python3 -c '
+import sys,json
+rows=[r for r in json.load(sys.stdin)["expiring"] if r["pattern"]=="/horizon-gate*"]
+r=rows[0] if rows else None
+print("yes" if r and r["thenAnswers"] is None and "/admin-api/decide?ip=&path=" in (r["whyNoAnswer"] or "") else "no")')"
+check 'every row counts down in whole minutes from now' yes \
+  "$(horizon 90 | python3 -c '
+import sys,json
+rows=[r for r in json.load(sys.stdin)["expiring"] if (r["match"] or r["pattern"]) in ("192.0.2.151","192.0.2.152/29","192.0.2.155","/horizon-gate*")]
+print("yes" if len(rows)==4 and all(0 < r["minutesLeft"] <= 60 for r in rows) else "no")')"
+check 'the answer separates "nothing expires soon" from "nothing is dated"' yes \
+  "$(horizon 1 | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+mine=[r for r in d["expiring"] if (r["match"] or r["pattern"]) in ("192.0.2.151","192.0.2.152/29","192.0.2.155","/horizon-gate*")]
+print("yes" if not mine and d["withinMinutes"]==1 and all(k in d["alreadyExpired"] for k in ("block","range","engineBan","allow","pathRule","pathBudget")) else "no")')"
+check 'no window asked is answered with the default, and it says so' '30 200' \
+  "$(horizon | python3 -c 'import sys,json;print(json.load(sys.stdin)["withinMinutes"])') \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/expiring")"
+check 'a window of zero minutes or of more than a day is refused by name' '400 400' \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/expiring?within=0") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/expiring?within=1441")"
+check 'a question it cannot answer is refused by name' 400 \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/expiring?within=30&nonsense=1")"
+check 'the read-only token reads the horizon, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/expiring?within=90") \
+$(code "http://127.0.0.1:$EDGE_PORT/admin-api/expiring?within=90")"
+check 'asking it six times wrote nothing: the dated rows are still the four it was shown' '2 1' \
+  "$(for _ in 1 2 3 4 5 6; do horizon 90 >/dev/null; done; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/hor-blocks.json; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" -o /tmp/hor-allow.json; \
+     python3 -c '
+import json
+b=json.load(open("/tmp/hor-blocks.json")); a=json.load(open("/tmp/hor-allow.json"))
+print(len([r for r in b if r["sourceKey"] in ("192.0.2.151","192.0.2.152/29")]),
+      len([r for r in a if r["match"]=="192.0.2.155"]))')"
+# The prediction has to be true, not plausible: take the allow away for real and
+# ask the wire the same question the horizon answered.
+HOR_ALLOW_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" \
+  | python3 -c 'import sys,json;print([a["id"] for a in json.load(sys.stdin) if a["match"]=="192.0.2.155"][0])')"
+check 'the horizon was right: with the allow gone the wire refuses that address' 'block_operator 192.0.2.152/29' \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow/$HOR_ALLOW_ID" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/decide?ip=$HOR_INSIDE&path=/" -o /tmp/hor_decide.json; \
+     curl -s -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/source?ip=$HOR_INSIDE" -o /tmp/hor_dossier.json; \
+     python3 -c '
+import json
+d=json.load(open("/tmp/hor_decide.json")); e=json.load(open("/tmp/hor_dossier.json"))["operatorBlock"]
+print(d["verdict"], e["match"] if e and e["cameFromRange"] else None)')"
+check 'the scene cleans itself' '0 0' \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=$HOR_IP" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=${HOR_NET//\//%2F}" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules?live=false" -o /tmp/hor-rules.json; \
+     HOR_RULE_ID="$(python3 -c 'import json;print([r["id"] for r in json.load(open("/tmp/hor-rules.json")) if r["pattern"]=="/horizon-gate*"][0])')"; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/rules/$HOR_RULE_ID" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/hor-blocks2.json; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rules?live=false" -o /tmp/hor-rules2.json; \
+     python3 -c '
+import json
+b=json.load(open("/tmp/hor-blocks2.json")); r=json.load(open("/tmp/hor-rules2.json"))
+print(len([x for x in b if x["sourceKey"] in ("192.0.2.151","192.0.2.152/29")]),
+      len([x for x in r if x["pattern"]=="/horizon-gate*"]))')"
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

@@ -166,7 +166,17 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('a database inside the 90-day alarm is not marked stale',
     !warnPills.some((x) => /geo/.test(x)), JSON.stringify(warnPills));
 
-  const alertRows = await cells('#alerts tbody tr');
+  // The alert row is written after the response that raised it — the seed has its
+  // own retry loop for exactly that — and the page refreshes on an interval, so
+  // one read of the table can land before the row reached storage and before the
+  // next refresh drew it. Bounded retry: the assertion is about the page showing
+  // the streak this run wrote, not about which refresh was in flight.
+  let alertRows = [];
+  for (let i = 0; i < 20; i++) {
+    alertRows = await cells('#alerts tbody tr');
+    if (alertRows.some((r) => r[0] === 'server_error_streak' && r[1] === SEED_ERROR)) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
   const errAlerts = alertRows.filter((r) => r[0] === 'server_error_streak' && r[1] === SEED_ERROR);
   check('the alerts table lists the server-error streak this run wrote',
     errAlerts.length >= 1 && errAlerts.some((r) => Number(r[2]) >= 3),
@@ -588,12 +598,15 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   const letOut = await page.textContent('#status');
   check('one button lets one source out and says it is a counter reset, not an exemption',
     /window dropped for/.test(letOut) && /not an exemption/.test(letOut), letOut);
+  // The probes this scene drew are refusals (404, 404, 429), so the streak pillar
+  // has banned this address by now — and an engine ban outlives every retry loop
+  // in this file. Both probes below are about the budget, so the one ban on this
+  // one address is cleared by name first; clearing every engine ban would take the
+  // netblock offers down with it, and a later scene reads those.
+  await adminDelete(`/admin-api/blocks?source=engine&key=${encodeURIComponent(PATH_BUDGET_IP)}`);
   check('the source that was let out reaches the upstream again on that path',
     (await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH)) === 404,
     `probe from ${PATH_BUDGET_IP} on ${PATH_BUDGET_PATH} after being let out`);
-  // Same reason as above: the probes this scene drew are refusals, and the streak
-  // pillar has now banned this address too. The check below is about the budget
-  // row, so the engine's own ban on this one address is cleared by name first.
   await adminDelete(`/admin-api/blocks?source=engine&key=${encodeURIComponent(PATH_BUDGET_IP)}`);
 
   await page.evaluate((pat) => {
@@ -605,7 +618,13 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       .some((tr) => tr.children[0].textContent === pat), `${PATH_BUDGET_PATH}*`, { timeout: 15000 }).catch(() => {});
   let reopened = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
   for (let i = 0; i < 10 && reopened !== 404; i++) {
-    await new Promise((r) => setTimeout(r, 1000)); reopened = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
+    await new Promise((r) => setTimeout(r, 1000));
+    // Every probe in this loop is a refusal — 429 until the removal reaches the
+    // snapshot, then the upstream's 404 — and three refusals in five minutes is
+    // what the streak pillar bans on. The assertion is about the budget row, so
+    // the ban this loop causes on this one address is cleared each time round.
+    await adminDelete(`/admin-api/blocks?source=engine&key=${encodeURIComponent(PATH_BUDGET_IP)}`);
+    reopened = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
   }
   check('one remove button reopens the path for a source that was paused a moment ago',
     reopened === 404, `probe from ${PATH_BUDGET_IP} answered ${reopened}`);
@@ -894,6 +913,12 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
     () => /^off/.test(document.getElementById('ratenote').textContent),
     null, { timeout: 15000 }).catch(() => {});
   await clearEngineBan(RATE_IP);
+  // The page refreshes on an interval, and a refresh that started before this
+  // PUT lands answers with the mode that was true when it started. The wait above
+  // can therefore be satisfied and then overwritten by the older answer, so the
+  // line is waited for again after the ban clear rather than read once.
+  await page.waitForFunction(() => /^off/.test(document.getElementById('ratenote').textContent),
+    null, { timeout: 15000 }).catch(() => {});
   const backOff = await rateNoteOf();
   check('the budget can be switched off from the page',
     /^off/.test(backOff), JSON.stringify(backOff));
@@ -1374,6 +1399,169 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
         && /\d+ of \d+ standing streaks listed/.test(clearedStreakNote),
       `${JSON.stringify(clearedObsNote)} | ${JSON.stringify(clearedStreakNote)}`);
   }
+  // A listing the edge could not answer is not a listing with nothing in it.
+  // Measured on a run where two of the page's fourteen calls lost the database
+  // for a moment: the observation line printed "0 sources the edge has recorded"
+  // and the streak line "0 of 0 standing streaks listed" over a map holding
+  // twelve sources. The status line said the call failed; the tables an operator
+  // actually reads said there was nothing to see.
+  {
+    const brokenRead = async (path) => page.route(path, (route) => route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'gate: this read did not run' })
+    }));
+    await brokenRead('**/admin-api/observations*');
+    await brokenRead('**/admin-api/streaks*');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.fill('#token', TOKEN);
+    await page.click('#save');
+    await page.waitForFunction(() => /NOT READ/.test(document.getElementById('obsnote').textContent),
+      null, { timeout: 15000 }).catch(() => {});
+    const brokenObsNote = (await page.textContent('#obsnote')).replace(/\s+/g, ' ').trim();
+    const brokenStreakNote = (await page.textContent('#streaknote')).replace(/\s+/g, ' ').trim();
+    const brokenRows = await page.$$eval('#obs tbody tr, #streaks tbody tr',
+      (trs) => trs.map((tr) => (tr.children[0].textContent || '').trim()));
+    check('a listing the edge could not answer says so instead of counting zero',
+      brokenObsNote === 'NOT READ \u2014 gate: this read did not run. This is not an empty table.'
+        && brokenStreakNote === 'NOT READ \u2014 gate: this read did not run. This is not an empty table.',
+      `${JSON.stringify(brokenObsNote)} | ${JSON.stringify(brokenStreakNote)}`);
+    check('and neither table is drawn as an empty one',
+      brokenRows.length === 2 && brokenRows.every((v) => v.startsWith('NOT READ')),
+      JSON.stringify(brokenRows));
+    await page.unroute('**/admin-api/observations*');
+    await page.unroute('**/admin-api/streaks*');
+    await page.waitForFunction(() => /sources the edge has recorded|newest \d+ of/.test(
+      document.getElementById('obsnote').textContent), null, { timeout: 15000 }).catch(() => {});
+    const healedObsNote = (await page.textContent('#obsnote')).replace(/\s+/g, ' ').trim();
+    const healedStreakNote = (await page.textContent('#streaknote')).replace(/\s+/g, ' ').trim();
+    check('and the count comes back when the read works again',
+      !/NOT READ/.test(healedObsNote) && !/NOT READ/.test(healedStreakNote)
+        && /(sources the edge has recorded|recorded sources)/.test(healedObsNote)
+        && /standing streaks listed/.test(healedStreakNote),
+      `${JSON.stringify(healedObsNote)} | ${JSON.stringify(healedStreakNote)}`);
+  }
+
+  // The enforcement horizon (OPEN-72). A dated entry that is about to age out is
+  // only interesting for what answers afterwards, so the row carries the real
+  // decision the engine would take with that one entry removed. Seeded through
+  // the page's own forms: a range expiring in 20 min, an allow inside it
+  // expiring in 45, and a path rule expiring in 30.
+  {
+    const HORIZON_NET = '192.0.2.232/29';   // .232 - .239
+    const HORIZON_ALLOW = '192.0.2.235';    // inside that range
+    const HORIZON_RULE = '/horizon-gate*';
+
+    await page.fill('#blockIp', HORIZON_NET);
+    await page.fill('#blockReason', 'console gate: horizon range');
+    await page.fill('#blockTtl', '20');
+    await page.click('#addBlock');
+    await page.waitForFunction((k) => [...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), HORIZON_NET, { timeout: 15000 }).catch(() => {});
+
+    await page.fill('#allowMatch', HORIZON_ALLOW);
+    await page.fill('#allowNote', 'console gate: horizon allow');
+    await page.fill('#allowTtl', '45');
+    await page.click('#addAllow');
+    await page.waitForFunction((m) => [...document.querySelectorAll('#allow tbody tr')]
+      .some((tr) => (tr.children[0].textContent || '').trim() === m), HORIZON_ALLOW,
+      { timeout: 15000 }).catch(() => {});
+
+    await page.fill('#rulePattern', HORIZON_RULE);
+    await page.fill('#ruleNote', 'console gate: horizon rule');
+    await page.fill('#ruleTtl', '30');
+    await page.click('#addRule');
+    await page.waitForFunction((x) => [...document.querySelectorAll('#pathrules tbody tr')]
+      .some((tr) => (tr.children[0].textContent || '').trim() === x), HORIZON_RULE,
+      { timeout: 15000 }).catch(() => {});
+
+    const horizonRows = () => page.$$eval('#horizonanswer div', (ds) => ds.map((d) => d.textContent));
+    const askHorizon = async (minutes) => {
+      // The box is emptied first and the first line names the window that was
+      // asked for, so a wait for "an answer is in the box" can never be satisfied
+      // by the answer to the previous ask.
+      await page.evaluate(() => { document.getElementById('horizonanswer').textContent = ''; });
+      await page.fill('#horizonWithin', String(minutes));
+      await page.click('#askHorizon');
+      await page.waitForFunction((asked) => (document.getElementById('horizonanswer').textContent || '')
+        .indexOf('asked: within ' + asked + ' minutes') === 0, String(minutes),
+        { timeout: 15000 }).catch(() => {});
+      return horizonRows();
+    };
+
+    const horizonBefore = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k).sort());
+    const wide = await askHorizon(60);
+    const netLine = wide.find((l) => l.includes(HORIZON_NET));
+    const allowLine = wide.find((l) => l.includes(HORIZON_ALLOW));
+    const ruleLine = wide.find((l) => l.includes(HORIZON_RULE));
+
+    check('the horizon lists the range, the allow inside it and the path rule',
+      !!netLine && !!allowLine && !!ruleLine, JSON.stringify(wide));
+    check('the allow says what refuses its address once it ages out',
+      !!allowLine && /then: block_operator by 192\.0\.2\.232\/29/.test(allowLine),
+      JSON.stringify(allowLine));
+    check('the range says nothing else refuses once it ages out',
+      !!netLine && /then: pass by nothing/.test(netLine), JSON.stringify(netLine));
+    check('a path rule says why it has no single answer and points at the dry run',
+      !!ruleLine && /a path rule and a path budget describe a set of paths/.test(ruleLine)
+        && ruleLine.includes('/admin-api/decide?ip=&path='), JSON.stringify(ruleLine));
+    check('the horizon is ordered by what ages out first',
+      !!netLine && !!ruleLine && !!allowLine
+        && wide.indexOf(netLine) < wide.indexOf(ruleLine)
+        && wide.indexOf(ruleLine) < wide.indexOf(allowLine),
+      JSON.stringify(wide.filter((l) => l.includes(' min left'))));
+    check('the header names the window asked for and the counts of what is already past',
+      /^asked: within 60 minutes of 2\d{3}-/.test(wide[0] || '')
+        && /^expiring: \d+ - already past: block \d+, range \d+, engine ban \d+, allow \d+, path rule \d+, path budget \d+$/.test(wide[1] || ''),
+      JSON.stringify(wide.slice(0, 2)));
+
+    const narrow = await askHorizon(10);
+    check('a window shorter than every TTL hides all three',
+      !narrow.some((l) => l.includes(HORIZON_NET) || l.includes(HORIZON_ALLOW)
+        || l.includes(HORIZON_RULE)),
+      JSON.stringify(narrow));
+
+    await page.fill('#horizonWithin', '0');
+    await page.click('#askHorizon');
+    await page.waitForFunction(() => /whole number of minutes/.test(document.getElementById('status').textContent),
+      null, { timeout: 5000 }).catch(() => {});
+    const horizonStatus = (await page.textContent('#status')).replace(/\s+/g, ' ').trim();
+    const stillNarrow = await horizonRows();
+    check('a window of zero minutes is refused by the page before the request goes out',
+      /whole number of minutes from 1 to 1440/.test(horizonStatus)
+        && stillNarrow[0] === narrow[0],
+      `${JSON.stringify(horizonStatus)} box=${JSON.stringify(stillNarrow[0])}`);
+
+    const horizonAfter = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k).sort());
+    check('reading the horizon wrote nothing to the operator list',
+      JSON.stringify(horizonAfter) === JSON.stringify(horizonBefore),
+      JSON.stringify(horizonAfter));
+
+    // Tear the seeds down by id, not by cell: the block row prints a range badge
+    // where the key belongs, and the allow and rule rows key their remove button
+    // on the row id.
+    const rowId = (table, act, cellText) => page.$$eval(`#${table} tbody tr`,
+      (trs, x) => {
+        const tr = trs.find((r) => (r.children[0].textContent || '').trim() === x.cell);
+        if (!tr) return null;
+        const b = tr.querySelector(`button[data-act="${x.act}"]`);
+        return b ? b.dataset.k : null;
+      }, { act, cell: cellText });
+    const allowId = await rowId('allow', 'delallow', HORIZON_ALLOW);
+    const ruleId = await rowId('pathrules', 'delrule', HORIZON_RULE);
+    if (allowId) await page.click(`#allow tbody button[data-act="delallow"][data-k="${allowId}"]`);
+    if (ruleId) await page.click(`#pathrules tbody button[data-act="delrule"][data-k="${ruleId}"]`);
+    await page.click(`#blocks tbody button[data-act="delblock"][data-k="${HORIZON_NET}"]`);
+    await page.waitForFunction(() => ![...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === '192.0.2.232/29'), null, { timeout: 15000 }).catch(() => {});
+    const horizonTorn = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k));
+    check('the horizon seeds left the operator list the way they were found',
+      !horizonTorn.includes(HORIZON_NET), JSON.stringify(horizonTorn));
+  }
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

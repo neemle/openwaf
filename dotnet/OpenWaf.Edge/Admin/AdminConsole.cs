@@ -162,6 +162,13 @@ internal static class AdminConsole
 </div>
 <div id="dossieranswer" class="muted"></div>
 
+<h2>The enforcement horizon</h2>
+<div class="bar">
+  <input id="horizonWithin" placeholder="minutes ahead" autocomplete="off" size="8" value="30">
+  <button id="askHorizon">what stops being enforced soon?</button>
+</div>
+<div id="horizonanswer" class="muted"></div>
+
 <h2>Sources the edge is watching</h2>
 <div class="bar">
   <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
@@ -309,16 +316,40 @@ async function load() {
       return;
     }
     const state = stateRes.body;
-    const blocks = blocksRes.body;
-    const obs = obsRes.body;
-    const alerts = alertsRes.body;
-    const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
-      allow = allowRes.body, pathRules = pathRulesRes.body, rate = rateRes.body, geo = geoRes.body,
-      changes = changesRes.body, netblocks = netblocksRes.body,
-      pathBudgets = pathBudgetsRes.body;
+    // A listing that could not be read answers with an error object where an
+    // array belongs. The notes below say which call failed; the tables still map
+    // over these values, so the shape is normalised once here instead of at
+    // fourteen call sites, and a failed read draws the NOT READ row rather than
+    // throwing the whole refresh half-drawn.
+    const list = (r) => (Array.isArray(r.body) ? r.body : []);
+    const blocks = list(blocksRes);
+    const obs = list(obsRes);
+    const alerts = list(alertsRes);
+    const streaks = streaksRes.body && typeof streaksRes.body === 'object'
+      ? streaksRes.body : { streaks: [] };
+    const countries = list(countriesRes), rules = list(rulesRes),
+      allow = list(allowRes), pathRules = list(pathRulesRes), rate = rateRes.body, geo = geoRes.body,
+      changes = list(changesRes), netblocks = netblocksRes.body,
+      pathBudgets = list(pathBudgetsRes);
+    // A listing that failed is not an empty listing. Every note under here is a
+    // count, and a count read off a failed answer is 0: measured on a run where
+    // two of these fourteen calls lost the database for a moment, the
+    // observation line printed "0 sources the edge has recorded" and the streak
+    // line "0 of 0 standing streaks listed" over a map holding twelve sources.
+    // The status line did say the call failed — but the table is what an
+    // operator reads, and it said there was nothing to see. An empty table and
+    // an unreadable one are different facts, and this page already has to tell
+    // "never seen" from "broken" for one filtered row; it has to do it for a
+    // whole listing too.
+    const readFailed = (r) => r.status !== 200 || r.body === null;
+    const failedRead = (r) => 'NOT READ \u2014 '
+      + ((r.body && r.body.error) || ('the edge answered ' + r.status))
+      + '. This is not an empty table.';
+
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
-    el('blocknote').textContent = blocksRes.truncated
+    el('blocknote').textContent = readFailed(blocksRes) ? failedRead(blocksRes)
+      : blocksRes.truncated
       ? 'showing the newest ' + blocks.length + ' of ' + blocksRes.total + ' — clearing by provenance removes all ' + blocksRes.total + ', not just this page'
       : blocksRes.total + (blocksRes.total === '1' ? ' entry' : ' entries');
     // A row here can be a network rather than an address (OPEN-66), and the two
@@ -326,7 +357,8 @@ async function load() {
     // address inside it. The line says which shape the table holds and what
     // outranks it, because the alternative is an operator reading a /24 as a row
     // of the same size as any other.
-    el('blocknote').textContent += ' \u00b7 a range row refuses every address inside it, and an allow entry still outranks it';
+    if (!readFailed(blocksRes))
+      el('blocknote').textContent += ' \u00b7 a range row refuses every address inside it, and an allow entry still outranks it';
     // The observation listing is capped too, and it is the table an operator
     // reads to decide which sources the edge has actually seen. Until the API
     // said how many there are, "newest 25" and "the whole window" looked the
@@ -335,7 +367,8 @@ async function load() {
     // count along with the rows — and a source with nothing recorded is named
     // in words instead of drawn as an empty table. That is how an operator
     // tells "this address was never seen" from "the page stopped working".
-    el('obsnote').textContent = obsSource
+    el('obsnote').textContent = readFailed(obsRes) ? failedRead(obsRes)
+      : obsSource
       ? (Number(obsRes.total) === 0
           ? 'no recorded observations for ' + obsSource
           : 'filtered to ' + obsSource + ': ' + (obsRes.truncated
@@ -348,7 +381,7 @@ async function load() {
     // Without the number, "3 sources recorded" reads the same whether the edge
     // keeps them a week or a year — and the window is the answer to "how far
     // back can this incident still be explained" (OPEN-19).
-    if (state.observationRetentionDays != null)
+    if (!readFailed(obsRes) && state.observationRetentionDays != null)
       el('obsnote').textContent += ' · rows are pruned after ' + state.observationRetentionDays + 'd';
     const allowed = new Map((rules || []).map((r) => [r.code, r.isAllowed]));
     // A failed write is not a stale read: the row never existed, and the
@@ -418,7 +451,10 @@ async function load() {
       // one am I running" is a question an operator can only answer from here.
       // Marked when it passes the 90-day runtime alarm, the same rule /healthz
       // reports as geoStale.
-      ' ' + (geo && geo.loaded
+      ' ' + (readFailed(geoRes)
+        ? '<span class="pill warn">geo not read \u2014 '
+          + esc((geo && geo.error) || ('the edge answered ' + geoRes.status)) + '</span>'
+        : geo && geo.loaded
         ? '<span class="pill' + (Number(geo.ageDays) > 90 ? ' warn' : '') + '">geo '
           + esc(geo.database || 'unknown') + ' \u00b7 built ' + esc((geo.builtAt || '').slice(0, 10))
           + ' \u00b7 ' + esc(geo.ageDays) + 'd</span>'
@@ -450,7 +486,8 @@ async function load() {
         ? { h: '<span class="muted">already banned</span>' }
         : { h: '<button data-act="banrange" data-k="' + esc(n.match) + '" data-n="' + esc(n.bans) + '">ban this range</button>' }
     ])).join('') || row([{ v: 'none' }]);
-    el('netblocknote').textContent = netblocks && netblocks.scanError
+    el('netblocknote').textContent = readFailed(netblocksRes) ? failedRead(netblocksRes)
+      : netblocks && netblocks.scanError
       ? 'the last scan failed: ' + netblocks.scanError + ' - nothing is offered, and the last answer was dropped rather than repeated'
       : Number(netblocks.threshold) <= 0
         ? 'the watch is off (netblockCandidateBans = 0): the edge groups nothing and offers nothing'
@@ -471,8 +508,11 @@ async function load() {
         ? (a.expiresAt || '').replace('T', ' ').slice(0, 19) + ' — EXPIRED, the edge no longer honours it'
         : (a.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
       { h: '<button data-act="delallow" data-k="' + esc(a.id) + '">remove</button>' }
-    ])).join('') || row([{ v: 'none — everything not blocked is allowed' }]);
-    el('allownote').textContent = (allow || []).length
+    ])).join('') || row([{ v: readFailed(allowRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : 'none — everything not blocked is allowed' }]);
+    el('allownote').textContent = readFailed(allowRes) ? failedRead(allowRes)
+      : (allow || []).length
       ? 'an allow entry outranks every ban, engine or operator — it is the "my customer is locked out" control'
         + (allowRes.truncated ? ' · showing ' + allow.length + ' of ' + allowRes.total + ' rows' : '')
         + (allowExpired ? ' · ' + allowExpired + ' EXPIRED: those rows no longer exempt anyone' : '')
@@ -492,8 +532,11 @@ async function load() {
         ? (r.expiresAt || '').replace('T', ' ').slice(0, 19) + ' — EXPIRED, the edge no longer honours it'
         : (r.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
       { h: '<button data-act="delrule" data-k="' + esc(r.id) + '">remove</button>' }
-    ])).join('') || row([{ v: 'none — the edge judges responses, not requests' }]);
-    el('rulenote').textContent = state.requestRulesAvailable === false
+    ])).join('') || row([{ v: readFailed(pathRulesRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : 'none — the edge judges responses, not requests' }]);
+    el('rulenote').textContent = readFailed(pathRulesRes) ? failedRead(pathRulesRes)
+      : state.requestRulesAvailable === false
       ? 'NOT READ — this database has no request-rule table (' + (state.requestRulesError || 'no reason given')
         + '), so no path rule is in force. Apply the schema migration; every other pillar is enforcing.'
       : (pathRules || []).length
@@ -523,8 +566,11 @@ async function load() {
         : (r.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
       { h: '<button data-act="whobudget" data-k="' + esc(r.id) + '">who</button> '
         + '<button data-act="delraterule" data-k="' + esc(r.id) + '">remove</button>' }
-    ])).join('') || row([{ v: 'none — every path shares the one edge-wide budget above' }]);
-    el('raterulenote').textContent = state.rateRulesAvailable === false
+    ])).join('') || row([{ v: readFailed(pathBudgetsRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : 'none — every path shares the one edge-wide budget above' }]);
+    el('raterulenote').textContent = readFailed(pathBudgetsRes) ? failedRead(pathBudgetsRes)
+      : state.rateRulesAvailable === false
       ? 'NOT READ — this database has no rate-rule table (' + (state.rateRulesError || 'no reason given')
         + '), so no path budget is in force. Apply the schema migration; every other pillar is enforcing.'
       : (pathBudgets || []).length
@@ -546,8 +592,10 @@ async function load() {
           { v: rate.limitPerWindow, n: true },
           { v: r.windowEnd ? new Date(r.windowEnd).toLocaleTimeString() : '-' }
         ])).join('')
-      : row([{ v: 'nothing counted' }]);
-    el('ratenote').textContent = rate && rate.mode && rate.mode !== 'Off'
+      : row([{ v: readFailed(rateRes)
+        ? 'NOT READ \u2014 the edge could not answer this call' : 'nothing counted' }]);
+    el('ratenote').textContent = readFailed(rateRes) ? failedRead(rateRes)
+      : rate && rate.mode && rate.mode !== 'Off'
       ? rate.mode.toLowerCase() + ' · ' + rate.limitPerWindow + ' requests per '
         + rate.windowSeconds + ' s per source, counted in this process (' + rate.trackedSources
         + ' sources tracked) · behind more than one edge each edge counts its own traffic'
@@ -564,20 +612,25 @@ async function load() {
     el('obs').tBodies[0].innerHTML = (obs || []).map((o) => row([
       { h: srcBtn(o.sourceKey) }, { v: o.maxConsecutiveRefusals, n: true }, { v: o.totalRefusals, n: true },
       { v: o.lastStatusCode }, { v: o.lastPath }, { v: [o.lastCountryCode, o.lastCity].filter(Boolean).join(' / ') }
-    ])).join('') || row([{ v: obsSource ? 'nothing recorded for ' + obsSource : 'none' }]);
+    ])).join('') || row([{ v: readFailed(obsRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : obsSource ? 'nothing recorded for ' + obsSource : 'none' }]);
     el('streaks').tBodies[0].innerHTML = (streaks.streaks || []).map((st) => row([
       { h: srcBtn(st.sourceKey) }, { v: st.consecutiveRefusals + ' / ' + streaks.threshold, n: true },
       { v: st.consecutiveServerErrors, n: true }, { v: st.lastStatusCode }, { v: st.lastPath },
       { v: st.lastCountryCode },
       { v: (st.lastSeenAt || '').replace('T', ' ').slice(0, 19) }
-    ])).join('') || row([{ v: obsSource
-      ? 'nothing standing for ' + obsSource : 'nothing standing — every tracked source last saw a clean answer' }]);
+    ])).join('') || row([{ v: readFailed(streaksRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : obsSource ? 'nothing standing for ' + obsSource
+        : 'nothing standing — every tracked source last saw a clean answer' }]);
     // "this edge process only" is the scope sentence OPEN-16 earned; the filter
     // sentence is the one OPEN-36 adds. Under a filter standingStreaks is the
     // FILTERED count while trackedSources stays the whole map, and that pair is
     // the honest reading of "one of these many".
     el('streaknote').textContent =
-      streaks.scope !== 'this-process' && streaks.scope !== 'shared-database' ? 'unknown scope'
+      readFailed(streaksRes) ? failedRead(streaksRes)
+        : streaks.scope !== 'this-process' && streaks.scope !== 'shared-database' ? 'unknown scope'
         : (streaks.scope === 'shared-database'
             // The streaks in this table were counted by every edge sharing the
             // database, not only by the one serving this page (OPEN-52). Saying
@@ -622,17 +675,21 @@ async function load() {
       { v: c.target },
       { v: c.detail || '' },
       { v: c.actor }
-    ])).join('') || row([{ v: 'nothing recorded yet - every operator write from now on leaves a row here' }]);
-    el('changenote').textContent = Number(changesRes.total) === 0
+    ])).join('') || row([{ v: readFailed(changesRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : 'nothing recorded yet - every operator write from now on leaves a row here' }]);
+    el('changenote').textContent = readFailed(changesRes) ? failedRead(changesRes)
+      : Number(changesRes.total) === 0
       ? 'no config changes recorded. engine bans are not here: they are not decisions.'
       : (changesRes.truncated
           ? 'newest ' + changes.length + ' of ' + changesRes.total + ' records - engine bans are not here, they are not decisions'
           : changesRes.total + ' ' + plural(Number(changesRes.total), 'record') + ' - engine bans are not here, they are not decisions');
-    if (state.changeRetentionDays != null)
+    if (!readFailed(changesRes) && state.changeRetentionDays != null)
       el('changenote').textContent += ' - pruned after ' + state.changeRetentionDays + 'd or '
         + state.changeLogMaxRows + ' rows, whichever comes first';
 
-    el('countrysum').textContent = seen.length
+    el('countrysum').textContent = readFailed(countriesRes) ? failedRead(countriesRes)
+      : seen.length
       ? seen.length + ' ' + plural(seen.length, 'country') + ', '
         + totalSources + ' ' + plural(totalSources, 'source') + ', '
         + totalRefusals + ' ' + plural(totalRefusals, 'refusal') + ' total'
@@ -648,12 +705,15 @@ async function load() {
       { v: a.count, n: true },
       { v: (a.lastStatusCode || '') + ' ' + (a.lastPath || ''), n: true },
       { v: (a.createdAt || '').replace('T', ' ').slice(0, 19) }
-    ])).join('') || row([{ v: 'nothing — no server-error streaks and no dry-run candidates' }]);
-    el('alertnote').textContent = (alerts || []).length
+    ])).join('') || row([{ v: readFailed(alertsRes)
+      ? 'NOT READ \u2014 the edge could not answer this call'
+      : 'nothing — no server-error streaks and no dry-run candidates' }]);
+    el('alertnote').textContent = readFailed(alertsRes) ? failedRead(alertsRes)
+      : (alerts || []).length
       ? 'server_error_streak = your upstream is failing, and the edge will not ban the visitor who saw it; candidate_ban = the rule would have banned, mode is Observe. '
         + (alertsRes.truncated ? 'Newest ' + alerts.length + ' of ' + alertsRes.total + ' alerts.' : 'All ' + alertsRes.total + ' alerts are listed.')
       : 'no alerts. server_error_streak means the upstream is failing; candidate_ban means a dry run would have banned.';
-    if (state.banRetentionDays != null)
+    if (!readFailed(alertsRes) && state.banRetentionDays != null)
       el('alertnote').textContent += ' · alerts are pruned after ' + state.banRetentionDays + 'd';
     // Whether a raised alert reaches anything on its own. A row is read by
     // whoever opens this page; a push is what fires at 03:00. The host and not
@@ -954,6 +1014,58 @@ el('askSource').onclick = async () => {
   }
   const box = el('dossieranswer');
   box.textContent = '';
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
+  }
+};
+
+el('askHorizon').onclick = async () => {
+  // The horizon (OPEN-72). Not "what expires" - a list of dates tells an operator
+  // nothing about what the site will be doing tomorrow. Each row carries the real
+  // decision the engine would take for that source with only this entry removed,
+  // so the answer is "this /28 ages out at 06:00 and the source falls back to the
+  // engine ban underneath it" rather than a timestamp to interpret by hand.
+  const raw = el('horizonWithin').value.trim();
+  let minutes = 30;
+  if (raw) {
+    minutes = Number(raw);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+      note('the horizon is a whole number of minutes from 1 to 1440', true);
+      return;
+    }
+  }
+  // The box is emptied before the call, and the first line names the window that
+  // was asked for: a scene waiting for an answer cannot read the previous one.
+  el('horizonanswer').textContent = '';
+  const r = await apiRaw('/admin-api/expiring?within=' + minutes);
+  if (failed(r)) return;
+  const d = r.body || {};
+  const ae = d.alreadyExpired || {};
+  const lines = [];
+  lines.push('asked: within ' + (d.withinMinutes === undefined ? minutes : d.withinMinutes)
+    + ' minutes of ' + (d.asOf || '?'));
+  lines.push('expiring: ' + (d.count === undefined ? '?' : d.count)
+    + ' - already past: block ' + (ae.block === undefined ? '?' : ae.block)
+    + ', range ' + (ae.range === undefined ? '?' : ae.range)
+    + ', engine ban ' + (ae.engineBan === undefined ? '?' : ae.engineBan)
+    + ', allow ' + (ae.allow === undefined ? '?' : ae.allow)
+    + ', path rule ' + (ae.pathRule === undefined ? '?' : ae.pathRule)
+    + ', path budget ' + (ae.pathBudget === undefined ? '?' : ae.pathBudget));
+  for (const row of (d.expiring || [])) {
+    const what = row.match || row.pattern || '?';
+    let line = row.kind + ' ' + what + ' - '
+      + (row.minutesLeft === undefined ? '?' : row.minutesLeft) + ' min left'
+      + (row.note ? ' - ' + row.note : '');
+    if (row.thenAnswers) {
+      line += ' - then: ' + row.thenAnswers.verdict + ' by ' + row.thenAnswers.by;
+    } else if (row.whyNoAnswer) {
+      line += ' - ' + row.whyNoAnswer;
+    }
+    lines.push(line);
+  }
+  const box = el('horizonanswer');
   for (const line of lines) {
     const div = document.createElement('div');
     div.textContent = line;

@@ -1825,6 +1825,52 @@ check 'the scene cleans itself' 0 \
        "$EDGE/admin-api/policy" >/dev/null; \
      admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
 
+# What stops being enforced soon (OPEN-72), on the shipped image: the horizon is
+# read from the database, so it has to answer the same way through the container
+# as through the process, and the prediction it makes has to hold on the wire.
+echo '- the shipped edge says what stops answering soon'
+HOR_IP=198.51.100.171
+HOR_NET=198.51.100.176/29       # .176 - .183
+HOR_INSIDE=198.51.100.179
+check 'the shipped edge takes a block, a range and an allow that all expire today' '204 204 204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HOR_IP"'","reason":"horizon block","expiresInMinutes":45}' "$EDGE/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HOR_NET"'","reason":"horizon range","expiresInMinutes":20}' "$EDGE/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$HOR_INSIDE"'","note":"horizon allow","expiresInMinutes":60}' "$EDGE/admin-api/allow")"
+check 'the shipped horizon lists them nearest first and says the range refuses once the allow ages out' yes \
+  "$(admin "$EDGE/admin-api/expiring?within=90" | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+rows=[r for r in d["expiring"] if r["match"] in ("'"$HOR_IP"'","'"$HOR_NET"'","'"$HOR_INSIDE"'")]
+order=[r["match"] for r in rows]
+a=[r for r in rows if r["kind"]=="allow"]
+t=a[0]["thenAnswers"] if a else None
+print("yes" if d["scope"]=="database" and order==["'"$HOR_NET"'","'"$HOR_IP"'","'"$HOR_INSIDE"'"] and t and t["verdict"]=="block_operator" and t["by"]=="'"$HOR_NET"'" else "no")')"
+check 'the shipped horizon says a block with nothing underneath leaves the source free' yes \
+  "$(admin "$EDGE/admin-api/expiring?within=90" | python3 -c '
+import sys,json
+rows=[r for r in json.load(sys.stdin)["expiring"] if r["kind"]=="block" and r["match"]=="'"$HOR_IP"'"]
+t=rows[0]["thenAnswers"] if rows else None
+print("yes" if t and t["verdict"]=="pass" and not t["wouldBeRefused"] else "no")')"
+check 'the shipped horizon refuses a window of zero minutes or of more than a day' '400 400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/expiring?within=0") \
+$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/expiring?within=1441")"
+check 'the shipped read-only token reads the horizon, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/expiring?within=90") \
+$(code "$EDGE/admin-api/expiring?within=90")"
+HOR_ALLOW_ID="$(admin "$EDGE/admin-api/allow?live=false" | python3 -c 'import sys,json;print([a["id"] for a in json.load(sys.stdin) if a["match"]=="'"$HOR_INSIDE"'"][0])')"
+check 'the shipped prediction holds: with the allow gone the wire refuses that address' block_operator \
+  "$(admin -X DELETE "$EDGE/admin-api/allow/$HOR_ALLOW_ID" >/dev/null; \
+     admin "$EDGE/admin-api/decide?ip=$HOR_INSIDE&path=/" \
+       | python3 -c 'import sys,json;print(json.load(sys.stdin)["verdict"])')"
+check 'the scene cleans itself' 0 \
+  "$(admin -X DELETE "$EDGE/admin-api/blocks?key=$HOR_IP" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/blocks?key=${HOR_NET//\//%2F}" >/dev/null; \
+     admin "$EDGE/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$HOR_IP"'","'"$HOR_NET"'")]))')"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

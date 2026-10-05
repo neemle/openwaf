@@ -427,6 +427,10 @@ GET    /admin-api/source?ip=&path=  everything this edge knows about one address
                                     or a range that covers it), the engine's ban,
                                     the standing streak, the budgets counting it,
                                     its alerts and the netblocks that would cover it
+GET    /admin-api/expiring?within=  what stops being enforced inside the window
+                                    (1..1440 min, 30 by default), each row
+                                    carrying what the engine WOULD answer for that
+                                    source with only that entry removed
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -1311,6 +1315,60 @@ known and its level is the answer; a 401 would tell the operator to go chase a
 secret. Reading the list spends nothing: N reads leave `count` and `overBudgetNow`
 where they were, so the page that exists to show a pause cannot cause one.
 
+### The enforcement horizon: what stops answering soon
+
+`GET /admin-api/expiring?within=<minutes>` answers the question an operator asks
+the evening before. Not "what has an expiry" — a date is a timestamp to interpret
+by hand at 05:55 — but "what stops being enforced today, and what answers once it
+has". The window is 1..1440 minutes, 30 by default; a day is the ceiling because
+that is the longest thing an operator plans for.
+
+```
+GET /admin-api/expiring?within=120
+{ "withinMinutes": 120, "asOf": "...", "scope": "database", "count": 2,
+  "expiring": [
+    { "kind": "range", "match": "203.0.113.16/28", "expiresAt": "...",
+      "minutesLeft": 18, "note": "scan burst from the ticket",
+      "thenAnswers": { "verdict": "pass", "wouldBeRefused": false, "by": "nothing",
+        "note": "when this entry ages out, nothing else refuses this source" } },
+    { "kind": "allow", "match": "203.0.113.21", "expiresAt": "...",
+      "minutesLeft": 44, "note": "customer on the ticket",
+      "thenAnswers": { "verdict": "block_operator", "wouldBeRefused": true,
+        "by": "203.0.113.16/28",
+        "note": "when this entry ages out, this source is refused again by 203.0.113.16/28" } } ],
+  "alreadyExpired": { "block": 0, "range": 0, "engineBan": 41, "allow": 0,
+                      "pathRule": 0, "pathBudget": 0 } }
+```
+
+**`thenAnswers` is the engine, not a guess.** For a block, an engine ban, a range
+and an allow the row runs the real `DecisionEngine.Decide` over a snapshot with
+**only that entry removed** — `WithoutBlock`, `WithoutAllow`, or a snapshot whose
+`OperatorRanges` is the live index minus that one range — and probes the address
+the entry names: the key itself, or the network address of a CIDR, which is
+inside the group it describes. So the exemption that is about to lapse says which
+ban is waiting underneath it, and a block that stands alone says the source goes
+free. That is the difference between "expires at 06:00" and "at 06:00 this
+customer falls back into the /28 you banned last week".
+
+**A path rule and a path budget have no single answer, and say so.** Their
+`thenAnswers` is `null` and `whyNoAnswer` points at
+`/admin-api/decide?ip=&path=`: a pattern describes a set of paths, and the
+verdict depends on the path and the source being asked about. Inventing one would
+be the surface guessing where it should hand the question back.
+
+**Entries that never expire are not listed**, and neither are entries expiring
+beyond the window. `alreadyExpired` counts the dated rows whose moment has
+already passed and which still sit in the tables — retention ages out the
+machine's own rows, and an operator's rows are not the machine's to delete. That
+is what separates "nothing expires soon" from "there are no dated entries".
+
+Rows are sorted nearest-first: the entry to act on today is at the top, not the
+one with the largest id. The listing reads the database rather than a snapshot, so
+it answers about every edge that shares that store. A `within` out of bounds is a
+400 naming `1..1440`, an unknown query parameter is a 400 by the same rule as
+everywhere else on the surface, and the read-only token can ask it — it writes
+nothing, and six asks leave every counter and every row where they were.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1352,6 +1410,15 @@ counting is this process's. That bar is the honest limit of the word
 the runtime image is distroless with no external assets, so there is no world
 outline and no tile server. A geographic map would be a decoration this page
 could not load at the moment it is wanted.
+Under the dossier sits the horizon (OPEN-72): a window in minutes and one button,
+and the page prints one line per dated entry that stops being enforced inside it,
+nearest first, each naming what the engine would answer for that source once the
+entry is gone — `then: block_operator by 203.0.113.16/28`, or `then: pass by
+nothing`. A path rule and a path budget print why they have no single answer
+instead of guessing at one. The window is checked on the page before the call
+goes out, and the answer box is emptied first and headed with the window that was
+asked for, so neither a scene nor an operator on a slow link can read the previous
+answer as the new one.
 It also writes, with the two controls an incident actually reaches for: block
 one address or netblock with a reason, and allowlist an address or CIDR with a
 note and an optional expiry (the "my customer is locked out" control — an allow
@@ -1541,10 +1608,33 @@ into one green line. macOS host, this tree, re-measured 2026-10-05 with the dura
 alert-push queue, the config transfer, the second token, the startup refusals, the change
 log and that log on the console, the operator's ranges, the netblock watch and
 the per-path request budgets, the volume answer of the dry run, one address
-answered in one call and the sources a budget is pausing:
-build 0 warnings / 0 errors, unit **377/377**, integration **365/365 in 31 s**,
-console **129 assertions, 0 failed**, smoke **passed 202, failed 0**, and compose **317 passed,
-0 failed** against the built image at 262 MB, 0 containers left behind. Two console runs earned their keep in a row. The first: the dossier scene waited for "an answer is in the box", which the previous answer still sitting there satisfies, so every assertion after the first read the address asked one click earlier. The second: two scenes failed with `answered 403`, because the gate's own probes are refusals and the streak pillar had by then banned the probe addresses — a correct edge and a scene that could not retry past a one-hour ban. Both now clear that one ban by name (`?source=engine&key=`), which leaves the engine bans the netblock scene reads standing. The smoke story from the
+answered in one call, the sources a budget is pausing and the enforcement horizon:
+build 0 warnings / 0 errors, unit **377/377**, integration **375/375 in 35 s**,
+console **142 assertions, 0 failed**, smoke **passed 217, failed 0**, and compose **324 passed,
+0 failed** against the built image at 262 MB, 0 containers left behind. One integration run and
+four console runs earned their keep in this cycle. The integration run caught a product
+defect, not a test one: the alert push queue's worker was registered as a hosted service
+*above* the schema step, hosted services start in registration order, and so on a cold
+start its first queue sweep read `alert_push_queue` out of a database this same process
+had not created yet. Nothing crashed — the worker counts what it cannot read — but the
+sentence it left in `alertWebhookLastError` was "SQLite Error 1: 'no such table:
+alert_push_queue'", which sends the operator to fix the webhook endpoint for the edge's
+own startup order. The order is now asserted rather than assumed. The console runs caught
+a second one: a listing the edge could not answer was drawn as an empty one. With two of
+the page's fourteen calls answering an error, the observation line printed "0 sources the
+edge has recorded" and the streak line "0 of 0 standing streaks listed" over a map holding
+twelve sources — a count read off a failed answer is 0, and 0 is the sentence that says
+there is nothing to see. Every count-bearing note and the table under it now say
+`NOT READ` with the error beside them. The rest were the gate's own traps: the dossier
+scene waited for "an answer is in the box", which the previous answer still sitting there
+satisfies, so every assertion after the first read the address asked one click earlier;
+and scenes failed with `answered 403`, because the gate's own probes are refusals and the
+streak pillar had by then banned the probe addresses — a correct edge and a scene that
+could not retry past a one-hour ban. Those bans are now cleared by name
+(`?source=engine&key=`), which leaves the engine bans the netblock scene reads standing,
+and this cycle found the same trap twice more in the budget scene: it cleared the ban
+*after* the probe the ban was failing, and its reopen retry loop banned itself three
+refusals deep. The smoke story from the
 previous cycle is kept here because the numbers are read next to it: the edge used
 to be started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
