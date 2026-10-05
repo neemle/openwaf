@@ -76,6 +76,7 @@ builder.Services.AddSingleton<OpenWaf.Edge.Pipeline.RuleMatchLedger>();
 // only the observed ones. The stop a breach writes IS shared, because it is a
 // ban row.
 builder.Services.AddSingleton<OpenWaf.Domain.Engine.RateTracker>();
+builder.Services.AddSingleton<OpenWaf.Domain.Engine.RateRuleTracker>();
 builder.Services.AddSingleton<DurabilityHealth>();
 // Alerts used to end at a table: the row is correct and read by nobody until
 // someone opens the page. One optional endpoint pushes each raised alert

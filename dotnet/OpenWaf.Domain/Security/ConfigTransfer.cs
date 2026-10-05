@@ -1,4 +1,5 @@
 using OpenWaf.Domain.Engine;
+using OpenWaf.Domain.Policy;
 
 namespace OpenWaf.Domain.Security;
 
@@ -31,6 +32,16 @@ public sealed record ExportedAllow(string Match, string? Note, DateTimeOffset? E
 /// <summary>A path rule. <c>Action</c> is the lowercase spelling the API uses,
 /// and the order in the document is the order the engine evaluates them in.</summary>
 public sealed record ExportedRule(string Pattern, string? Action, string? Note, DateTimeOffset? ExpiresAt);
+
+/// <summary>A request budget for one path (OPEN-68). The numbers are nullable so
+/// a document written by a hand that left them out means "use this build's
+/// defaults", which is the same thing an absent action means for a path rule.</summary>
+public sealed record ExportedRateRule(
+    string Pattern,
+    int? LimitPerWindow,
+    int? WindowSeconds,
+    string? Note,
+    DateTimeOffset? ExpiresAt);
 
 /// <summary>A country decision.</summary>
 public sealed record ExportedCountry(string Code, bool Allowed);
@@ -106,6 +117,23 @@ public static class ConfigTransfer
             return $"note must be at most {EntryLimits.NoteMaxLength} characters; got {rule.Note!.Length}";
         if (RuleAction(rule.Action) is null)
             return $"action must be observe|block; got \"{rule.Action}\"";
+        return null;
+    }
+
+    public static string? ExplainRateRule(ExportedRateRule rule)
+    {
+        var patternProblem = PathPattern.ExplainRejection(rule.Pattern);
+        if (patternProblem is not null) return patternProblem;
+        if (!EntryLimits.NoteOk(rule.Note))
+            return $"note must be at most {EntryLimits.NoteMaxLength} characters; got {rule.Note!.Length}";
+        // The same bounds the live endpoint applies to a typed request, so a
+        // document cannot bring in a budget the API would have refused.
+        var limit = rule.LimitPerWindow ?? RateRule.DefaultLimitPerWindow;
+        if (!PolicyBounds.RateLimitPerWindowOk(limit))
+            return $"limitPerWindow must be {PolicyBounds.RateLimitPerWindowMin}..{PolicyBounds.RateLimitPerWindowMax}; got {limit}";
+        var window = rule.WindowSeconds ?? RateRule.DefaultWindowSeconds;
+        if (!PolicyBounds.RateWindowSecondsOk(window))
+            return $"windowSeconds must be {PolicyBounds.RateWindowSecondsMin:0}..{PolicyBounds.RateWindowSecondsMax:0}; got {window}";
         return null;
     }
 

@@ -1,5 +1,6 @@
 using OpenWaf.Domain.Engine;
 using OpenWaf.Domain.Policy;
+using OpenWaf.Domain.Security;
 using OpenWaf.Domain.Responses;
 using OpenWaf.Edge.Observability;
 using OpenWaf.Infrastructure.Geo;
@@ -24,6 +25,7 @@ public sealed class EdgeGuardMiddleware(
     IGeoIpLookup geo,
     RuleMatchLedger ledger,
     RateTracker rates,
+    RateRuleTracker rateRules,
     BlockStore blocks,
     AlertWriter alerts,
     EdgeCounterLedger counters,
@@ -115,6 +117,79 @@ public sealed class EdgeGuardMiddleware(
         return true;
     }
 
+    /// <summary>
+    /// One source against one path budget (OPEN-68). True means the answer is
+    /// already written. The refusal is a pause on that path for the rest of that
+    /// rule's window and nothing more: no engine ban is written, because the
+    /// claim a path budget makes is about one path, and banning the source would
+    /// refuse the rest of the site for a login-page rate.
+    /// </summary>
+    /// <summary>Every live path budget whose pattern covers this path. The scan
+    /// is the same linear loop the path rules already pay, over a list capped by
+    /// the same bound, so the cost on a request is bounded by what the operator
+    /// wrote rather than by what the visitor sent.</summary>
+    private async Task<bool> RateRulePillarAsync(
+        HttpContext ctx, EdgeSnapshot snapshot, string key, string path, DateTimeOffset now)
+    {
+        foreach (var rule in snapshot.RateRules)
+        {
+            if (!rule.IsLive(now)) continue;
+            if (!PathPattern.Matches(rule.Pattern, path)) continue;
+            if (await RateRulePillarAsync(ctx, rule, key, path, now)) return true;
+        }
+        return false;
+    }
+
+    private async Task<bool> RateRulePillarAsync(
+        HttpContext ctx, RateRule rule, string key, string path, DateTimeOffset now)
+    {
+        var counted = rateRules.Record(rule, key, now);
+        if (!counted.OverBudget) return false;
+
+        if (ctx.Items.TryGetValue("openwaf.rateMode", out var mode) && mode is RateMode.Observe)
+        {
+            // The dry run for a path budget, same as the edge-wide one: the
+            // operator finds out whether the number is a defence or their own
+            // traffic before it refuses anything.
+            if (counted.BreachStarted)
+                await alerts.RaiseAsync(
+                    "rate_breach", key, counted.Count, null, path,
+                    $"{counted.Count} requests in {rule.WindowSeconds} s against a path budget of "
+                    + $"{rule.LimitPerWindow} for {rule.Pattern} (mode=Observe, nothing was blocked)",
+                    ctx.RequestAborted);
+            return false;
+        }
+
+        ctx.Response.StatusCode = 429;
+        var seconds = Math.Max(1, (int)Math.Ceiling((counted.WindowEnd - now).TotalSeconds));
+        ctx.Response.Headers.RetryAfter = seconds.ToString();
+        var reason = $"rate_rule_{rule.Id}_{counted.Count}_of_{rule.LimitPerWindow}_for_{rule.Pattern}";
+        log.LogInformation("edge: {Verdict} {Ip} {Path} ({Count} over a path budget of {Limit} for {Pattern})",
+            EdgeVerdict.BlockRate, ctx.Connection.RemoteIpAddress, path, counted.Count,
+            rule.LimitPerWindow, rule.Pattern);
+        await WriteRefusalAsync(ctx, BlockPage.PrefersHtml(ctx.Request.Headers.Accept.ToString()),
+            EdgeVerdict.BlockRate, reason, counted.WindowEnd, seconds, now,
+            () => ctx.Response.WriteAsJsonAsync(new BlockedBody(
+                "rate_limited",
+                reason,
+                counted.WindowEnd.ToString("O"),
+                "This source asked for this part of the site more often than it allows. "
+                + "The pause ends on its own and covers only this path; an operator can raise "
+                + "or remove the budget, or allowlist the address.")));
+
+        if (!counted.BreachStarted) return true;
+
+        // One breach per source per window, one alert. No ban row: see the
+        // comment on this method.
+        await alerts.RaiseAsync(
+            "rate_breach", key, counted.Count, null, path,
+            $"{counted.Count} requests in {rule.WindowSeconds} s against a path budget of "
+            + $"{rule.LimitPerWindow} for {rule.Pattern} (mode=Enforce, 429 on that path for the rest "
+            + "of the window; no ban was written, the pause is for this path only)",
+            CancellationToken.None);
+        return true;
+    }
+
     public async Task InvokeAsync(HttpContext ctx)
     {
         var snapshot = state.GetOrRefresh();
@@ -148,11 +223,15 @@ public sealed class EdgeGuardMiddleware(
                 var rateKey = string.IsNullOrWhiteSpace(ip)
                     ? string.Empty
                     : SourceKey.For(ip, snapshot.Policy);
-                if (rateKey.Length > 0
-                    && await RatePillarAsync(ctx, snapshot.Policy, rateKey, path, country, now))
+                if (rateKey.Length > 0)
                 {
-                    counters.Record(EdgeVerdict.BlockRate);
-                    return;
+                    ctx.Items["openwaf.rateMode"] = snapshot.Policy.Rate;
+                    if (await RatePillarAsync(ctx, snapshot.Policy, rateKey, path, country, now)
+                        || await RateRulePillarAsync(ctx, snapshot, rateKey, path, now))
+                    {
+                        counters.Record(EdgeVerdict.BlockRate);
+                        return;
+                    }
                 }
             }
 

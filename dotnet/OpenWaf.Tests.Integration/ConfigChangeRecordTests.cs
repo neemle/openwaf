@@ -176,7 +176,7 @@ public sealed class ConfigChangeRecordTests
             $"/admin-api/changes?section=traffic&token={EdgeFixture.AdminToken}");
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var body = await response.Content.ReadAsStringAsync();
-        Assert.Contains("block, allow, rule, country, policy, config", body);
+        Assert.Contains("block, allow, rule, rate rule, country, policy, config", body);
         Assert.Contains("traffic", body);
     }
 

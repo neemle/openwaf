@@ -88,6 +88,16 @@ internal static partial class AdminEndpoints
                 .Select(r => new { r.Pattern, r.Action, r.Note, r.ExpiresAt })
                 .ToListAsync(ct);
 
+            // The per-path budgets (OPEN-68). Ordered by id for the same reason
+            // the path rules are: on the receiving edge these become rows in this
+            // order, and a document that shuffled them would describe a different
+            // edge than the one it came from.
+            var rateRuleRows = await db.RateRules.AsNoTracking()
+                .Where(r => r.ExpiresAt == null || r.ExpiresAt > now)
+                .OrderBy(r => r.Id)
+                .Select(r => new { r.Pattern, r.LimitPerWindow, r.WindowSeconds, r.Note, r.ExpiresAt })
+                .ToListAsync(ct);
+
             var countryRows = await db.CountryRules.AsNoTracking()
                 .OrderBy(c => c.Code)
                 .Select(c => new { c.Code, c.IsAllowed })
@@ -104,6 +114,7 @@ internal static partial class AdminEndpoints
                     blocks = blockRows.Count + rangeRows.Count,
                     allow = allowRows.Count,
                     rules = ruleRows.Count,
+                    rateRules = rateRuleRows.Count,
                     countries = countryRows.Count
                 },
                 // The sentence the AC asks for: what this document deliberately
@@ -121,6 +132,8 @@ internal static partial class AdminEndpoints
                 allow = allowRows.Select(a => new ExportedAllow(a.Match, a.Note, a.ExpiresAt)),
                 rules = ruleRows.Select(r => new ExportedRule(
                     r.Pattern, r.Action.ToString().ToLowerInvariant(), r.Note, r.ExpiresAt)),
+                rateRules = rateRuleRows.Select(r => new ExportedRateRule(
+                    r.Pattern, r.LimitPerWindow, r.WindowSeconds, r.Note, r.ExpiresAt)),
                 countries = countryRows.Select(c => new ExportedCountry(c.Code, c.IsAllowed))
             });
         });
@@ -131,7 +144,7 @@ internal static partial class AdminEndpoints
             + "read-only one"));
 
         group.MapPost("/import", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy,
-            IStreakTracker streaks, RateTracker rates, BlockStore blocks, ConfigChangeWriter changes,
+            IStreakTracker streaks, RateTracker rates, RateRuleTracker rateRules, BlockStore blocks, ConfigChangeWriter changes,
             HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
@@ -166,11 +179,13 @@ internal static partial class AdminEndpoints
             var blocksIn = doc.Blocks ?? [];
             var allowIn = doc.Allow ?? [];
             var rulesIn = doc.Rules ?? [];
+            var rateRulesIn = doc.RateRules ?? [];
             var countriesIn = doc.Countries ?? [];
             foreach (var (section, count) in new[]
                      {
                          ("blocks", blocksIn.Length), ("allow", allowIn.Length),
-                         ("rules", rulesIn.Length), ("countries", countriesIn.Length)
+                         ("rules", rulesIn.Length), ("rate rules", rateRulesIn.Length),
+                         ("countries", countriesIn.Length)
                      })
             {
                 var sizeProblem = ConfigTransfer.ExplainSectionSize(section, count);
@@ -199,6 +214,7 @@ internal static partial class AdminEndpoints
                         await state.InvalidateAsync(ct);
                         streaks.Configure(policy.Current);
                         rates.Configure(policy.Current);
+                        rateRules.Configure(policy.Current);
                         policyApplied = true;
                     }
                     else
@@ -331,6 +347,61 @@ internal static partial class AdminEndpoints
                 storageFailure ??= $"the rule table could not be written: {ex.Message}";
             }
 
+            // --- rate rules -------------------------------------------------
+            var (rateRulesAdded, rateRulesThere, rateRulesExpired, rateRulesRejected) = (0, 0, 0, 0);
+            try
+            {
+                var liveRateRules = await db.RateRules.AsNoTracking()
+                    .CountAsync(r => r.ExpiresAt == null || r.ExpiresAt > now, ct);
+                for (var i = 0; i < rateRulesIn.Length; i++)
+                {
+                    var item = rateRulesIn[i];
+                    if (ConfigTransfer.ExplainRateRule(item) is { } why)
+                    {
+                        rateRulesRejected++;
+                        rejected.Add(new RejectedItem("rate rules", i, item.Pattern, why));
+                        continue;
+                    }
+                    if (ConfigTransfer.IsExpired(item.ExpiresAt, now))
+                    {
+                        rateRulesExpired++;
+                        continue;
+                    }
+                    var pattern = item.Pattern.Trim();
+                    // Two live budgets for one path is refused here exactly as the
+                    // endpoint refuses it: the stricter one would win by accident.
+                    if (await db.RateRules.AsNoTracking()
+                            .AnyAsync(r => r.Pattern == pattern && (r.ExpiresAt == null || r.ExpiresAt > now), ct))
+                    {
+                        rateRulesThere++;
+                        continue;
+                    }
+                    if (liveRateRules >= PathPattern.MaxRules)
+                    {
+                        rateRulesRejected++;
+                        rejected.Add(new RejectedItem("rate rules", i, pattern,
+                            $"at most {PathPattern.MaxRules} live rate rules; every request is checked against each of them"));
+                        continue;
+                    }
+                    db.RateRules.Add(new RateRule
+                    {
+                        Pattern = pattern,
+                        LimitPerWindow = item.LimitPerWindow ?? RateRule.DefaultLimitPerWindow,
+                        WindowSeconds = item.WindowSeconds ?? RateRule.DefaultWindowSeconds,
+                        Note = item.Note, ExpiresAt = item.ExpiresAt, CreatedAt = now
+                    });
+                    liveRateRules++;
+                    rateRulesAdded++;
+                }
+                await db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException ex)
+            {
+                rateRulesRejected += rateRulesAdded;
+                rateRulesAdded = 0;
+                storageFailure ??= $"the rate rule table could not be written: {ex.Message}";
+            }
+
             // --- countries --------------------------------------------------
             var (countriesAdded, countriesThere, countriesExpired, countriesRejected) = (0, 0, 0, 0);
             try
@@ -379,7 +450,8 @@ internal static partial class AdminEndpoints
             // the policy section failed — every other mutation invalidates here,
             // and an import that lands rows the wire does not obey is the bug
             // this API already refuses to have.
-            if (blocksAdded + allowAdded + rulesAdded + countriesAdded > 0) await state.InvalidateAsync(ct);
+            if (blocksAdded + allowAdded + rulesAdded + rateRulesAdded + countriesAdded > 0)
+                await state.InvalidateAsync(ct);
 
             // The change log (OPEN-64): one record per section that carried
             // something, not one per imported item. A 2 000-row document would
@@ -391,6 +463,7 @@ internal static partial class AdminEndpoints
                          (ConfigChangeLog.SectionBlocks, blocksAdded, blocksThere, blocksExpired, blocksRejected),
                          (ConfigChangeLog.SectionAllow, allowAdded, allowThere, allowExpired, allowRejected),
                          (ConfigChangeLog.SectionRules, rulesAdded, rulesThere, rulesExpired, rulesRejected),
+                         (ConfigChangeLog.SectionRateRules, rateRulesAdded, rateRulesThere, rateRulesExpired, rateRulesRejected),
                          (ConfigChangeLog.SectionCountries, countriesAdded, countriesThere, countriesExpired, countriesRejected)
                      })
             {
@@ -412,6 +485,7 @@ internal static partial class AdminEndpoints
                 blocks = new { added = blocksAdded, alreadyThere = blocksThere, skippedExpired = blocksExpired, rejected = blocksRejected },
                 allow = new { added = allowAdded, alreadyThere = allowThere, skippedExpired = allowExpired, rejected = allowRejected },
                 rules = new { added = rulesAdded, alreadyThere = rulesThere, skippedExpired = rulesExpired, rejected = rulesRejected },
+                rateRules = new { added = rateRulesAdded, alreadyThere = rateRulesThere, skippedExpired = rateRulesExpired, rejected = rateRulesRejected },
                 countries = new { added = countriesAdded, alreadyThere = countriesThere, skippedExpired = countriesExpired, rejected = countriesRejected },
                 rejected = rejected.Take(ConfigTransfer.MaxReportedRejections),
                 rejectedTruncated = rejected.Count > ConfigTransfer.MaxReportedRejections,
@@ -551,6 +625,7 @@ internal sealed record ConfigImportDocument(
     OpenWaf.Domain.Security.ExportedBlock[]? Blocks,
     OpenWaf.Domain.Security.ExportedAllow[]? Allow,
     OpenWaf.Domain.Security.ExportedRule[]? Rules,
+    OpenWaf.Domain.Security.ExportedRateRule[]? RateRules,
     OpenWaf.Domain.Security.ExportedCountry[]? Countries);
 
 /// <summary>One item the document carried that this edge would not take, named

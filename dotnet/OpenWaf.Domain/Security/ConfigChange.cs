@@ -61,12 +61,13 @@ public static class ConfigChangeLog
     public const string SectionBlocks = "block";
     public const string SectionAllow = "allow";
     public const string SectionRules = "rule";
+    public const string SectionRateRules = "rate rule";
     public const string SectionCountries = "country";
     public const string SectionPolicy = "policy";
     public const string SectionConfig = "config";
 
     public static readonly string[] Sections =
-        [SectionBlocks, SectionAllow, SectionRules, SectionCountries, SectionPolicy, SectionConfig];
+        [SectionBlocks, SectionAllow, SectionRules, SectionRateRules, SectionCountries, SectionPolicy, SectionConfig];
 
     public const string ActionAdded = "added";
     public const string ActionRemoved = "removed";

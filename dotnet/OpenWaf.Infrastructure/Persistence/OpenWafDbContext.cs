@@ -5,7 +5,7 @@ using OpenWaf.Domain.Security;
 namespace OpenWaf.Infrastructure.Persistence;
 
 /// <summary>
-/// Eleven tables, all small. The edge never queries them on the request path —
+/// Twelve tables, all small. The edge never queries them on the request path —
 /// <see cref="EdgeStateStore"/> holds the snapshot it reads — so the schema is
 /// sized for operator inspection and for explaining a ban after the fact, not
 /// for throughput.
@@ -23,6 +23,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
     public DbSet<AlertPush> AlertPushes => Set<AlertPush>();
     public DbSet<ConfigChange> ConfigChanges => Set<ConfigChange>();
     public DbSet<NetworkBan> NetworkBans => Set<NetworkBan>();
+    public DbSet<RateRule> RateRules => Set<RateRule>();
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
@@ -154,6 +155,26 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
             e.Property(r => r.Pattern).HasMaxLength(PathPattern.MaxLength).IsRequired();
             e.Property(r => r.Note).HasMaxLength(512);
             e.Property(r => r.Action).HasConversion<int>();
+        });
+
+        mb.Entity<RateRule>(e =>
+        {
+            // A request budget written for one path (OPEN-68). Its own table
+            // rather than a kind of request_rules: a path rule refuses a request
+            // for what it asked for, a rate rule refuses it for how often that
+            // source asked, and the two have different parameters, different
+            // counters and different reasons to expire.
+            e.ToTable("rate_rules");
+            e.HasKey(r => r.Id);
+            // Not unique, for the same reason request_rules is not: an expired
+            // budget keeps its row, and a unique index would let a rule that
+            // stopped being true last month refuse the same pattern forever. Two
+            // live rules for one pattern is the real mistake, and the API refuses
+            // that one by name.
+            e.HasIndex(r => r.Pattern);
+            e.HasIndex(r => r.ExpiresAt);
+            e.Property(r => r.Pattern).HasMaxLength(PathPattern.MaxLength).IsRequired();
+            e.Property(r => r.Note).HasMaxLength(512);
         });
 
         mb.Entity<AlertPush>(e =>

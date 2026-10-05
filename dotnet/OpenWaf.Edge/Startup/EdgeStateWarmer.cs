@@ -21,6 +21,7 @@ internal sealed class EdgeStateWarmer(
     EdgeStateStore state,
     IStreakTracker streaks,
     RateTracker rates,
+    RateRuleTracker rateRules,
     SchemaUpgradeReport schema,
     IConfiguration configuration,
     ILogger<EdgeStateWarmer> log) : IHostedService
@@ -88,6 +89,7 @@ internal sealed class EdgeStateWarmer(
         // the built-in 10 000 whatever the operator had asked for.
         streaks.Configure(state.Current.Policy);
         rates.Configure(state.Current.Policy);
+        rateRules.Configure(state.Current.Policy);
         log.LogInformation(
             "edge: warmed up — {Operator} operator blocks, {Engine} engine bans, {Allow} allow entries",
             state.Current.OperatorBlocks.Count, state.Current.EngineBans.Count, state.Current.AllowEntries.Count);

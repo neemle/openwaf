@@ -656,6 +656,87 @@ check 'the watch is off again and offers nothing' 0 \
   "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/netblocks" \
     | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["netblocks"]))')"
 
+# A request budget for one path (OPEN-68). The edge-wide budget above is one
+# number for the whole site; this is the same switch with a path on it, and the
+# claim worth testing is the narrow one: the pause covers the path it names and
+# nothing else, and it writes no ban.
+echo '- a request budget for one path'
+echo 'path budget' > /tmp/openwaf-upstream/login.txt
+PATH_BUDGET_ON_JSON='{"rateMode":"enforce","rateLimitPerWindow":1000,"rateWindowSeconds":120}'
+PATH_BUDGET_JSON='{"pattern":"/login*","limitPerWindow":2,"windowSeconds":120,"note":"smoke scene"}'
+PATH_BUDGET_CLASH_JSON='{"pattern":"/login*","limitPerWindow":50}'
+PATH_BUDGET_BADPATTERN_JSON='{"pattern":"login*","limitPerWindow":2}'
+PATH_BUDGET_ZEROLIMIT_JSON='{"pattern":"/login*","limitPerWindow":0}'
+PATH_BUDGET_BADWINDOW_JSON='{"pattern":"/login*","windowSeconds":99999}'
+# TEST-NET-1, and deliberately not 198.51.100.0/24: an earlier scene allowlists
+# that whole range, and an allowlisted source never reaches the counter — which
+# would make this scene measure nothing and still print 200s.
+PATH_BUDGET_IP=192.0.2.77
+PATH_BUDGET_OTHER=192.0.2.78
+check 'the path budgets hang off the same volume switch' Enforce \
+  "$(curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_ON_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["rateMode"])')"
+check 'a pattern with no leading slash is refused by name' yes \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_BADPATTERN_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+    | grep -q 'must start with /' && echo yes || echo no)"
+check 'a budget of zero is refused by name' yes \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_ZEROLIMIT_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+    | grep -q 'limitPerWindow must be 1..100000' && echo yes || echo no)"
+check 'a window outside its bounds is refused by name' yes \
+  "$(curl -s -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_BADWINDOW_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+    | grep -q 'windowSeconds must be 1..3600' && echo yes || echo no)"
+check 'a written budget is live without a restart' 204 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules")"
+check 'a second live budget for one path is refused, not resolved by accident' 409 \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_CLASH_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules")"
+check 'the first request inside the path budget is proxied' 200 \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from login.txt)")"
+check 'so is the second' 200 \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from login.txt)")"
+check 'the third crosses it and is answered by the edge' 429 \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from login.txt)")"
+check 'the refusal says when the pause ends' yes \
+  "$(curl -s -D- -o /dev/null -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from login.txt)" \
+      | grep -qi '^retry-after:' && echo yes || echo no)"
+check 'the refusal names the budget it crossed' yes \
+  "$(curl -s -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from login.txt)" \
+      | grep -q 'rate_rule_' && echo yes || echo no)"
+check 'the rest of the site stays open to the same source' 404 \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from wp-admin)")"
+check 'and the pause wrote no ban' 0 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
+      | python3 -c "import sys,json;print(len([b for b in json.load(sys.stdin) if b['sourceKey']=='$PATH_BUDGET_IP']))")"
+check 'a second source has its own window on the same path' 200 \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_OTHER" "$(from login.txt)")"
+check 'the listing says what the budget counted and who is over it' '2 1' \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+      | python3 -c 'import sys,json;r=json.load(sys.stdin)[0];print(r["trackedSources"], r["overBudgetNow"])')"
+check 'the state says the budgets are being read' yes \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/state" \
+      | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["rateRules"]==1 and d["rateRulesAvailable"] and d["rateRulesError"] is None else "no")')"
+check 'the budget travels in an exported document' 1 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/export" \
+      | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["rateRules"]))')"
+PATH_BUDGET_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')"
+check 'removing it stops enforcing on the next request' 204 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+      "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules/$PATH_BUDGET_ID")"
+check 'the same source is proxied again' 200 \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$(from login.txt)")"
+check 'and the listing is empty again' 0 \
+  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/rate-rules" \
+      | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+rm -f /tmp/openwaf-upstream/login.txt
+curl -s -X PUT -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary "$RATE_OFF_JSON" "http://127.0.0.1:$EDGE_PORT/admin-api/policy" >/dev/null
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

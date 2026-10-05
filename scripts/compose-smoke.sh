@@ -1695,6 +1695,38 @@ check 'the range and the bans that produced it are cleaned, so the volume stays 
        "$EDGE/admin-api/policy" >/dev/null; \
      code -H "X-Forwarded-For: $NET_FRESH" "$EDGE/anything")"
 
+# A request budget for one path (OPEN-68), on the image an operator would
+# actually ship. The scene is short because the claim is short: the pause covers
+# the path it names, writes no ban, and stops the moment the row is gone.
+echo '- the shipped edge holds a request budget for one path'
+PATH_BUDGET_ON_JSON='{"rateMode":"enforce","rateLimitPerWindow":1000,"rateWindowSeconds":120}'
+PATH_BUDGET_JSON='{"pattern":"/budgeted*","limitPerWindow":2,"windowSeconds":120,"note":"compose scene"}'
+PATH_BUDGET_IP=198.51.100.91
+# The engine's list is cleared first: a path budget must not be judged against a
+# ban some earlier scene left on this source.
+admin -X DELETE "$EDGE/admin-api/blocks?source=engine" >/dev/null
+admin -X PUT -H 'Content-Type: application/json' --data-binary "$PATH_BUDGET_ON_JSON" \
+  "$EDGE/admin-api/policy" >/dev/null
+check 'the shipped edge takes a path budget' '204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+      --data-binary "$PATH_BUDGET_JSON" "$EDGE/admin-api/rate-rules")"
+check 'the first two requests on that path are proxied' '404 404' \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$EDGE/budgeted") $(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$EDGE/budgeted")"
+check 'the third crosses the budget and the edge answers it' '429' \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$EDGE/budgeted")"
+check 'the rest of the site stays open to that source' '404' \
+  "$(code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$EDGE/anything")"
+check 'the shipped state counts the budgets it is enforcing' '1 yes' \
+  "$(admin "$EDGE/admin-api/state" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("rateRules"), "yes" if d.get("rateRulesAvailable") and d.get("rateRulesError") is None else "no")')"
+check 'the shipped listing says who is over the budget now' '1' \
+  "$(admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["overBudgetNow"])')"
+PATH_BUDGET_ID="$(admin "$EDGE/admin-api/rate-rules" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')"
+check 'removing the budget reopens the path, and the volume is left as it was' '404' \
+  "$(admin -X DELETE "$EDGE/admin-api/rate-rules/$PATH_BUDGET_ID" >/dev/null; \
+     admin -X PUT -H 'Content-Type: application/json' --data-binary '{"rateMode":"Off"}' \
+       "$EDGE/admin-api/policy" >/dev/null; \
+     code -H "X-Forwarded-For: $PATH_BUDGET_IP" "$EDGE/budgeted")"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

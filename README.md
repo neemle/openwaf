@@ -409,6 +409,9 @@ GET    /admin-api/netblocks         the blocks the edge's own bans point at, wit
 GET    /admin-api/rules             path patterns, in the order they are enforced
                                     POST {"pattern","action":"observe|block","note","expiresInMinutes"}
                                     DELETE /admin-api/rules/{id}
+GET    /admin-api/rate-rules        per-path request budgets, with what each is counting
+                                    POST {"pattern","limitPerWindow","windowSeconds","note","expiresInMinutes"}
+                                    DELETE /admin-api/rate-rules/{id}
 GET    /admin-api/countries         PUT /admin-api/countries/{code}?allowed=false
 GET    /admin-api/countries/summary sources and refusals per country, from the aggregates
 GET    /admin-api/geo               which database is loaded and how old it is
@@ -1085,6 +1088,63 @@ What it costs: one scan every five minutes over a table the edge already keeps,
 off the request path. Nothing on the request path changed — a candidate is read
 by a surface, not by a guard.
 
+### A request budget for one path
+
+The volume budget is one number for the whole edge, and for a login path that
+number is always wrong: a hundred requests a minute does not stop a
+credential-stuffing run that makes twenty attempts a minute — twenty looks like a
+person — while five a minute locks an honest office behind one NAT out of every
+page they own. The only way to make both statements true is to price the paths
+differently.
+
+`rate_rules` is that row: a glob over the request path — the same `PathPattern`
+matcher as a path rule, anchored, case-insensitive, `*` and `?` only — with its
+own `limitPerWindow` and `windowSeconds`. The window is per source and starts when
+that source first asks, exactly as the edge-wide window does; the request that
+crosses the limit is the breach, and it is the only one that alerts.
+
+What it is not, and the difference is the whole feature:
+
+* **It is not a path rule.** A path rule refuses a request because of what it
+  asked for; a budget refuses it because of how often that source asked.
+* **It is not a ban.** Crossing a path budget pauses that source on that path for
+  the rest of that window and writes nothing that outlives it: no engine ban row,
+  the rest of the site stays open, and the answer is `429` with a `Retry-After`
+  naming the rest of the window. The reason names the rule, its count, its limit
+  and the pattern it was written for (`rate_rule_1_4_of_2_for_/login*`), so a log
+  line says which budget fired without opening the console.
+* **It is not a second switch.** The budgets hang off `rateMode`: `Enforce`
+  refuses, `Observe` counts and raises one `rate_breach` alert per source per
+  window naming the pattern, `Off` counts nothing at all. An operator deciding
+  whether a number is a defence or their own traffic writes it in observe first,
+  and the listing answers with `trackedSources`, `liveWindows` and
+  `overBudgetNow` — the pair that separates "nobody has blown this" from "nobody
+  can".
+
+The bounds are the policy's own (`1..100000` requests, `1..3600` seconds), so one
+vocabulary of numbers covers both budgets. A second live budget for one pattern is
+refused with `409` — two live numbers for one path mean the stricter one wins by
+accident rather than by the operator's choice — and at most
+`PathPattern.MaxRules` (500) live budgets, because every request is checked
+against each of them. A budget expires on its own (`expiresInMinutes`) and the
+listing keeps showing it as `live: false` until it is deleted.
+
+Counters are per process, so N edges allow N times the budget — the same
+documented seam as the edge-wide counter, and the reason both share
+`maxTrackedSources`: the cap counts (rule, source) pairs together, the
+least-recently-touched evicted first.
+
+```bash
+curl -s -H "X-Admin-Token: $TOKEN" 'http://edge:8080/admin-api/rate-rules'
+# [{"id":1,"pattern":"/login*","limitPerWindow":20,"windowSeconds":60,
+#   "note":"credential stuffing","createdAt":"…","expiresAt":null,"live":true,
+#   "trackedSources":7,"overBudgetNow":1,"liveWindows":6}]
+```
+
+What it costs: one glob match per live budget per request, and one counter per
+(rule, source) pair inside the cap. A budget travels in the export/import document
+as the `rateRules` section, and it is one of the sections the change log records.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1093,7 +1153,13 @@ live bans with their reasons, the streak standing in this process right now
 being watched, and the countries seen — counted per ISO code, with a bar per
 country sized against the busiest one. The request budget (OPEN-56) is written
 from the same page: a mode select, the two numbers, and a table of what the
-counter holds right now, with the over-budget count marked. The line under it
+counter holds right now, with the over-budget count marked. Path budgets (OPEN-68) get
+their own table beside it: the pattern, its two numbers, and three counters —
+sources counted, windows running, over budget now — with the last one marked, and
+a form that writes one with a pattern, two numbers, a note and an optional expiry.
+The line under the table distinguishes a database with no rate-rule table from an
+operator who wrote no budgets, which is the difference between a migration to
+apply and a decision not to make. The line under it
 says which of the two answers an empty table is — "off, nothing is being
 counted" or "counting, nobody is over budget yet" — and says plainly that the
 counting is this process's. That bar is the honest limit of the word
@@ -1288,9 +1354,10 @@ On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
 alert-push queue, the config transfer, the second token, the startup refusals, the change
-log and that log on the console, the operator's ranges and the netblock watch:
-build 0 warnings / 0 errors, unit **353/353**, integration **326/326 in 31 s**,
-console **114 assertions, 0 failed**, smoke **passed 149, failed 0**, and compose **293 passed,
+log and that log on the console, the operator's ranges, the netblock watch and
+the per-path request budgets:
+build 0 warnings / 0 errors, unit **361/361**, integration **337/337 in 30 s**,
+console **120 assertions, 0 failed**, smoke **passed 169, failed 0**, and compose **300 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the

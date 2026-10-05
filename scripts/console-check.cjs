@@ -473,6 +473,88 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the range and the bans that produced it are cleaned, so the stack stays clean',
     cleanedWire.status === 404, `probe from ${NET_FRESH} answered ${cleanedWire.status}`);
 
+  // A request budget for one path (OPEN-68). The edge-wide budget above is one
+  // number for the whole site; this is the same switch with a path on it. What
+  // the page has to get right is the pair of counters next to the row: they are
+  // the only answer to "is this budget a defence or my own traffic", and in
+  // observe mode they are the only answer to that question at all.
+  const PATH_BUDGET_PATH = process.env.SEED_PATH_BUDGET_PATH || '/budget-probe';
+  const PATH_BUDGET_IP = process.env.SEED_PATH_BUDGET_IP || '192.0.2.210';
+  // (the file already has a probePath further down; this one is aimed at a path
+  // of this scene's own and returns only the status)
+  const askPath = async (ip, path) => {
+    const r = await fetch(`${EDGE}${path}`, { headers: { 'X-Forwarded-For': ip }, redirect: 'manual' });
+    await r.body.cancel();
+    return r.status;
+  };
+
+  await page.selectOption('#rateMode', 'enforce');
+  await page.fill('#rateLimit', '1000');
+  await page.fill('#rateWindow', '120');
+  await page.click('#setRate');
+  await page.waitForFunction(() => /budget/.test(document.getElementById('status').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+
+  await page.fill('#rateRulePattern', `${PATH_BUDGET_PATH}*`);
+  await page.fill('#rateRuleLimit', '2');
+  await page.fill('#rateRuleWindow', '120');
+  await page.fill('#rateRuleNote', 'console gate: path budget');
+  await page.click('#addRateRule');
+  await page.waitForFunction((pat) => [...document.querySelectorAll('#raterules tbody tr')]
+      .some((tr) => tr.children[0].textContent === pat), `${PATH_BUDGET_PATH}*`, { timeout: 15000 }).catch(() => {});
+  const budgetRows = await cells('#raterules tbody tr');
+  const budgetRow = budgetRows.find((r) => (r[0] || '') === `${PATH_BUDGET_PATH}*`);
+  check('the page writes a budget for one path and lists its own numbers',
+    !!budgetRow && budgetRow[1] === '2' && budgetRow[2] === '120' && /console gate/.test(budgetRow[6] || ''),
+    JSON.stringify(budgetRow || budgetRows.map((r) => r[0])));
+
+  const firstAsked = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
+  const secondAsked = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
+  const thirdAsked = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
+  check('the third request on that path is answered by the edge, not the upstream',
+    firstAsked === 404 && secondAsked === 404 && thirdAsked === 429,
+    `${firstAsked} ${secondAsked} ${thirdAsked}`);
+  check('the same source is still served on a path the budget does not name',
+    (await askPath(PATH_BUDGET_IP, '/probe')) === 404, `probe from ${PATH_BUDGET_IP} answered the other path`);
+
+  await page.click('#refresh');
+  await page.waitForFunction((pat) => {
+    const tr = [...document.querySelectorAll('#raterules tbody tr')].find((r) => r.children[0].textContent === pat);
+    return !!tr && Number(tr.children[5].textContent) >= 1;
+  }, `${PATH_BUDGET_PATH}*`, { timeout: 15000 }).catch(() => {});
+  // The probes this scene drew were refusals (the upstream has no such path), so
+  // the streak pillar has by now banned this address on its own — three
+  // consecutive 404s is its rule, and it is nothing to do with the budget. The
+  // reopen assertion below is about the budget, so the engine's list is cleared
+  // first: otherwise the answer is the streak's 403 and the scene proves
+  // nothing about the row it removed.
+  await adminDelete('/admin-api/blocks?source=engine');
+  const countedRow = (await cells('#raterules tbody tr')).find((r) => (r[0] || '') === `${PATH_BUDGET_PATH}*`);
+  check('the page says who the budget counted and who is over it now',
+    !!countedRow && Number(countedRow[3]) >= 1 && Number(countedRow[4]) >= 1 && Number(countedRow[5]) >= 1,
+    JSON.stringify(countedRow || 'no row'));
+
+  await page.evaluate((pat) => {
+    const tr = [...document.querySelectorAll('#raterules tbody tr')].find((r) => r.children[0].textContent === pat);
+    const b = tr && tr.querySelector('button[data-act="delraterule"]');
+    if (b) b.click();
+  }, `${PATH_BUDGET_PATH}*`);
+  await page.waitForFunction((pat) => ![...document.querySelectorAll('#raterules tbody tr')]
+      .some((tr) => tr.children[0].textContent === pat), `${PATH_BUDGET_PATH}*`, { timeout: 15000 }).catch(() => {});
+  let reopened = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
+  for (let i = 0; i < 10 && reopened !== 404; i++) {
+    await new Promise((r) => setTimeout(r, 1000)); reopened = await askPath(PATH_BUDGET_IP, PATH_BUDGET_PATH);
+  }
+  check('one remove button reopens the path for a source that was paused a moment ago',
+    reopened === 404, `probe from ${PATH_BUDGET_IP} answered ${reopened}`);
+
+  await page.selectOption('#rateMode', 'off');
+  await page.click('#setRate');
+  await page.waitForFunction(() => /budget/.test(document.getElementById('status').textContent),
+    null, { timeout: 15000 }).catch(() => {});
+  check('the volume switch is left off, as the stack was seeded',
+    (await page.$$eval('#rateMode', (s) => s[0].value)) === 'off', await page.$$eval('#rateMode', (s) => s[0].value));
+
 
   await page.fill('#allowMatch', WRITE_CIDR);
   await page.fill('#allowNote', 'console gate: allow entry');

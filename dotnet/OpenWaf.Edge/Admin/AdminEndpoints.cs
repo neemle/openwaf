@@ -293,6 +293,102 @@ internal static partial class AdminEndpoints
             return Results.NoContent();
         });
 
+        // Rate rules: the same path language as a request rule, but the claim is
+        // about how often one source asks, not about what it asked for. The
+        // counters are per (rule, source) and live in the process, so the listing
+        // reports what is being counted next to what is configured — an
+        // observe-mode budget that is being blown quietly is the whole reason to
+        // write one.
+        group.MapGet("/rate-rules", async (bool? live, int? limit, int? offset,
+            OpenWafDbContext db, RateRuleTracker rateRules, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
+                    out var take, out var skip, out var pagingError))
+                return Results.BadRequest(new { error = pagingError });
+            var now = DateTimeOffset.UtcNow;
+            var liveOnly = live ?? true;
+            IQueryable<RateRule> Query() =>
+                liveOnly
+                    ? db.RateRules.AsNoTracking().Where(r => r.ExpiresAt == null || r.ExpiresAt > now)
+                    : db.RateRules.AsNoTracking();
+            var rows = await Query().OrderBy(r => r.Id).Skip(skip).Take(take).ToListAsync(ct);
+            var total = await Query().CountAsync(ct);
+            ctx.Response.Headers["X-Total-Count"] = total.ToString();
+            ctx.Response.Headers["X-Truncated"] = (skip + rows.Count < total).ToString().ToLowerInvariant();
+            return Results.Ok(rows.Select(r =>
+            {
+                var (liveWindows, overNow) = rateRules.LiveCounts(r.Id, r.LimitPerWindow, now);
+                return new RateRuleDto(r.Id, r.Pattern, r.LimitPerWindow, r.WindowSeconds, r.Note,
+                    r.CreatedAt, r.ExpiresAt, r.ExpiresAt == null || r.ExpiresAt > now,
+                    rateRules.TrackedCount(r.Id), overNow, liveWindows);
+            }).ToList());
+        });
+
+        group.MapPost("/rate-rules", async (NewRateRuleRequest req, OpenWafDbContext db, EdgeStateStore state,
+            ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            var patternProblem = PathPattern.ExplainRejection(req.Pattern);
+            if (patternProblem is not null) return Results.BadRequest(new { error = patternProblem });
+            // The same bounds the edge-wide budget uses, on purpose: two words for
+            // "requests per window" with two different ceilings would make one of
+            // them a lie, and the operator reads both off the same page.
+            var limit = req.LimitPerWindow ?? RateRule.DefaultLimitPerWindow;
+            if (!PolicyBounds.RateLimitPerWindowOk(limit))
+                return Results.BadRequest(new { error = $"limitPerWindow must be {PolicyBounds.RateLimitPerWindowMin}..{PolicyBounds.RateLimitPerWindowMax}; got {limit}" });
+            var window = req.WindowSeconds ?? RateRule.DefaultWindowSeconds;
+            if (!PolicyBounds.RateWindowSecondsOk(window))
+                return Results.BadRequest(new { error = $"windowSeconds must be {PolicyBounds.RateWindowSecondsMin:0}..{PolicyBounds.RateWindowSecondsMax:0}; got {window}" });
+            if (!EntryLimits.NoteOk(req.Note))
+                return Results.BadRequest(new { error = $"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}" });
+            if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
+                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+
+            var pattern = req.Pattern.Trim();
+            var now = DateTimeOffset.UtcNow;
+            var clash = await db.RateRules.AsNoTracking()
+                .Where(r => r.Pattern == pattern && (r.ExpiresAt == null || r.ExpiresAt > now))
+                .Select(r => r.Id).FirstOrDefaultAsync(ct);
+            if (clash != 0)
+                return Results.Conflict(new { error = $"rate rule {clash} already sets a budget for {pattern} — two live budgets for one path mean the stricter one wins by accident, not by the operator's choice" });
+
+            var live = await db.RateRules.AsNoTracking()
+                .CountAsync(r => r.ExpiresAt == null || r.ExpiresAt > now, ct);
+            if (live >= PathPattern.MaxRules)
+                return Results.BadRequest(new { error = $"at most {PathPattern.MaxRules} live rate rules; every request is checked against each of them" });
+
+            db.RateRules.Add(new RateRule
+            {
+                Pattern = pattern,
+                LimitPerWindow = limit,
+                WindowSeconds = window,
+                Note = req.Note,
+                ExpiresAt = req.ExpiresInMinutes is { } expiry ? DateTimeOffset.UtcNow.AddMinutes(expiry) : null
+            });
+            await db.SaveChangesAsync(ct);
+            await state.InvalidateAsync(ct);
+            await changes.RecordAsync(ConfigChangeLog.SectionRateRules, ConfigChangeLog.ActionAdded,
+                pattern, $"{limit} per {window}s{(string.IsNullOrWhiteSpace(req.Note) ? "" : $": {req.Note}")}", ct: ct);
+            return Results.NoContent();
+        });
+
+        group.MapDelete("/rate-rules/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state,
+            RateRuleTracker rateRules, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            var n = await db.RateRules.Where(r => r.Id == id).ExecuteDeleteAsync(ct);
+            // The counters go with the row: leaving them would keep counting for a
+            // budget the operator took off this edge, and a later rule reusing the
+            // id would inherit a window it never started.
+            rateRules.ForgetRule(id);
+            await state.InvalidateAsync(ct);
+            if (n == 0) return Results.NotFound(new { error = $"no rate rule with id {id}" });
+            await changes.RecordAsync(ConfigChangeLog.SectionRateRules, ConfigChangeLog.ActionRemoved,
+                id.ToString(), ct: ct);
+            return Results.NoContent();
+        });
+
         // The policy answer carries its provenance in headers, the same way a
         // capped listing carries its completeness there. The body is the policy
         // this edge is enforcing — that is what the operator asked for and what
@@ -309,7 +405,7 @@ internal static partial class AdminEndpoints
         });
 
         group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state,
-            IStreakTracker streaks, RateTracker rates, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
+            IStreakTracker streaks, RateTracker rates, RateRuleTracker rateRules, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             // The same path an imported document's `policy` section goes through:
@@ -352,6 +448,7 @@ internal static partial class AdminEndpoints
             // answers with it.
             streaks.Configure(policy.Current);
             rates.Configure(policy.Current);
+            rateRules.Configure(policy.Current);
             await changes.RecordAsync(ConfigChangeLog.SectionPolicy, ConfigChangeLog.ActionChanged,
                 "policy", PolicyChangeSentence(policyBefore, policy.Current), ct: ct);
             return Results.Ok(ToDto(policy.Current));
@@ -907,6 +1004,14 @@ note = t.Note
             requestRulesAvailable = state.RulesAvailable,
             operatorRangesAvailable = state.RangesAvailable,
             requestRulesError = state.RulesError,
+            // The per-path budgets (OPEN-68): how many are live in the snapshot
+            // the guard is actually holding, and whether that snapshot could read
+            // the table at all. A database that predates rate_rules answers "no
+            // budgets" the same way an operator who wrote none does, and only one
+            // of those is a problem.
+            rateRules = state.Current.RateRules.Count,
+            rateRulesAvailable = state.RateRulesAvailable,
+            rateRulesError = state.RateRulesError,
             // The netblock watch (OPEN-67). Three answers, not one: whether the
             // watch is switched on at all, what it last saw, and whether the scan
             // that produced that number actually ran. "0 candidates" from a watch

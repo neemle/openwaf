@@ -77,6 +77,15 @@ public sealed class EdgeStateStore
 
     public string? RangesError => Volatile.Read(ref _rangesError);
 
+    /// <summary>Whether the per-path budgets (OPEN-68) could be read on the last
+    /// refresh. False means the edge is enforcing everything except the path
+    /// budgets, and the surface says which.</summary>
+    public bool RateRulesAvailable { get; private set; } = true;
+
+    public string? RateRulesError => Volatile.Read(ref _rateRulesError);
+
+    private string? _rateRulesError;
+
     private string? _rangesError;
 
     /// <summary>Why the rules could not be read, for the operator surface.</summary>
@@ -165,6 +174,27 @@ public sealed class EdgeStateStore
                     "EdgeStateStore: the request-rule table could not be read; enforcing the rest of the list without it.");
             }
 
+            // The per-path budgets (OPEN-68) read alone, for the same reason the
+            // rule and range reads do: rate_rules is the newest table in the
+            // schema, and a database that predates it must keep enforcing
+            // everything else. A pillar that cannot read its table says so on the
+            // surface rather than answering "no budgets".
+            IReadOnlyList<RateRule> rateRules;
+            try
+            {
+                rateRules = await db.RateRules.AsNoTracking().OrderBy(r => r.Id).ToListAsync(ct);
+                RateRulesAvailable = true;
+                Volatile.Write(ref _rateRulesError, null);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                rateRules = [];
+                RateRulesAvailable = false;
+                Volatile.Write(ref _rateRulesError, ex.Message);
+                _log.LogWarning(ex,
+                    "EdgeStateStore: the rate-rule table could not be read; enforcing the rest of the config without it.");
+            }
+
             var operatorBlocks = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
             var engineBans = new Dictionary<string, BlockEntry>(StringComparer.Ordinal);
             foreach (var b in blocks)
@@ -208,7 +238,8 @@ public sealed class EdgeStateStore
                 AllowEntries = allow,
                 Countries = countryMap,
                 RequestRules = rules,
-                OperatorRanges = ranges
+                OperatorRanges = ranges,
+                RateRules = rateRules
             };
         }
         catch (Exception ex)

@@ -112,6 +112,12 @@ internal static class AdminConsole
   <input id="rateLimit" placeholder="requests" size="7" inputmode="numeric">
   <input id="rateWindow" placeholder="window s" size="7" inputmode="numeric">
   <button id="setRate">set budget</button>
+  <input id="rateRulePattern" placeholder="path budget, e.g. /login*" autocomplete="off" size="18">
+  <input id="rateRuleLimit" placeholder="requests" size="7" inputmode="numeric">
+  <input id="rateRuleWindow" placeholder="window s" size="7" inputmode="numeric">
+  <input id="rateRuleNote" placeholder="note" autocomplete="off" size="12">
+  <input id="rateRuleTtl" placeholder="minutes" autocomplete="off" size="7" inputmode="numeric">
+  <button id="addRateRule">add path budget</button>
 </div>
 
 <div id="summary" class="muted">—</div>
@@ -135,6 +141,10 @@ internal static class AdminConsole
 <h2>Request budget</h2>
 <div id="ratenote" class="muted"></div>
 <div class="scroll"><table id="ratetable"><thead><tr><th>source</th><th class="num">requests in window</th><th class="num">budget</th><th>window ends</th><th></th></tr></thead><tbody></tbody></table></div>
+
+<h2>Path budgets</h2>
+<div id="raterulenote" class="muted"></div>
+<div class="scroll"><table id="raterules"><thead><tr><th>pattern</th><th class="num">requests</th><th class="num">window s</th><th class="num">sources counted</th><th class="num">windows running</th><th class="num">over budget now</th><th>note</th><th>expires</th><th></th></tr></thead><tbody></tbody></table></div>
 
 <h2>Sources the edge is watching</h2>
 <div class="bar">
@@ -261,13 +271,14 @@ function row(cells) {
 async function load() {
   if (!token) { note('no token', true); return; }
   try {
-    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, alertsRes, geoRes, changesRes, netblocksRes] = await Promise.all([
+    const [stateRes, blocksRes, obsRes, streaksRes, countriesRes, rulesRes, allowRes, pathRulesRes, rateRes, pathBudgetsRes, alertsRes, geoRes, changesRes, netblocksRes] = await Promise.all([
       apiRaw('/admin-api/state'), apiRaw('/admin-api/blocks?live=false'),
       apiRaw(withSrc('/admin-api/observations?limit=25')),
       apiRaw(withSrc('/admin-api/streaks')),
       apiRaw('/admin-api/countries/summary'), apiRaw('/admin-api/countries'),
       apiRaw('/admin-api/allow?live=false&limit=500'),
       apiRaw('/admin-api/rules?live=false&limit=500'), apiRaw('/admin-api/rate?limit=25'),
+      apiRaw('/admin-api/rate-rules?live=false&limit=500'),
       apiRaw('/admin-api/alerts?limit=25'),
       apiRaw('/admin-api/geo'),
       apiRaw('/admin-api/changes?limit=25'),
@@ -287,7 +298,8 @@ async function load() {
     const alerts = alertsRes.body;
     const streaks = streaksRes.body, countries = countriesRes.body, rules = rulesRes.body,
       allow = allowRes.body, pathRules = pathRulesRes.body, rate = rateRes.body, geo = geoRes.body,
-      changes = changesRes.body, netblocks = netblocksRes.body;
+      changes = changesRes.body, netblocks = netblocksRes.body,
+      pathBudgets = pathBudgetsRes.body;
     // The listing is capped server-side. Saying so is the difference between a
     // console and a misleading one: the delete beside this table is not capped.
     el('blocknote').textContent = blocksRes.truncated
@@ -473,6 +485,36 @@ async function load() {
         + (pathRulesRes.truncated ? ' · showing ' + pathRules.length + ' of ' + pathRulesRes.total + ' rules' : '')
         + (expiredRules ? ' · ' + expiredRules + ' EXPIRED: those rules enforce nothing' : '')
       : 'no path rules — the edge reacts to what the upstream answered, never to the request itself';
+
+    // The per-path budgets (OPEN-68). The two counters are the reason this table
+    // exists: "sources counted" says the rule is seeing traffic at all, and
+    // "over budget now" says what an observe-mode rule would have refused. A
+    // budget nobody has blown and a budget nobody can blow look the same on
+    // paper, and only one of them is worth keeping.
+    const expiredBudgets = (pathBudgets || []).filter((r) => r.live === false).length;
+    el('raterules').tBodies[0].innerHTML = (pathBudgets || []).map((r) => row([
+      { v: r.pattern },
+      { v: r.limitPerWindow, n: true },
+      { v: r.windowSeconds, n: true },
+      { v: r.trackedSources, n: true },
+      { v: r.liveWindows, n: true },
+      { h: r.overBudgetNow
+        ? '<span class="warn">' + esc(r.overBudgetNow) + '</span>'
+        : esc(r.overBudgetNow) },
+      { v: r.note },
+      { v: r.live === false
+        ? (r.expiresAt || '').replace('T', ' ').slice(0, 19) + ' — EXPIRED, the edge no longer honours it'
+        : (r.expiresAt || 'never').replace('T', ' ').slice(0, 19) },
+      { h: '<button data-act="delraterule" data-k="' + esc(r.id) + '">remove</button>' }
+    ])).join('') || row([{ v: 'none — every path shares the one edge-wide budget above' }]);
+    el('raterulenote').textContent = state.rateRulesAvailable === false
+      ? 'NOT READ — this database has no rate-rule table (' + (state.rateRulesError || 'no reason given')
+        + '), so no path budget is in force. Apply the schema migration; every other pillar is enforcing.'
+      : (pathBudgets || []).length
+      ? 'a path budget pauses one source on one path for the rest of its window — it is not a ban, the rest of the site stays open'
+        + (pathBudgetsRes.truncated ? ' · showing ' + pathBudgets.length + ' of ' + pathBudgetsRes.total + ' rules' : '')
+        + (expiredBudgets ? ' · ' + expiredBudgets + ' EXPIRED: those budgets enforce nothing' : '')
+      : 'no path budgets — the edge-wide budget above is the only one being counted';
 
     // The volume pillar (OPEN-56). The table is the live counter, so it says
     // plainly when the pillar is off: an empty table and a disabled budget look
@@ -727,6 +769,37 @@ el('addRule').onclick = async () => {
   }
 };
 
+el('addRateRule').onclick = async () => {
+  const pattern = el('rateRulePattern').value.trim();
+  if (!pattern) { note('a path pattern first, e.g. /login*', true); return; }
+  // Both numbers are optional here and mean "this build's default" when left
+  // out — unlike the edge-wide budget above, where an empty field means "keep
+  // what is set", because this is a POST of a new row and not a PUT of one.
+  const rawLimit = el('rateRuleLimit').value.trim();
+  const rawWindow = el('rateRuleWindow').value.trim();
+  if (rawLimit && !/^\d+$/.test(rawLimit)) { note('the budget must be a whole number of requests', true); return; }
+  if (rawWindow && !/^\d+$/.test(rawWindow)) { note('the window must be a whole number of seconds', true); return; }
+  const rawTtl = el('rateRuleTtl').value.trim();
+  let ttl = null;
+  if (rawTtl !== '') {
+    const parsed = Number(rawTtl);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5256000) {
+      note('a TTL in minutes (1..5256000), or leave it empty for never', true);
+      return;
+    }
+    ttl = parsed;
+  }
+  const body = { pattern, note: el('rateRuleNote').value.trim() || 'written from the console', expiresInMinutes: ttl };
+  if (rawLimit) body.limitPerWindow = parseInt(rawLimit, 10);
+  if (rawWindow) body.windowSeconds = parseInt(rawWindow, 10);
+  if (await postJson('/admin-api/rate-rules', body)) {
+    el('rateRulePattern').value = ''; el('rateRuleLimit').value = ''; el('rateRuleWindow').value = '';
+    el('rateRuleNote').value = ''; el('rateRuleTtl').value = '';
+    done('path budget added for ' + pattern);
+    load();
+  }
+};
+
 // One delegated handler for every row button, so no key or country code is ever
 // spliced into an inline onclick string. The values live in data attributes,
 // which went through esc() on the way in.
@@ -756,6 +829,9 @@ document.addEventListener('click', async (e) => {
     } else if (b.dataset.act === 'delrule') {
       const r = await apiRaw('/admin-api/rules/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
       if (!failed(r)) done('path rule removed');
+    } else if (b.dataset.act === 'delraterule') {
+      const r = await apiRaw('/admin-api/rate-rules/' + encodeURIComponent(b.dataset.k), { method: 'DELETE' });
+      if (!failed(r)) done('path budget removed');
     } else if (b.dataset.act === 'country') {
       const r = await apiRaw('/admin-api/countries/' + encodeURIComponent(b.dataset.k) + '?allowed=' + b.dataset.allowed, { method: 'PUT' });
       if (!failed(r)) done('country ' + b.dataset.k + ' → ' + (b.dataset.allowed === 'true' ? 'allowed' : 'denied'));

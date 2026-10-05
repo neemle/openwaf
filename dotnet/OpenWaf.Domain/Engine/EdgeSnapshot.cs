@@ -37,6 +37,14 @@ public sealed record EdgeSnapshot
     /// hidden inside a dictionary would be unreadable.</summary>
     public IReadOnlyList<RequestRule> RequestRules { get; init; } = [];
 
+    /// <summary>The operator's per-path budgets (OPEN-68), in the order they were
+    /// written. They are not part of <see cref="DecisionEngine"/>: a budget is a
+    /// count, and a count has to be kept while the requests arrive rather than
+    /// read from a snapshot built between them. The snapshot carries the rules so
+    /// the guard sees the same list the operator sees, and sees it without a
+    /// database read.</summary>
+    public IReadOnlyList<RateRule> RateRules { get; init; } = [];
+
     public static EdgeSnapshot Empty(EdgePolicy policy)
         => new() { GeneratedAt = DateTimeOffset.MinValue, Policy = policy };
 }

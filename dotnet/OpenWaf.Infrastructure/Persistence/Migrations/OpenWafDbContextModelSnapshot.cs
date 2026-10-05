@@ -336,6 +336,44 @@ namespace OpenWaf.Infrastructure.Persistence.Migrations
                     b.ToTable("network_bans", (string)null);
                 });
 
+            modelBuilder.Entity("OpenWaf.Domain.Security.RateRule", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("LimitPerWindow")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Note")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("Pattern")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<int>("WindowSeconds")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("Pattern");
+
+                    b.ToTable("rate_rules", (string)null);
+                });
+
             modelBuilder.Entity("OpenWaf.Domain.Security.RequestRule", b =>
                 {
                     b.Property<long>("Id")

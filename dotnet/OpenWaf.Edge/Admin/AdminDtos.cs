@@ -66,6 +66,29 @@ internal sealed record RuleDto(
 
 internal sealed record NewRuleRequest(string Pattern, string? Action, string? Note, int? ExpiresInMinutes);
 
+/// <summary>A request budget written for one path, with what it is counting
+/// right now: a budget nobody has blown yet and a budget nobody can blow look
+/// the same on paper, and only one of them is worth keeping.</summary>
+internal sealed record RateRuleDto(
+    long Id,
+    string Pattern,
+    int LimitPerWindow,
+    int WindowSeconds,
+    string? Note,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? ExpiresAt,
+    bool Live,
+    int TrackedSources,
+    int OverBudgetNow,
+    int LiveWindows);
+
+internal sealed record NewRateRuleRequest(
+    string Pattern,
+    int? LimitPerWindow,
+    int? WindowSeconds,
+    string? Note,
+    int? ExpiresInMinutes);
+
 internal sealed record PolicyDto(
     string Mode,
     int StreakThreshold,
