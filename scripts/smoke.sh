@@ -1452,6 +1452,12 @@ check 'switching the engine off is accepted' Off \
 echo '- healthcheck mode (a shell-less image can only ask the binary)'
 dotnet "$BIN" --healthcheck; check 'healthcheck exit code' 0 "$?"
 
+# The total, for the reader and for scripts/ci-gates.sh readme-counts, which
+# compares it with the number the README claims for this gate (OPEN-46).
+if [ -n "${GATE_TOTALS_DIR:-}" ]; then
+  mkdir -p "$GATE_TOTALS_DIR"
+  printf 'scripts/smoke.sh %d %d\n' "$pass" "$fail" > "$GATE_TOTALS_DIR/scripts_smoke.sh.txt"
+fi
 echo
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

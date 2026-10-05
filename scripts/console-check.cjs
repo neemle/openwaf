@@ -45,9 +45,29 @@ try {
 // assertion after the token click died. Best-effort picture on the way out — a
 // screenshot failure must not mask the real error.
 const failures = [];
+let assertionsRun = 0;
 const check = (name, ok, detail) => {
+  assertionsRun += 1;
   console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  — ' + detail : ''}`);
   if (!ok) failures.push(name);
+};
+
+// The number this gate asserts is quoted in the README, and until now the only
+// way to get it was to count `ok` lines in a log by hand — which is how the
+// README came to claim 229 assertions for a compose gate printing 356 (OPEN-46).
+// So the gate states its own total, and when GATE_TOTALS_DIR is set (CI sets it
+// per job; scripts/ci-gates.sh all sets it for a local run) it writes it where
+// scripts/ci-gates.sh readme-counts can compare it with what the README claims.
+const recordTotal = () => {
+  const dir = process.env.GATE_TOTALS_DIR;
+  if (!dir) return;
+  try {
+    require('fs').mkdirSync(dir, { recursive: true });
+    require('fs').writeFileSync(`${dir}/scripts_console-check.cjs.txt`,
+      `scripts/console-check.cjs ${assertionsRun} ${failures.length}\n`);
+  } catch (e) {
+    console.error('  (could not record the gate total: ' + e.message + ')');
+  }
 };
 
 // WCAG relative luminance, so the assertion is a number and not an opinion.
@@ -68,6 +88,38 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   page.on('pageerror', (e) => jsProblems.push('pageerror: ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') jsProblems.push('console.error: ' + m.text()); });
 
+  // OPEN-37: nothing pinned the paths this page asks for. A wrong URL on a page
+  // never looks like a wrong URL — it looks like an empty table, or like the
+  // sentence "NOT READ" in a note, and the assertion that catches it quotes the
+  // page's prose instead of naming the call that failed. That is not a
+  // hypothetical here: withSrc's first version appended "&source=" to a bare
+  // path, the edge answered 404, and the page printed "unknown scope" for a
+  // request that never arrived. So the gate records the admin-api calls the page
+  // makes while it loads, with their status, and pins the set below.
+  const apiCalls = new Map();   // path+search -> how many times the page asked
+  const apiStatus = new Map();  // path+search -> the statuses it was answered
+  let recordingReads = false;
+  const apiPathOf = (url) => {
+    try {
+      const u = new URL(url);
+      return u.pathname.startsWith('/admin-api/') ? u.pathname + (u.search || '') : null;
+    } catch (e) { return null; }
+  };
+  page.on('request', (req) => {
+    if (!recordingReads) return;
+    const key = apiPathOf(req.url());
+    if (key) apiCalls.set(key, (apiCalls.get(key) || 0) + 1);
+  });
+  page.on('response', (res) => {
+    if (!recordingReads) return;
+    const key = apiPathOf(res.url());
+    if (!key) return;
+    const seen = apiStatus.get(key) || new Set();
+    seen.add(res.status());
+    apiStatus.set(key, seen);
+  });
+
+  recordingReads = true;
   await page.goto(`${EDGE}/admin`, { waitUntil: 'domcontentloaded' });
   await page.fill('#token', TOKEN);
   await page.click('#save');
@@ -105,7 +157,26 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   };
   const streakRows = await cells('#streaks tbody tr');
   const blockRows = await cells('#blocks tbody tr');
-  const obsRows = await page.$$eval('#obs tbody tr', (r) => r.length);
+  // OPEN-43: in an act run this read the table once and it was empty —
+  // `X-Total-Count: 0` where the same head a minute earlier had 11 rows. The
+  // rows are written by the coalesced observation writer (flush every 15 s, at
+  // most one durable write per source per 30 s), so an empty table is a normal
+  // instant in a run that is about to be correct, and a single read cannot tell
+  // that from "the observation pillar is not writing". The seed already waits
+  // 35 s for exactly this reason; the gate reading the table once undid it. So
+  // the table is waited for with a stated budget, and the wait is printed
+  // whether or not a row arrived — `waited 20000 ms, 0 rows` is a different
+  // sentence from `read 0 rows at the first look`, and it is the honest one.
+  let obsRows = 0;
+  const obsLoadStart = Date.now();
+  const OBS_LOAD_BUDGET_MS = 20000;
+  for (;;) {
+    obsRows = await page.$$eval('#obs tbody tr', (r) => r.length);
+    if (obsRows > 0) break;
+    if (Date.now() - obsLoadStart >= OBS_LOAD_BUDGET_MS) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  console.log(`  info the observation table was waited ${Date.now() - obsLoadStart} ms to hold a row`);
   const countryRows = await page.$$eval('#countries tbody tr', (r) => r.length);
   const html = await page.content();
   if (SCREENSHOT) await page.screenshot({ path: SCREENSHOT, fullPage: true });
@@ -302,6 +373,50 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       blockRows.some((r) => r[0] === SEED_MARKUP_BLOCK && /<svg onload=/.test(r[2] || '')),
       JSON.stringify(blockRows.map((r) => [r[0], r[2]])));
   }
+  // The load window is over: everything after this point is a write the gate
+  // itself performs, and those calls belong to the gate, not to the page.
+  recordingReads = false;
+  const READ_CALLS = [
+    '/admin-api/state',
+    '/admin-api/blocks?live=false',
+    '/admin-api/observations?limit=25',
+    '/admin-api/streaks',
+    '/admin-api/countries/summary',
+    '/admin-api/countries',
+    '/admin-api/allow?live=false&limit=500',
+    '/admin-api/rules?live=false&limit=500',
+    '/admin-api/rate?limit=25',
+    '/admin-api/rate-rules?live=false&limit=500',
+    '/admin-api/alerts?limit=25',
+    '/admin-api/geo',
+    '/admin-api/changes?limit=25',
+    '/admin-api/netblocks',
+  ];
+  const seenCalls = [...apiCalls.keys()].sort();
+  const missingCalls = READ_CALLS.filter((c) => !apiCalls.has(c));
+  const unexpectedCalls = seenCalls.filter((c) => !READ_CALLS.includes(c));
+  const notFound = [...apiStatus.entries()].filter(([, st]) => st.has(404)).map(([k]) => k);
+  console.log(`  info the page asked for ${seenCalls.length} distinct admin-api calls while loading: `
+    + JSON.stringify(seenCalls));
+  check('the page asks for every read its tables need, by the path the edge publishes',
+    missingCalls.length === 0,
+    `missing ${JSON.stringify(missingCalls)} of the ${READ_CALLS.length} the page issues`);
+  check('and it asks for nothing the edge does not publish',
+    unexpectedCalls.length === 0, `unexpected ${JSON.stringify(unexpectedCalls)}`);
+  // The query strings are part of the path the page depends on: `?live=false` is
+  // what makes an expired exemption row appear at all, and `?limit=25` is what
+  // the "newest N of M" note is measured against. A refresh that drops one is a
+  // different page wearing the same markup, so the pinned call list above is
+  // checked with its query string, not just its route.
+  check('the capped and liveness-filtered reads ask with their query string intact',
+    apiCalls.has('/admin-api/allow?live=false&limit=500')
+      && apiCalls.has('/admin-api/rules?live=false&limit=500')
+      && apiCalls.has('/admin-api/observations?limit=25')
+      && apiCalls.has('/admin-api/alerts?limit=25'),
+    JSON.stringify(seenCalls.filter((c) => c.indexOf('?') !== -1)));
+  check('no read the page issued was answered 404',
+    notFound.length === 0, `404 for ${JSON.stringify(notFound)}`);
+
   check('the page threw no javascript', jsProblems.length === 0, jsProblems.join(' | '));
 
   // The read side of the page is one thing; the write side is the part that can
@@ -1912,12 +2027,14 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
         await page.screenshot({ path: SCREENSHOT.replace(/(\.[a-z0-9]+)$/i, '.failure$1'), fullPage: true });
       } catch (e) { console.error('  (no failure screenshot: ' + e.message + ')'); }
     }
-    console.error(`console check: ${failures.length} assertion(s) failed`);
+    recordTotal();
+    console.error(`console check: ${assertionsRun} assertions, ${failures.length} failed`);
     await browser.close();
     process.exit(1);
   }
+  recordTotal();
   await browser.close();
-  console.log('console check: all assertions passed');
+  console.log(`console check: ${assertionsRun} assertions, 0 failed — all assertions passed`);
 })().catch(async (e) => {
   console.error('console check failed to run:', e.message);
   if (SCREENSHOT) {

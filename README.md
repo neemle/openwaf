@@ -1737,10 +1737,43 @@ honest line — were red before it, while the three that describe the consequenc
 nothing in storage) were already green. That is the whole point of the finding: the
 consequence was always observable and nothing on any surface pointed at it.
 
+The compose gate proves the guard that *reads* a stored row, not only the one
+that writes it. `RedirectTarget.IsSendable` runs on the write path and again on
+every request, and the read-side half had never been seen on the shipped image —
+because the API cannot be asked to store a target it refuses, and the row that
+half exists for arrives by another route: a restored backup, a hand edit, an
+import from a release that had no guard. So the gate writes a good target through
+the API, then rewrites the stored column underneath a running edge through the
+same sidecar, and asks what the edge sends once the snapshot rebuilds. A row
+holding `javascript:alert(1)` answers 301 to the policy's default target and
+never to the stored value; a row holding a CRLF-bearing target answers 301 rather
+than the 500 Kestrel used to produce, and injects nothing. Six assertions, and
+they are the first six ever run against the deployable rather than against the
+test host.
+
+It also tells a dead edge from a slow one. A curl `000` is the gate failing to
+reach the stack, and the log used to carry the number and nothing else: one Linux
+run read `000` at `geo off restores the country`, and "the edge hung" and "the
+edge died" were indistinguishable afterwards. Every `000` now samples the
+container the request was aimed at and prints what it reports, and the gate ends
+with a scene that makes the dead case happen on purpose — `compose stop edge`,
+one request, `exited/unhealthy` in the log beside the `000`, `compose start`, and
+the stack back to `running/healthy` answering 404. Five assertions.
+
+The README's own numbers became a gate. `scripts/ci-gates.sh readme-counts
+scripts/<gate>` compares the assertion count the README prints for a gate with the
+total that gate recorded in this run — each gate writes its total into
+`$GATE_TOTALS_DIR`, which the workflow sets per job and `all` sets for a local
+run. It exists because those numbers were copied by hand out of a log and they
+drifted: the first run of this check said the README claimed **229** assertions
+for `compose-smoke.sh` while that gate was printing **368**, a 139-assertion gap
+nothing could see. With no total recorded it exits 2 — "cannot verify" — rather
+than reporting a pass.
+
 The console gate starts the stack, seeds a source sitting at 2 of a threshold of
 3 and an operator block with a reason, four 502s from an address chosen for this
 run (`/boom`, see the alerting note above), drives `/admin` in a real Chromium,
-and asserts 164 things. The read side: it authenticated, listed the streak as
+and asserts 168 things. The read side: it authenticated, listed the streak as
 current-over-threshold rather than as a historical maximum, listed the operator
 block with its reason, listed observations and countries with bars that have
 real pixel widths, said how many recorded sources the observation table is only
@@ -1774,7 +1807,19 @@ inside any table body, and keep its own title — the path in an observation row
 is whatever an anonymous visitor asked for, and the only browser in this system
 holding the admin token is the one rendering it. Reducing `esc()` to the identity
 function makes this gate go red with 6 failures and the page title becomes
-`"XSS"`, which is the price of the invariant. Then the pass repeats at 375 px in dark
+`"XSS"`, which is the price of the invariant. Two reads in this gate are now
+waited for rather than sampled once. The observation table used to be read at one
+instant, and in an act run that instant was empty — `X-Total-Count: 0` where the
+same head a minute earlier had 11 rows — while the rows are written by the
+coalesced observation writer, so an empty table is a normal moment in a run that
+is about to be correct; the table is now polled with a stated budget and the wait
+is printed whether or not a row arrived. And the page's own request paths are
+pinned: the gate records the admin-api calls the page issues while it loads, with
+their statuses, and asserts the 14 it expects, no others, their query strings
+intact, and none answered 404. Four assertions, and the reason for them is that a
+wrong URL on a page never looks like a wrong URL — `withSrc`'s first version
+appended `&source=` to a bare path, the edge answered 404, and the page printed
+"unknown scope" for a request that never arrived. Then the pass repeats at 375 px in dark
 mode, where the document must not scroll sideways
 and the status line must clear WCAG AA (measured 11.85:1). It needs `playwright-core`
 (`PLAYWRIGHT_CORE=/path/to/it`) and exits 2 when that is missing — a gate that
@@ -2011,6 +2056,7 @@ the run number to read it at.
 | 2365 | `63cc575` | `lint` green, `image` **348/0**, `console` down to one failure, `source` still one race |
 | 2370 | `36d9338` | `lint`, `source` (378/378, 405/405, 256/0) and `image` (348/0) green; `console` printed `console check: all assertions passed` and the job went red on `actions/upload-artifact@v4` — not supported by this runner |
 | **2376** | `992a7b7` | **all four jobs green**: `lint` (actionlint 1.7.12, shellcheck 0.11.0), `source` (unit **378/378**, integration **405/405**, smoke **256/0**), `image` (`openwaf:ci` 258 MB, compose smoke **348/0**), `console` (**164 assertions, 0 failed**, screenshots 375,961 and 405,773 bytes named with their sha256 in the log) |
+| **2405** | `249e3f9` | **all four jobs green again**: `lint` now runs `./scripts/ci-gates.sh lint` — one definition, two callers — and prints actionlint 1.7.12 and shellcheck 0.11.0; `source` unit **378/378**, integration **405/405**, smoke **256/0**; `image` `openwaf:ci` 258 MB and compose smoke **356/0** (348 plus the eight assertions OPEN-45 and OPEN-49 asked for); `console` **164 assertions, 0 failed**, screenshots 375,596 and 405,547 bytes named with their sha256 |
 
 The ten red assertions 2361 reported across `image` and `console` were one
 cause, and it was in the workflow rather than in the product: the two "put the
@@ -2145,8 +2191,8 @@ dotnet/
   OpenWaf.Tests.Unit/      378 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
   OpenWaf.Tests.Integration/  405 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           256 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     229 assertions against the built image (compose + nginx)
-scripts/console-check.cjs    164 assertions against the page, in a real Chromium
+scripts/compose-smoke.sh     368 assertions against the built image (compose + nginx)
+scripts/console-check.cjs    168 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
 .github/workflows/geo-freshness.yml  the same check on a schedule

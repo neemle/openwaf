@@ -85,7 +85,41 @@ streaks_info() {
     "$(printf '%s' "$STREAKS_JSON" | jval trackedSources)" \
     "$(printf '%s' "$STREAKS_JSON" | jval standingStreaks)"
 }
-code()  { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+# OPEN-39: curl's 000 is not an answer from the edge, it is the gate failing to
+# reach it — and the gate used to print it as if it were a product answer.
+# Measured on Linux: `geo off restores the country` read 000 once and the log
+# said nothing about whether the container had died or was merely slow. Those are
+# different news and they lead to different fixes, so every 000 now samples the
+# container the request was aimed at and prints what it found. On stderr, so the
+# diagnosis cannot leak into the value an assertion is comparing.
+DEAD_LOG=$(mktemp "${TMPDIR:-/tmp}/openwaf-dead-codes.XXXXXX")
+edge_state() {
+  local cid
+  # -a, not the default: `compose ps` hides a stopped service, and "the container
+  # is not in the listing" is the wrong thing to print about an edge that exists
+  # and has exited — naming that difference is the whole reason this helper
+  # exists (OPEN-39).
+  cid=$(docker compose ps -aq edge 2>/dev/null)
+  if [ -z "$cid" ]; then printf 'no-container'; return; fi
+  printf '%s/%s' \
+    "$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null)" \
+    "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$cid" 2>/dev/null)"
+}
+code() {
+  local http_code
+  http_code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$@")
+  if [ "$http_code" = 000 ]; then
+    # A file, not a shell variable: every caller reaches this through
+    # `$(code …)`, which is a subshell, so a counter incremented here is gone
+    # before the assertion that wants to read it. Measured in the first run of
+    # this scene: the diagnosis printed, the count stayed zero, and the count's
+    # assertion went red on the line directly under the proof it worked.
+    printf '000\t%s\n' "$*" >> "$DEAD_LOG"
+    printf '  info curl answered 000 for %s; the edge container reports %s\n' "$*" "$(edge_state)" >&2
+  fi
+  printf '%s' "$http_code"
+}
+dead_codes() { wc -l < "$DEAD_LOG" | tr -d ' '; }
 hdr()   { curl -s -m 10 -D - -o /dev/null "$@" | tr -d '\r'; }
 xff()   { printf 'X-Forwarded-For: %s' "$1"; }
 # One scalar field out of a JSON object, for the endpoints that answer with an
@@ -124,6 +158,7 @@ cleanup() {
     -d '{"mode":"Enforce","geo":"Off","streakThreshold":10,"trustProxyHeaders":false}' "$EDGE/admin-api/policy" >/dev/null
   admin -X DELETE "$EDGE/admin-api/blocks?source=engine" >/dev/null
   [ "${KEEP_UP:-0}" = 1 ] || docker compose down >/dev/null 2>&1
+  rm -f "$DEAD_LOG"
 }
 trap cleanup EXIT
 
@@ -2104,6 +2139,112 @@ check 'the shipped read-only token previews, no token does not' '200 401' \
 $(code "$EDGE/admin-api/impact?match=$IMP_NET_Q")"
 
 
+echo '- a redirect target that arrived by a route the API refuses is still never sent'
+# OPEN-40. The write-side guard is proven above. The read-side guard — the one
+# that re-checks RedirectTarget.IsSendable on every request, in
+# DecisionEngine.BlockResponse — had never been shown on the shipped image,
+# because the API cannot be asked to store a target it refuses, and no other
+# route writes one. The row that guard exists for is a row that got there another
+# way: a restored backup, a hand edit, an import from a release that had no
+# guard. So the gate writes a good row through the API, rewrites the stored
+# column underneath a running edge, and asks what the edge sends now.
+BADRED_SRC=203.0.113.248
+BADRED_NET_SRC=203.0.113.249
+for S in $BADRED_SRC $BADRED_NET_SRC; do
+  admin -X POST -H 'Content-Type: application/json' \
+    -d "{\"ip\":\"$S\",\"reason\":\"good target\",\"redirectTo\":\"https://honeypot.example.org/good\"}" \
+    "$EDGE/admin-api/blocks" >/dev/null
+done
+check 'a sendable target is sent while it is sendable' 'https://honeypot.example.org/good' \
+  "$(hdr -H "$(xff "$BADRED_SRC")" "$EDGE/any/path" | sed -n 's/^[Ll]ocation: //p')"
+EDGE_CID=$(docker compose ps -q edge)
+# The column is looked up in the schema rather than typed here: this scene is
+# about the value, and a scene that goes red because a column was renamed stops
+# proving anything about the guard.
+sidecar <<PYSQL
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+cols = [r[1] for r in c.execute("PRAGMA table_info(block_entries)")]
+col = next(n for n in cols if n.lower() == "redirectto")
+for src, val in (("$BADRED_SRC", "javascript:alert(1)"),
+                 ("$BADRED_NET_SRC", "http://x.invalid/\\r\\nX-Injected: 1")):
+    n = c.execute("UPDATE block_entries SET %s = ? WHERE SourceKey = ?" % col, (val, src)).rowcount
+    print("  info rewrote %s stored row(s) for %s to %r" % (n, src, val))
+PYSQL
+# The guard reads the snapshot, and the snapshot is rebuilt on the TTL, so the
+# rewritten row has to be allowed to arrive before it can be judged.
+BADRED_CODE=''
+BADRED_LOC=''
+for _ in $(seq 1 14); do
+  BADRED_HDR=$(hdr -H "$(xff "$BADRED_SRC")" "$EDGE/any/path")
+  BADRED_CODE=$(printf '%s' "$BADRED_HDR" | sed -n 's|^HTTP/[0-9.]* \([0-9]\{3\}\).*|\1|p')
+  BADRED_LOC=$(printf '%s' "$BADRED_HDR" | sed -n 's/^[Ll]ocation: //p')
+  [ "$BADRED_LOC" != "https://honeypot.example.org/good" ] && break
+  sleep 3
+done
+printf '  info with a javascript: target in the stored row: %s, Location %s\n' \
+  "${BADRED_CODE:-none}" "${BADRED_LOC:-none}"
+# Not inside $( ): a case pattern ending in `*)` closes an enclosing command
+# substitution, so the first version of this assertion compared the literal text
+# `echo no ;; *) echo yes ;; esac)` and went red about a Location that was fine.
+# The same trap this file already names for the CRLF refusal above it.
+BADRED_LEAKS=no
+case "$BADRED_LOC" in
+  *javascript:*) BADRED_LEAKS=yes ;;
+esac
+check 'the stored javascript: target is never sent as a Location' 'no' "$BADRED_LEAKS"
+check 'and the request is still a block, not a server error' '301' "$BADRED_CODE"
+check 'and it falls back to the policy default target' 'https://www.iana.org/help/example-domains' \
+  "$BADRED_LOC"
+BADRED2_HDR=$(hdr -H "$(xff "$BADRED_NET_SRC")" "$EDGE/any/path")
+BADRED2_CODE=$(printf '%s' "$BADRED2_HDR" | sed -n 's|^HTTP/[0-9.]* \([0-9]\{3\}\).*|\1|p')
+printf '  info with a CRLF-bearing target in the stored row: %s\n' "${BADRED2_CODE:-none}"
+check 'a stored CRLF target does not turn the block into a 500' '301' "$BADRED2_CODE"
+check 'and it injects no header on the way out' 'yes' \
+  "$(printf '%s' "$BADRED2_HDR" | grep -qi 'X-Injected' && echo no || echo yes)"
+for S in $BADRED_SRC $BADRED_NET_SRC; do
+  admin -X DELETE "$EDGE/admin-api/blocks?source=operator&key=$S" >/dev/null
+done
+check 'the scene leaves no block behind' '404 404' \
+  "$(code -H "$(xff "$BADRED_SRC")" "$EDGE/any/path") $(code -H "$(xff "$BADRED_NET_SRC")" "$EDGE/any/path")"
+
+echo '- the gate tells a dead edge from a slow one'
+# OPEN-39. A 000 from curl is the gate failing to reach the edge, and until now
+# the log carried the number and nothing else, so "the edge hung" and "the edge
+# died" produced the same red line. The helper now samples the container with
+# every 000; this proves the distinction end to end by making the dead case
+# happen on purpose, which is the only way to show the diagnosis names it.
+DEAD_CODES_BEFORE=$(dead_codes)
+docker compose stop edge >/dev/null 2>&1
+DEAD_CODE=$(code "$EDGE/any/path")
+DEAD_STATE=$(edge_state)
+printf '  info with the container stopped: curl answered %s and the container reports %s\n' \
+  "$DEAD_CODE" "$DEAD_STATE"
+check 'a stopped edge answers no http code at all' '000' "$DEAD_CODE"
+check 'and the gate names the container state that goes with it' 'exited' \
+  "$(printf '%s' "$DEAD_STATE" | cut -d/ -f1)"
+check 'and the 000 was counted as an unreachable answer' 'yes' \
+  "$([ "$(dead_codes)" -gt "$DEAD_CODES_BEFORE" ] && echo yes || echo no)"
+docker compose start edge >/dev/null 2>&1
+ALIVE_STATE='none'
+for _ in $(seq 1 90); do
+  ALIVE_STATE=$(edge_state)
+  [ "$ALIVE_STATE" = "running/healthy" ] && break
+  sleep 1
+done
+printf '  info the container came back as %s\n' "$ALIVE_STATE"
+check 'the edge is running and healthy again' 'running/healthy' "$ALIVE_STATE"
+check 'and the stack answers the upstream again' '404' "$(code "$EDGE/no-such-page")"
+
+echo
+# The total is printed for the reader, and written where
+# scripts/ci-gates.sh readme-counts can compare it with the number the README
+# claims for this gate (OPEN-46: the README said 229 while this file was
+# printing 356, and nothing anywhere could tell).
+if [ -n "${GATE_TOTALS_DIR:-}" ]; then
+  mkdir -p "$GATE_TOTALS_DIR"
+  printf 'scripts/compose-smoke.sh %d %d\n' "$PASS" "$FAIL" > "$GATE_TOTALS_DIR/scripts_compose-smoke.sh.txt"
+fi
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

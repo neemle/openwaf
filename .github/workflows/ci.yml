@@ -78,6 +78,10 @@ env:
   # The compose smoke test needs a token to exercise the admin API. It is not a
   # secret: it is a throwaway value for a stack that exists only inside the job.
   OPENWAF_ADMIN_TOKEN: ci-only-throwaway
+  # Where each gate writes the number of assertions it actually ran, so the step
+  # after it can compare that with the number the README claims (OPEN-46). Per
+  # job, not shared: each job runs its own gate and verifies its own number.
+  GATE_TOTALS_DIR: /tmp/openwaf-gate-totals
 
 jobs:
   lint:
@@ -134,6 +138,12 @@ jobs:
 
       - name: Smoke — a running edge and a real upstream, curl assertions
         run: ./scripts/ci-gates.sh smoke
+
+      # The README quotes an assertion count per gate. It used to be copied by
+      # hand out of a log and it drifted (OPEN-46: 229 claimed against 356
+      # printed). This step makes the README pay for the number it prints.
+      - name: README assertion counts match what the gate ran
+        run: ./scripts/ci-gates.sh readme-counts scripts/smoke.sh
 
   image:
     name: build the image and smoke it
@@ -246,6 +256,9 @@ jobs:
           EDGE_PORT: "8080"
           EDGE: http://${{ env.OPENWAF_EDGE_HOST }}:8080
         run: ./scripts/ci-gates.sh compose-smoke
+
+      - name: README assertion counts match what the gate ran
+        run: ./scripts/ci-gates.sh readme-counts scripts/compose-smoke.sh
 
   # The console is a page, and a page fails in ways curl cannot see: a typo in
   # the inline script, a fetch that 401s, a table that renders nothing while the
@@ -383,6 +396,9 @@ jobs:
           EDGE_PORT: "8090"
           EDGE: http://${{ env.OPENWAF_EDGE_HOST }}:8090
         run: ./scripts/ci-gates.sh console
+
+      - name: README assertion counts match what the gate ran
+        run: ./scripts/ci-gates.sh readme-counts scripts/console-check.cjs
 
       # Not an artifact upload, and that is a measurement rather than a
       # preference. Run 2370 (head 36d9338) drove the page through every

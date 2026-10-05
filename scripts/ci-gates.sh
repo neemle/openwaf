@@ -6,6 +6,9 @@
 #
 #   scripts/ci-gates.sh restore|build|unit|integration|smoke|image|compose-smoke|all
 #   scripts/ci-gates.sh console   (needs a real Chromium; not part of `all`)
+#   scripts/ci-gates.sh readme-counts scripts/<gate>   (compares the README's
+#                                  assertion count with what that gate printed
+#                                  in this run; needs GATE_TOTALS_DIR)
 #   scripts/ci-gates.sh lint      (the workflow and shell lint CI runs. Not in
 #                                  `all` for the console gate's reason: a machine
 #                                  that has neither the pinned tools nor a
@@ -134,6 +137,54 @@ lint() {
   fi
 }
 
+# The README names an assertion count per gate. Those numbers were copied by
+# hand out of a log, and they drift: OPEN-46 measured the README claiming
+# scripts/compose-smoke.sh had 229 assertions while that gate was printing 356.
+# A number nobody checks is not a measurement, so this gate compares what the
+# README claims with what the gate recorded in this run. Each gate writes its own
+# total into $GATE_TOTALS_DIR when that variable is set — CI sets it once per
+# job, `all` sets it for a local run. With nothing to compare this gate exits 2
+# ("cannot verify"), because a check that reports a pass because it had no input
+# is the defect this is about.
+readme_counts() {
+  local gate="${1:-}"
+  banner "readme-counts $gate"
+  if [ -z "$gate" ]; then
+    printf 'usage: %s readme-counts scripts/<gate>\n' "$0" >&2
+    return 2
+  fi
+  if [ ! -f README.md ]; then
+    printf 'no README.md to read: cannot verify (exit 2), not a pass\n' >&2
+    return 2
+  fi
+  local claimed
+  claimed=$(awk -v g="$gate" '$1==g && $3=="assertions" { print $2; exit }' README.md)
+  if [ -z "$claimed" ]; then
+    printf 'README.md names no assertion count for %s: nothing to verify (exit 2)\n' "$gate" >&2
+    return 2
+  fi
+  if [ -z "${GATE_TOTALS_DIR:-}" ]; then
+    printf 'GATE_TOTALS_DIR is not set, so %s recorded no total this run: cannot verify (exit 2)\n' "$gate" >&2
+    return 2
+  fi
+  local measured_name
+  measured_name=$(printf '%s' "$gate" | tr '/' '_')
+  local measured_file="$GATE_TOTALS_DIR/$measured_name.txt"
+  if [ ! -f "$measured_file" ]; then
+    printf '%s did not record a total in %s: cannot verify (exit 2)\n' "$gate" "$GATE_TOTALS_DIR" >&2
+    return 2
+  fi
+  local measured failed
+  read -r _ measured failed < "$measured_file"
+  printf 'README claims %s assertions for %s; the gate printed %s (%s failed)\n' \
+    "$claimed" "$gate" "$measured" "$failed"
+  if [ "$claimed" != "$measured" ]; then
+    printf 'the README is stale by %s assertions. Either the gate changed and the README did not, or the README was never measured.\n' \
+      "$((measured - claimed))" >&2
+    return 1
+  fi
+}
+
 case "${1:-all}" in
   restore)       restore ;;
   build)         build ;;
@@ -144,8 +195,18 @@ case "${1:-all}" in
   compose-smoke) compose_smoke ;;
   console)       console ;;
   lint)          lint ;;
+  readme-counts) readme_counts "${2:-}" ;;
   all)
+    # Set here rather than requiring the caller: the totals only mean something
+    # if the gates that produced them and the check that reads them ran in the
+    # same invocation.
+    export GATE_TOTALS_DIR="${GATE_TOTALS_DIR:-$(mktemp -d)}"
     restore; build; unit; integration; smoke; image; compose_smoke
+    # The two gates `all` actually ran. console is not among them, so its README
+    # number is verified by the console job (or by an operator who ran it and
+    # then calls readme-counts with the same GATE_TOTALS_DIR).
+    readme_counts scripts/smoke.sh
+    readme_counts scripts/compose-smoke.sh
     printf '\nall gates passed\n'
     printf 'NOT included above: console (needs a real Chromium; exits 2 without one),\n'
     printf 'and lint (needs actionlint and shellcheck; exits 2 without them).\n'
@@ -153,7 +214,7 @@ case "${1:-all}" in
     printf 'If a workflow or script changed, run: %s lint\n' "$0"
     ;;
   *)
-    printf 'usage: %s restore|build|unit|integration|smoke|image|compose-smoke|console|lint|all\n' "$0" >&2
+    printf 'usage: %s restore|build|unit|integration|smoke|image|compose-smoke|console|lint|readme-counts|all\n' "$0" >&2
     exit 2
     ;;
 esac
