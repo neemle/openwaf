@@ -112,7 +112,19 @@ cleanup() {
 trap cleanup EXIT
 
 echo '- starting the stack'
-docker compose up -d --build >/dev/null 2>&1 || { echo "compose up failed"; exit 1; }
+# What compose said has to reach the log. `compose up failed` with the output
+# thrown away is the gate going blind at the one moment that decides whether the
+# rest of the run means anything — the same complaint OPEN-39 records about a
+# later assertion. Measured: on the Gitea runner this step failed after 5s and
+# the job log carried the words `compose up failed` and nothing else.
+UP_LOG=$(mktemp "${TMPDIR:-/tmp}/openwaf-compose-up.XXXXXX")
+if ! docker compose up -d --build >"$UP_LOG" 2>&1; then
+  echo 'compose up failed — what compose said:'
+  cat "$UP_LOG"
+  exit 1
+fi
+rm -f "$UP_LOG"
+
 for _ in $(seq 1 120); do curl -fsS "$EDGE/healthz" >/dev/null 2>&1 && break; sleep 0.5; done
 
 CID=$(docker compose ps -q edge)

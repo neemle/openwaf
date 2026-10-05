@@ -171,8 +171,10 @@ jobs:
       # the docker CLI. Measured, not guessed: the first real run of this file
       # (Gitea Actions run 2316, head 6f92d37) died here with
       # `./scripts/ci-gates.sh: line 44: docker: command not found`, exit 127.
-      # /var/run/docker.sock is mounted from the host, so the CLI and the compose
-      # v2 plugin are all that is missing — the same install the neemle-landing
+      # /var/run/docker.sock is mounted from the host, so what is missing is the
+      # client side: the CLI, the compose v2 plugin, and buildx — `docker compose
+      # up --build` reaches the daemon through buildx, so the compose plugin alone
+      # does not bring this stack up. The same install the neemle-landing
       # pipeline on this instance uses. Pinned to the Debian bookworm docker.com
       # repo so the version does not drift with the image.
       - name: Install Docker CLI + compose plugin
@@ -191,7 +193,7 @@ jobs:
             echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" \
               > /etc/apt/sources.list.d/docker.list
             apt-get update -qq
-            apt-get install -qq -y docker-ce-cli docker-compose-plugin >/dev/null
+            apt-get install -qq -y docker-ce-cli docker-compose-plugin docker-buildx-plugin >/dev/null
           fi
           # compose-smoke.sh calls `docker compose`, and every command in it
           # talks to the host daemon over the mounted socket. A missing socket is
@@ -199,6 +201,7 @@ jobs:
           # three steps later as a broken product.
           docker --version
           docker compose version
+          docker buildx version
           [ -S /var/run/docker.sock ] || { echo "no /var/run/docker.sock on this runner"; exit 1; }
           docker info --format 'daemon {{.ServerVersion}} on {{.OperatingSystem}}'
 
@@ -253,8 +256,10 @@ jobs:
       # the docker CLI. Measured, not guessed: the first real run of this file
       # (Gitea Actions run 2316, head 6f92d37) died here with
       # `./scripts/ci-gates.sh: line 44: docker: command not found`, exit 127.
-      # /var/run/docker.sock is mounted from the host, so the CLI and the compose
-      # v2 plugin are all that is missing — the same install the neemle-landing
+      # /var/run/docker.sock is mounted from the host, so what is missing is the
+      # client side: the CLI, the compose v2 plugin, and buildx — `docker compose
+      # up --build` reaches the daemon through buildx, so the compose plugin alone
+      # does not bring this stack up. The same install the neemle-landing
       # pipeline on this instance uses. Pinned to the Debian bookworm docker.com
       # repo so the version does not drift with the image.
       - name: Install Docker CLI + compose plugin
@@ -273,7 +278,7 @@ jobs:
             echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" \
               > /etc/apt/sources.list.d/docker.list
             apt-get update -qq
-            apt-get install -qq -y docker-ce-cli docker-compose-plugin >/dev/null
+            apt-get install -qq -y docker-ce-cli docker-compose-plugin docker-buildx-plugin >/dev/null
           fi
           # compose-smoke.sh calls `docker compose`, and every command in it
           # talks to the host daemon over the mounted socket. A missing socket is
@@ -281,6 +286,7 @@ jobs:
           # three steps later as a broken product.
           docker --version
           docker compose version
+          docker buildx version
           [ -S /var/run/docker.sock ] || { echo "no /var/run/docker.sock on this runner"; exit 1; }
           docker info --format 'daemon {{.ServerVersion}} on {{.OperatingSystem}}'
 
