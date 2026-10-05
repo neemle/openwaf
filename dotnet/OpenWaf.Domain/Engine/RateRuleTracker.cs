@@ -133,6 +133,39 @@ public sealed class RateRuleTracker
         }
     }
 
+    /// <summary>Every rule this source currently has a running window on, without
+    /// moving a single counter. The source dossier (OPEN-70) needs it because it
+    /// answers "what does this edge know about this address" without being handed
+    /// a path: <see cref="Peek"/> is aimed at one rule and the preview's path
+    /// matcher is aimed at one path, and a dossier that had neither would have to
+    /// say "no path budgets" for a source that is three requests from a 429.
+    ///
+    /// Live windows only, for the same reason the preview lists only live ones: a
+    /// window that has already run out restarts at zero, and "2 of 20" read off a
+    /// dead window is a different claim from "2 of 20". The rule's limit is not
+    /// here — the caller holds the rule and its own limit, and a limit copied into
+    /// this row is a second number that can disagree with the first.</summary>
+    public IReadOnlyList<RuleWindowObservation> WindowsFor(string sourceKey, DateTimeOffset now)
+    {
+        if (string.IsNullOrEmpty(sourceKey)) return [];
+        lock (_gate)
+        {
+            List<RuleWindowObservation>? rows = null;
+            foreach (var s in _states.Values)
+            {
+                if (!string.Equals(s.SourceKey, sourceKey, StringComparison.Ordinal)) continue;
+                var end = s.WindowStart + s.WindowLength;
+                if (now >= end) continue;
+                rows ??= [];
+                rows.Add(new RuleWindowObservation(
+                    s.Rule, s.Count, s.WindowStart, end, (int)s.WindowLength.TotalSeconds));
+            }
+            if (rows is null) return [];
+            rows.Sort((a, b) => a.RuleId.CompareTo(b.RuleId));
+            return rows;
+        }
+    }
+
     /// <summary>How many sources this rule is holding a window for, live or not —
     /// the number that says whether the rule is counting anything at all.</summary>
     public int TrackedCount(long ruleId)
@@ -234,3 +267,12 @@ public sealed record RuleRateObservation(
     DateTimeOffset WindowStart,
     DateTimeOffset WindowEnd,
     bool BreachStarted);
+
+/// <summary>One running window this source holds on one rule, as counted by this
+/// process. No limit and no over-budget flag: the caller has the rule.</summary>
+public sealed record RuleWindowObservation(
+    long RuleId,
+    int Count,
+    DateTimeOffset WindowStart,
+    DateTimeOffset WindowEnd,
+    int WindowSeconds);

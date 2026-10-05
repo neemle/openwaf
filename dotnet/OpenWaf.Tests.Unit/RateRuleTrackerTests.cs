@@ -156,6 +156,71 @@ public sealed class RateRuleTrackerTests
         Assert.Equal((0, 0), tracker.LiveCounts(1, 2, T0.AddSeconds(120)));
     }
 
+    // The dossier (OPEN-70) asks "which path budgets is this source already
+    // inside" without naming a path, because the operator is asking about the
+    // source, not about a request.
+    [Fact]
+    public void One_source_can_be_asked_which_budgets_are_counting_it()
+    {
+        var tracker = new RateRuleTracker();
+        var login = Rule(1, "/login*", 2);
+        var api = Rule(7, "/api/*", 5, windowSeconds: 120);
+        var other = Rule(9, "/other*", 5);
+
+        tracker.Record(login, "203.0.113.1", T0);
+        tracker.Record(login, "203.0.113.1", T0.AddSeconds(1));
+        tracker.Record(api, "203.0.113.1", T0.AddSeconds(2));
+        tracker.Record(login, "someone-else", T0);
+        tracker.Record(other, "someone-else", T0);
+
+        var rows = tracker.WindowsFor("203.0.113.1", T0.AddSeconds(3));
+        // Only this source's windows, ordered by rule id so two calls answer in
+        // the same order, and the window length travels with the row.
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(1L, rows[0].RuleId);
+        Assert.Equal(2, rows[0].Count);
+        Assert.Equal(T0.AddSeconds(60), rows[0].WindowEnd);
+        Assert.Equal(60, rows[0].WindowSeconds);
+        Assert.Equal(7L, rows[1].RuleId);
+        Assert.Equal(1, rows[1].Count);
+        Assert.Equal(120, rows[1].WindowSeconds);
+    }
+
+    [Fact]
+    public void A_window_that_has_run_out_is_not_a_budget_this_source_is_inside()
+    {
+        var tracker = new RateRuleTracker();
+        var rule = Rule(1, "/login*", 5);
+
+        tracker.Record(rule, "203.0.113.1", T0);
+        Assert.Single(tracker.WindowsFor("203.0.113.1", T0.AddSeconds(59)));
+        // "0 of 5" from a dead window is a different claim from "nothing yet", and
+        // the dossier has to be able to tell them apart — so it reports neither.
+        Assert.Empty(tracker.WindowsFor("203.0.113.1", T0.AddSeconds(61)));
+        // A source nobody ever counted answers with nothing, not with a row at
+        // zero, and an empty key never reaches into the map at all.
+        Assert.Empty(tracker.WindowsFor("never-seen", T0));
+        Assert.Empty(tracker.WindowsFor("", T0));
+    }
+
+    [Fact]
+    public void Asking_which_budgets_are_counting_a_source_spends_none_of_them()
+    {
+        var tracker = new RateRuleTracker();
+        var rule = Rule(1, "/login*", 2);
+
+        tracker.Record(rule, "203.0.113.1", T0);
+        tracker.Record(rule, "203.0.113.1", T0.AddSeconds(1));
+        tracker.WindowsFor("203.0.113.1", T0.AddSeconds(2));
+        tracker.WindowsFor("203.0.113.1", T0.AddSeconds(2));
+
+        // The dossier's whole rule: a page that answers by counting its own
+        // question would refuse the next real request because somebody looked.
+        var next = tracker.Record(rule, "203.0.113.1", T0.AddSeconds(3));
+        Assert.Equal(3, next.Count);
+        Assert.Equal(T0, next.WindowStart);
+    }
+
     [Fact]
     public void An_unidentifiable_source_is_not_counted()
     {

@@ -419,6 +419,11 @@ GET    /admin-api/state             snapshot age, tracked sources, counts, push 
 GET    /admin-api/decide?ip=&path=&country=   what the edge WOULD answer that request,
                                     which pillar said so, and what the volume
                                     counters say about that source right now
+GET    /admin-api/source?ip=&path=  everything this edge knows about one address:
+                                    the exemption, the operator's block (its own
+                                    or a range that covers it), the engine's ban,
+                                    the standing streak, the budgets counting it,
+                                    its alerts and the netblocks that would cover it
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -880,6 +885,81 @@ guard every admin endpoint runs), and an `ip` that is not a full address is a 40
 naming the value. `IPAddress.TryParse` alone would accept `203.0.113` as
 `203.0.113.0`, which is exactly the typo that would otherwise be answered `pass`.
 
+### One address, one answer
+
+`GET /admin-api/source?ip=<address>[&path=<path>]` answers what this edge knows
+about one source in one call. Every other surface here is a table with a filter
+on it, so investigating one address meant opening six — blocks, allow, streaks,
+observations, alerts, the dry run — and holding the join in one's head. The join
+is where the mistakes are, and each of them is a wrong answer about a real
+visitor:
+
+* a v6 address looked up in its full form, when the ban is filed on the `/64` the
+  key rule groups it into — the lookup answers "nothing known";
+* a CIDR ban looked up by equality, which never finds it, because a range is a
+  containment claim and not a key;
+* an exemption that expired last week read as a live one, or as absent;
+* a streak counted in one process read as the deployment's.
+
+So the dossier asks the same objects the request path asks and never a second
+copy of their logic: containment through `NetworkMatch` and `NetworkBanIndex`,
+the identity through `SourceKey`, the verdict through `DecisionEngine`.
+
+```
+GET /admin-api/source?ip=203.0.113.21
+{ "ip": "203.0.113.21", "sourceKey": "203.0.113.21",
+  "keyRule": { "ipv4PrefixLength": 32, "ipv6PrefixLength": 64 },
+  "verdict": "block_operator",
+  "answer": "the operator's range ban 203.0.113.16/28 covers this address and never expires",
+  "geo": { "country": "NL", "source": "geo-database", "rule": null, "mode": "DenyList", "wouldDeny": false },
+  "allow": null,
+  "operatorBlock": { "sourceKey": "203.0.113.21", "cameFromRange": true,
+                     "match": "203.0.113.16/28", "reason": "netblock scanning",
+                     "expiresAt": null, "live": true, "scope": "database" },
+  "engineBan": null,
+  "streak": { "scope": "this-process", "consecutiveRefusals": 2, "threshold": 10,
+              "maxConsecutiveEver": 7, "totalRefusalsEver": 41, "durableScope": "database" },
+  "volume": { "mode": "Enforce", "scope": "this-process",
+              "edgeBudget": { "count": 6, "limitPerWindow": 100, "secondsLeft": 41, "overBudget": false },
+              "pathBudgets": [ { "id": 3, "pattern": "/login*", "limitPerWindow": 5,
+                                 "count": 4, "overBudget": false, "secondsLeft": 12 } ] },
+  "alerts": [ … ], "netblockOffers": [ { "match": "203.0.113.16/28", "bans": 7 } ],
+  "wouldAnswer": null,
+  "scope": { "database": [ "allow", "operatorBlock", "engineBan", "alerts", "observations", "netblockOffers" ],
+             "thisProcess": [ "streak (unless sharedStreaks)", "volume counters" ] } }
+```
+
+Three rulings hold it together.
+
+**Containment, not equality.** `cameFromRange: true` and the `match` that covered
+the address are reported, because the address itself is not on the operator's
+list and a listing that only shows rows keyed on it would say so. The same
+`NetworkBanIndex` the wire matches with answers the question, longest prefix
+first, so the most specific claim about that address is the one that speaks.
+
+**The key, not the address.** `sourceKey` and the prefix lengths that produced it
+travel in the answer, so a v6 `sourceKey` is not mistaken for a typo. Bans,
+streaks and budgets are filed under the key; the allowlist and the range bans are
+matched against the address itself — which is why the answer separates them.
+
+**`none` and "not visible here" are different words.** A live engine ban under
+`Observe` mode is reported with `applies: false` and a verdict of `none`, because
+the ban is real and enforces nothing. An expired row is reported with
+`live: false` rather than as absent: "this address used to be exempt" is a fact
+an operator acts on, and `null` would say it never was.
+
+With `path=` the answer carries `wouldAnswer`, the dry run's verdict for that
+named request, so the parts and the verdict cannot disagree. Without it,
+`answerScope` names the two pillars that need a path instead of leaving them
+unmentioned.
+
+Nothing is written and nothing is spent — the dry run's rule applied to the whole
+dossier. `pathBudgets` comes from a new `RateRuleTracker.WindowsFor` read, so the
+budgets a source is already inside are listed without asking for a path, and N
+dossiers leave every counter where it was. `ip` is required and must be a full
+address: a typo is a 400 naming the value, never a `none`. The read-only token
+can ask it.
+
 ### The numbers leave the edge in Prometheus format
 
 `GET /metrics` answers the counters `/admin-api/state` shows a human, in the
@@ -1192,7 +1272,15 @@ operator who wrote no budgets, which is the difference between a migration to
 apply and a decision not to make. The page also asks the dry run
 directly (OPEN-69): an address and a path, and the answer prints the verdict, the
 path rule that spoke if one did, the edge-wide window with the seconds left in it,
-and one line per path budget whose pattern matches the asked path. The volume line
+and one line per path budget whose pattern matches the asked path.
+Beside it sits the dossier (OPEN-70): one address in, and the page prints the key
+that address is filed under, the verdict, the exemption or block behind it —
+naming the range when the row is a range and not the address — the engine's ban
+and whether this mode enforces it, the streak standing in this edge against the
+threshold with the worst run the database remembers, the path budgets already
+counting it, and its alerts. A read like the dry run above it, and the gate
+asserts that asking three of them leaves the operator's table holding exactly the
+two rows the page wrote. The volume line
 is the part that makes the button safe to press on a live site — it is read off the
 counters, and the gate asserts that asking leaves those counters where they were. The line under it
 says which of the two answers an empty table is — "off, nothing is being
@@ -1390,11 +1478,13 @@ have not, so the two sets of numbers are labelled separately rather than merged
 into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
 alert-push queue, the config transfer, the second token, the startup refusals, the change
 log and that log on the console, the operator's ranges, the netblock watch and
-the per-path request budgets and the volume answer of the dry run:
-build 0 warnings / 0 errors, unit **371/371**, integration **345/345 in 43 s**,
-console **122 assertions, 0 failed**, smoke **passed 182, failed 0**, and compose **304 passed,
-0 failed** against the built image at 262 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
-started from the repository root, where there is no `appsettings.json`, so it
+the per-path request budgets, the volume answer of the dry run and one address
+answered in one call:
+build 0 warnings / 0 errors, unit **374/374**, integration **356/356 in 39 s**,
+console **126 assertions, 0 failed**, smoke **passed 192, failed 0**, and compose **311 passed,
+0 failed** against the built image at 262 MB, 0 containers left behind. The console run is the one that earned its keep: the dossier scene waited for "an answer is in the box", which the previous answer still sitting there satisfies, so every assertion after the first read the address asked one click earlier — three failures that named it exactly, and a scene that now empties the box and waits for the address it asked by name. The smoke story from the
+previous cycle is kept here because the numbers are read next to it: the edge used
+to be started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
 middleware pipeline without being handled by application code" for every request,
 and answered 404 for a path the upstream was serving with 200 — the gate had been

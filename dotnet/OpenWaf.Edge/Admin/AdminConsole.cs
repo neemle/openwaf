@@ -154,6 +154,13 @@ internal static class AdminConsole
 </div>
 <div id="askanswer" class="muted"></div>
 
+<h2>One address, one answer</h2>
+<div class="bar">
+  <input id="dossierIp" placeholder="address" autocomplete="off" size="18">
+  <button id="askSource">what does this edge know about it?</button>
+</div>
+<div id="dossieranswer" class="muted"></div>
+
 <h2>Sources the edge is watching</h2>
 <div class="bar">
   <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
@@ -844,6 +851,73 @@ el('askDecide').onclick = async () => {
   // keyboard, and an answer page that renders them as markup is an XSS in the one
   // place the operator goes to look at an attack.
   const box = el('askanswer');
+  box.textContent = '';
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
+  }
+};
+
+el('askSource').onclick = async () => {
+  // The dossier (OPEN-70). One address in, everything this edge knows about it
+  // out: the exemption that covers it, the operator's block on it or on a network
+  // containing it, the engine's own ban, the streak standing in this process, the
+  // budgets already counting it, its alerts, and the netblocks offered that would
+  // cover it. A read, like the dry run above it: nothing is written and no
+  // counter moves, so it is safe to press while the site is live.
+  const ip = el('dossierIp').value.trim();
+  if (!ip) { note('an address first - the dossier is a claim about a source', true); return; }
+  const r = await apiRaw('/admin-api/source?ip=' + encodeURIComponent(ip));
+  if (failed(r)) return;
+  const d = r.body || {};
+  const lines = [];
+  lines.push('key: ' + (d.sourceKey || '?') + ' - ' + (d.verdict || '?') + ' - ' + (d.answer || ''));
+  const g = d.geo || {};
+  lines.push('geo: ' + (g.country || 'unknown') + ' (' + (g.source || '?') + ')'
+    + (g.rule ? ' - the country rule says ' + (g.rule.allowed ? 'allowed' : 'denied') : '')
+    + (g.wouldDeny ? ' - the geo pillar refuses it' : ''));
+  const a = d.allow;
+  lines.push('allow: ' + (a ? a.match + (a.live ? '' : ' (EXPIRED)') + (a.note ? ' - ' + a.note : '')
+    : 'nothing covers this address'));
+  const b = d.operatorBlock;
+  lines.push('operator block: ' + (b
+    ? (b.cameFromRange ? 'from the range ' + b.match : 'written on this key')
+      + (b.live ? '' : ' (EXPIRED)') + (b.reason ? ' - ' + b.reason : '')
+    : 'none'));
+  const e = d.engineBan;
+  lines.push('engine ban: ' + (e
+    ? (e.sourceKey || '?') + (e.live ? '' : ' (EXPIRED)')
+      + (e.applies ? '' : ' - enforcing nothing in ' + (e.enforcementMode || '?') + ' mode')
+      + (e.reason ? ' - ' + e.reason : '')
+    : 'none'));
+  const st = d.streak;
+  lines.push('streak: ' + (st
+    ? st.consecutiveRefusals + ' of ' + st.threshold + ' (' + (st.scope || '?') + ')'
+      + (st.maxConsecutiveEver === null || st.maxConsecutiveEver === undefined
+        ? '' : ', worst ever ' + st.maxConsecutiveEver)
+    : 'nothing standing'));
+  const v = d.volume || {};
+  const eb = v.edgeBudget;
+  lines.push('volume: ' + (v.mode || '?') + ' - '
+    + (eb ? 'edge budget ' + eb.count + ' of ' + eb.limitPerWindow + ' per ' + eb.windowSeconds
+      + ' s, ' + eb.secondsLeft + ' s left' + (eb.overBudget ? ' - OVER' : '')
+      : 'no running edge window'));
+  const pb = v.pathBudgets || [];
+  lines.push('path budgets counting it: ' + (pb.length
+    ? pb.map((x) => x.pattern + ' ' + x.count + ' of ' + x.limitPerWindow
+      + ' per ' + x.windowSeconds + ' s' + (x.overBudget ? ' - OVER (this path only)' : '')).join(' | ')
+    : 'none'));
+  const al = d.alerts || [];
+  lines.push('alerts: ' + (al.length
+    ? al.length + ' recent, newest ' + (al[0].kind || '?') + ' x' + (al[0].count || '?')
+    : 'none'));
+  const nb = (d.netblockOffers || []);
+  if (nb.length) {
+    lines.push('netblocks offered that cover it: ' + nb.map((c) => c.match + ' (' + c.bans
+      + ' bans inside' + (c.alreadyBanned ? ', already banned' : '') + ')').join(' | '));
+  }
+  const box = el('dossieranswer');
   box.textContent = '';
   for (const line of lines) {
     const div = document.createElement('div');

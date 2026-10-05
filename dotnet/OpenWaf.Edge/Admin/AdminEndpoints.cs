@@ -852,6 +852,356 @@ note = t.Note
             });
         });
 
+        // OPEN-70: one address, one answer.
+        //
+        // Every other surface here is a table with a filter on it. Investigating
+        // one source means opening six of them — blocks, allow, streaks,
+        // observations, alerts, the dry run — and holding the join in one's head,
+        // and the join is where the mistakes are: a v6 address looked up in its
+        // full form when the ban is keyed on the /64, an expired exemption read as
+        // a live one, a per-process streak read as the deployment's, and a CIDR
+        // ban that an equality lookup never finds at all. This answers the whole
+        // question in one call.
+        //
+        // It does it by asking the same objects the request path asks, never a
+        // second copy of their logic: containment through NetworkMatch and
+        // NetworkBanIndex (the two places that already know what a CIDR means),
+        // the identity through SourceKey, the verdict through DecisionEngine. A
+        // dossier with its own matcher would be a dossier about a different edge.
+        //
+        // Nothing is written and nothing is spent — the dry run's rule (OPEN-69)
+        // applied to every part of it. And "no row" and "not visible from this
+        // process" are different words throughout, because the first is a fact
+        // about the source and the second is a fact about where the question was
+        // asked.
+        group.MapGet("/source", async (string? ip, string? path,
+            EdgeStateStore state, IGeoIpLookup geo, RateTracker rates, RateRuleTracker rateRules,
+            IStreakTracker streaks, NetblockWatcher netblocks, OpenWafDbContext db,
+            HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "ip", "path"))
+                return Results.BadRequest(new { error = unknown });
+            // Required here, unlike /decide where the path alone is a fair
+            // question: this surface's claim is that it knows something about a
+            // source, and a source cannot be inferred from an empty query.
+            if (string.IsNullOrWhiteSpace(ip))
+                return Results.BadRequest(new { error = "ip is required: this surface answers about one address" });
+            if (!IsAnAddress(ip.Trim()))
+                return Results.BadRequest(new { error = $"ip must be an address; got \"{ip}\"" });
+
+            var askedIp = ip.Trim();
+            string? askedPath = null;
+            if (path is not null)
+            {
+                askedPath = path.Trim().Length == 0 ? "/" : path.Trim();
+                if (!askedPath.StartsWith('/'))
+                    return Results.BadRequest(new { error = $"path must start with /; got \"{askedPath}\"" });
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var snapshot = state.GetOrRefresh();
+            var policy = snapshot.Policy;
+            // The key, not the address. A v6 dossier looked up by the address the
+            // socket carried would answer "nothing known" about a source this edge
+            // has banned twice, because the ban is filed on the /64.
+            var key = SourceKey.For(askedIp, policy);
+
+            // --- what the geo pillar would say about this address -----------
+            var country = policy.Geo == GeoMode.Off ? null : geo.Lookup(askedIp);
+            var geoSource = policy.Geo == GeoMode.Off
+                ? "geo-off"
+                : country is not null ? "geo-database" : "not-in-database";
+            CountryRule? countryRule = null;
+            if (!string.IsNullOrWhiteSpace(country))
+                snapshot.Countries.TryGetValue(country.Trim().ToUpperInvariant(), out countryRule);
+            var geoDenied = policy.Geo != GeoMode.Off && !string.IsNullOrWhiteSpace(country)
+                && policy.Geo switch
+                {
+                    // The same two lines the engine uses. Duplicated logic would
+                    // be a dossier that disagrees with the wire about who is
+                    // refused, which is the one failure this surface cannot have.
+                    GeoMode.DenyList => countryRule is { IsAllowed: false },
+                    GeoMode.AllowList => countryRule is not { IsAllowed: true },
+                    _ => false
+                };
+
+            // --- the exemption: containment, not equality ------------------
+            AllowEntry? coveringAllow = null;
+            foreach (var entry in snapshot.AllowEntries)
+            {
+                if (!NetworkMatch.Matches(askedIp, entry.Match)) continue;
+                if (entry.IsLive(now)) { coveringAllow = entry; break; }
+                // A dead exemption is worth naming: "this address used to be
+                // let through" is the answer an operator acts on, and it is not
+                // the same answer as "never was".
+                coveringAllow ??= entry;
+            }
+
+            // --- the operator's list, in the order the engine reads it -----
+            snapshot.OperatorBlocks.TryGetValue(key, out var operatorBlock);
+            NetworkBan? coveringRange = null;
+            if (operatorBlock is null || !operatorBlock.IsLive(now))
+                snapshot.OperatorRanges.TryMatch(askedIp, now, out coveringRange!);
+
+            // --- the engine's own ban --------------------------------------
+            snapshot.EngineBans.TryGetValue(key, out var engineBan);
+            var engineBanApplies = engineBan is not null && engineBan.IsLive(now)
+                && policy.Mode == EnforcementMode.Enforce;
+
+            // --- the streak: this process's standing, the database's memory -
+            var liveStreak = streaks.Peek(key);
+            var observation = await db.Observations.AsNoTracking()
+                .FirstOrDefaultAsync(o => o.SourceKey == key, ct);
+            var alerts = await db.Alerts.AsNoTracking()
+                .Where(a => a.SourceKey == key)
+                .OrderByDescending(a => a.CreatedAt)
+                .Take(DossierAlertLimit)
+                .ToListAsync(ct);
+
+            // --- the volume pillar, read without spending it ---------------
+            var counting = policy.Rate != RateMode.Off;
+            object? edgeBudget = null;
+            if (counting)
+            {
+                var live = rates.LiveRates(now, policy, 1, 0, key, out _);
+                if (live.Count > 0)
+                {
+                    var w = live[0];
+                    edgeBudget = new
+                    {
+                        count = w.Count,
+                        limitPerWindow = policy.RateLimitPerWindow,
+                        windowSeconds = Math.Round(policy.RateWindow.TotalSeconds, 1),
+                        windowStartsAt = w.WindowStart,
+                        windowEndsAt = w.WindowEnd,
+                        secondsLeft = SecondsLeft(w.WindowEnd, now),
+                        overBudget = w.OverBudget
+                    };
+                }
+            }
+            // Every path budget this source is already inside, without being
+            // asked for a path — the preview needs one, the dossier does not.
+            var windows = counting
+                ? rateRules.WindowsFor(key, now)
+                : Array.Empty<RuleWindowObservation>();
+            var pathBudgets = windows.Select(w =>
+                {
+                    var rule = snapshot.RateRules.FirstOrDefault(r => r.Id == w.RuleId);
+                    return new
+                    {
+                        id = w.RuleId,
+                        // A window can outlive the budget that created it: the
+                        // counters are dropped when the rule is deleted, but a
+                        // snapshot a few seconds old may still name the rule.
+                        // Naming nothing would be a guess about which of the two
+                        // happened, so the row says what it is.
+                        pattern = rule?.Pattern ?? "(no live rule with this id on this edge)",
+                        note = rule?.Note,
+                        limitPerWindow = rule?.LimitPerWindow ?? 0,
+                        windowSeconds = w.WindowSeconds,
+                        count = w.Count,
+                        overBudget = rule is not null && rule.LimitPerWindow > 0
+                            && w.Count > rule.LimitPerWindow,
+                        windowEndsAt = w.WindowEnd,
+                        secondsLeft = SecondsLeft(w.WindowEnd, now)
+                    };
+                }).ToList();
+
+            // --- the ranges this edge is offering, that would cover it -----
+            var candidates = await netblocks.ScanAsync(false, ct);
+            var offers = candidates
+                .Where(c => NetworkMatch.Matches(askedIp, c.Match))
+                .Select(c => new NetblockDto(c.Match, c.Prefix, c.Bans, c.FirstBanAt, c.LastBanAt,
+                    c.Sample, c.AlreadyBanned))
+                .ToList();
+
+            // --- the one sentence, from the pillars that need no path ------
+            string answerVerdict;
+            string answer;
+            if (coveringAllow is not null && coveringAllow.IsLive(now))
+            {
+                answerVerdict = EdgeVerdictLabel.For(EdgeVerdict.PassAllowlisted);
+                answer = $"allowlisted by \"{coveringAllow.Match}\": no pillar below the allowlist is asked about this source";
+            }
+            else if (operatorBlock is not null && operatorBlock.IsLive(now))
+            {
+                answerVerdict = EdgeVerdictLabel.For(EdgeVerdict.BlockOperator);
+                answer = $"the operator's block on {key} answers for this source"
+                    + (operatorBlock.ExpiresAt is null ? " and never expires" : $" until {operatorBlock.ExpiresAt:O}");
+            }
+            else if (coveringRange is not null)
+            {
+                answerVerdict = EdgeVerdictLabel.For(EdgeVerdict.BlockOperator);
+                answer = $"the operator's range ban {coveringRange.Match} covers this address"
+                    + (coveringRange.ExpiresAt is null ? " and never expires" : $" until {coveringRange.ExpiresAt:O}");
+            }
+            else if (engineBanApplies)
+            {
+                answerVerdict = EdgeVerdictLabel.For(EdgeVerdict.BlockEngine);
+                answer = $"this edge banned {key} itself"
+                    + (engineBan!.ExpiresAt is null ? "" : $" until {engineBan.ExpiresAt:O}");
+            }
+            else if (geoDenied)
+            {
+                answerVerdict = EdgeVerdictLabel.For(EdgeVerdict.GeoReject);
+                answer = $"the geo pillar refuses {country} in {policy.Geo} mode";
+            }
+            else if (engineBan is not null && engineBan.IsLive(now))
+            {
+                answerVerdict = "none";
+                answer = $"a live engine ban exists for {key}, but {policy.Mode} mode enforces nothing: this source is served";
+            }
+            else
+            {
+                answerVerdict = "none";
+                answer = "no pillar that answers without a path refuses this source";
+            }
+
+            return Results.Ok(new
+            {
+                // The question, echoed exactly, plus the key the answer is filed
+                // under and the rule that produced it — without the rule the key
+                // looks like a typo of the address.
+                ip = askedIp,
+                sourceKey = key,
+                keyRule = new
+                {
+                    ipv4PrefixLength = policy.Ipv4KeyPrefixLength,
+                    ipv6PrefixLength = policy.Ipv6KeyPrefixLength,
+                    note = "bans, streaks and budgets are filed under sourceKey, not under ip; the allowlist and range bans are matched against ip itself"
+                },
+                askedPath,
+                verdict = answerVerdict,
+                answer,
+                answerScope = "the pillars that need no path; request rules and the volume budget are path-dependent — pass path= for the full verdict",
+                geo = new
+                {
+                    country,
+                    source = geoSource,
+                    rule = countryRule is null ? null : new
+                    {
+                        code = countryRule.Code,
+                        allowed = countryRule.IsAllowed,
+                        updatedAt = countryRule.UpdatedAt
+                    },
+                    mode = policy.Geo.ToString(),
+                    wouldDeny = geoDenied
+                },
+                // Each part names its own store, because the two answer different
+                // questions: the database is what this deployment knows, this
+                // process is what this instance is currently counting.
+                allow = coveringAllow is null ? null : new
+                {
+                    id = coveringAllow.Id,
+                    match = coveringAllow.Match,
+                    note = coveringAllow.Note,
+                    createdAt = coveringAllow.CreatedAt,
+                    expiresAt = coveringAllow.ExpiresAt,
+                    live = coveringAllow.IsLive(now),
+                    scope = "database"
+                },
+                operatorBlock = operatorBlock is null
+                    ? coveringRange is null ? null : new
+                    {
+                        sourceKey = key,
+                        cameFromRange = true,
+                        match = (string?)coveringRange.Match,
+                        reason = coveringRange.Reason,
+                        redirectTo = coveringRange.RedirectTo,
+                        createdAt = coveringRange.CreatedAt,
+                        expiresAt = coveringRange.ExpiresAt,
+                        live = coveringRange.IsLive(now),
+                        scope = "database"
+                    }
+                    : new
+                    {
+                        sourceKey = operatorBlock.SourceKey,
+                        cameFromRange = false,
+                        match = (string?)null,
+                        reason = operatorBlock.Reason,
+                        redirectTo = operatorBlock.RedirectTo,
+                        createdAt = operatorBlock.CreatedAt,
+                        expiresAt = operatorBlock.ExpiresAt,
+                        live = operatorBlock.IsLive(now),
+                        scope = "database"
+                    },
+                engineBan = engineBan is null ? null : new
+                {
+                    sourceKey = engineBan.SourceKey,
+                    reason = engineBan.Reason,
+                    redirectTo = engineBan.RedirectTo,
+                    createdAt = engineBan.CreatedAt,
+                    expiresAt = engineBan.ExpiresAt,
+                    live = engineBan.IsLive(now),
+                    applies = engineBanApplies,
+                    lastStatusCode = engineBan.LastStatusCode,
+                    lastPath = engineBan.LastPath,
+                    consecutiveRefusals = engineBan.ConsecutiveRefusals,
+                    enforcementMode = policy.Mode.ToString(),
+                    scope = "database"
+                },
+                streak = liveStreak is null ? null : new
+                {
+                    scope = policy.SharedStreaks ? "shared-database" : "this-process",
+                    consecutiveRefusals = liveStreak.MaxConsecutiveRefusals,
+                    totalRefusals = liveStreak.TotalRefusals,
+                    consecutiveServerErrors = liveStreak.MaxConsecutiveServerErrors,
+                    lastStatusCode = liveStreak.LastStatusCode,
+                    lastPath = liveStreak.LastPath,
+                    lastSeenAt = liveStreak.LastSeenAt,
+                    threshold = policy.StreakThreshold,
+                    windowMinutes = policy.StreakWindow.TotalMinutes,
+                    // The durable shadow of the same counter: the live map forgets
+                    // a source when it ages out or the process restarts, and "this
+                    // source has done this before" is the question that decides
+                    // whether to ban the range around it.
+                    maxConsecutiveEver = observation?.MaxConsecutiveRefusals,
+                    totalRefusalsEver = observation?.TotalRefusals,
+                    firstSeenAt = observation?.FirstSeenAt,
+                    lastSeenAtDurable = observation?.LastSeenAt,
+                    durableScope = observation is null ? "no observation row" : "database"
+                },
+                volume = new
+                {
+                    mode = policy.Rate.ToString(),
+                    scope = "this-process",
+                    edgeBudget,
+                    pathBudgets,
+                    note = counting
+                        ? "counters live in this process, so N edges allow N budgets; nothing here was spent by asking"
+                        : "the volume pillar is off: nothing is counted on this edge, so no budget can be crossed"
+                },
+                alerts = alerts.Select(a => new
+                {
+                    id = a.Id,
+                    kind = a.Kind,
+                    count = a.Count,
+                    lastStatusCode = a.LastStatusCode,
+                    lastPath = a.LastPath,
+                    createdAt = a.CreatedAt,
+                    detail = a.Detail,
+                    scope = "database"
+                }),
+                netblockOffers = offers,
+                // The dry run, only when a path was asked for. The same
+                // DecisionEngine over the same snapshot the wire reads, so the
+                // dossier's parts and this verdict cannot disagree.
+                wouldAnswer = askedPath is null ? null   : DescribeSourceVerdict(
+                    DecisionEngine.Decide(snapshot, askedIp, askedPath, now, country),
+                    VolumePreview.For(policy, snapshot, askedPath, key, rates, rateRules, now,
+                        // The guard counts only a request no other pillar answered.
+                        true)),
+                scope = new
+                {
+                    database = new[] { "allow", "operatorBlock", "engineBan", "alerts", "observations", "netblockOffers" },
+                    thisProcess = new[] { "streak (unless sharedStreaks)", "volume counters" },
+                    snapshotAgeSeconds = Math.Round((now - snapshot.GeneratedAt).TotalSeconds, 1),
+                    snapshotTtlSeconds = Math.Round(state.RefreshTtl.TotalSeconds, 1),
+                    snapshotStale = state.IsStale
+                }
+            });
+        });
+
         // The record of deliberate changes to the operator's config (OPEN-64).
         // Newest first, capped and paged like every other listing, and readable
         // by the read-only token: it is a read, and a dashboard that can see the
@@ -1075,7 +1425,41 @@ note = t.Note
 
     private const int AllowListDefaultLimit = 500;
     private const int AllowListMaxLimit = 2000;
-    private const int ReadListDefaultLimit = 100;
+    /// <summary>How many of a source's alerts the dossier returns. Five is the
+    /// shortest list that still shows whether an alert is a one-off or a run, and
+    /// the full listing is one call away with ?source=.
+    /// <summary>The dry run's answer in the words /decide uses, so the two
+    /// surfaces cannot name the same verdict differently. The volume part is the
+    /// same projection the preview makes, kept short: the dossier is a summary and
+    /// the full narration is one /decide call away.</summary>
+    private static object DescribeSourceVerdict(EdgeDecision decision, VolumeAnswer volume) => new
+    {
+        verdict = EdgeVerdictLabel.For(decision.Verdict),
+        blocked = decision.IsBlocked,
+        status = decision.StatusCode,
+        location = decision.Location,
+        reason = decision.Reason,
+        expiresAt = decision.ExpiresAt,
+        range = decision.Range,
+        rulePattern = decision.RulePattern,
+        volume = new
+        {
+            mode = volume.Mode,
+            scope = volume.Scope,
+            verdict = volume.Verdict,
+            reached = volume.Reached,
+            note = volume.Note
+        }
+    };
+
+    private const int DossierAlertLimit = 5;
+
+    /// <summary>Whole seconds left in a window, never negative: a window that has
+    /// run out has nothing left, and "-3" would read as a clock error.</summary>
+    private static int SecondsLeft(DateTimeOffset windowEnd, DateTimeOffset now)
+        => Math.Max(0, (int)Math.Ceiling((windowEnd - now).TotalSeconds));
+
+        private const int ReadListDefaultLimit = 100;
     private const int ReadListMaxLimit = 1000;
     private const int StreakListDefaultLimit = 50;
     private const int StreakListMaxLimit = 1000;

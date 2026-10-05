@@ -1754,6 +1754,40 @@ check 'the scene cleans itself, so the volume is left as it was found' 'not_coun
      admin "$EDGE/admin-api/decide?ip=$DRY_IP&path=/dryrun" \
        | python3 -c 'import sys,json;print(json.load(sys.stdin)["volume"]["verdict"])')"
 
+
+# One address, one answer (OPEN-70), on the shipped image. The point is the join:
+# an address the operator blocked on its own key, and an address a banned range
+# covers without any row naming it. The second is the one every single-table
+# listing answered "nothing".
+echo '- the shipped edge answers one address in one call'
+DOS_IP=198.51.100.141
+DOS_NET=198.51.100.144/29       # .144 - .151
+DOS_INSIDE=198.51.100.147
+DOS_OUTSIDE=198.51.100.152
+check 'the shipped edge takes an address block and a range block' '204 204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$DOS_IP"'","reason":"dossier scene"}' "$EDGE/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$DOS_NET"'","reason":"dossier range"}' "$EDGE/admin-api/blocks")"
+check 'the shipped dossier answers on the key and names the row behind it' 'yes' \
+  "$(admin "$EDGE/admin-api/source?ip=$DOS_IP" | python3 -c 'import sys,json;d=json.load(sys.stdin);b=d["operatorBlock"];print("yes" if d["verdict"]=="block_operator" and d["sourceKey"]=="'"$DOS_IP"'" and b and not b["cameFromRange"] and b["live"] else "no")')"
+check 'the shipped dossier finds the range that covers an address no row names' 'yes' \
+  "$(admin "$EDGE/admin-api/source?ip=$DOS_INSIDE" | python3 -c 'import sys,json;d=json.load(sys.stdin);b=d["operatorBlock"];print("yes" if d["verdict"]=="block_operator" and b and b["cameFromRange"] and b["match"]=="'"$DOS_NET"'" else "no")')"
+check 'the shipped dossier says none for a source it knows nothing about' 'yes' \
+  "$(admin "$EDGE/admin-api/source?ip=$DOS_OUTSIDE" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["verdict"]=="none" and not d["operatorBlock"] and not d["allow"] and not d["engineBan"] else "no")')"
+check 'the shipped dossier refuses a question it cannot answer' '400 400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/source?ip=198.51.100") \
+$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/source")"
+check 'asking it six times wrote nothing to the operator list' 2 \
+  "$(for _ in 1 2 3 4 5 6; do admin "$EDGE/admin-api/source?ip=$DOS_IP" >/dev/null; done; \
+     admin "$EDGE/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$DOS_IP"'","'"$DOS_NET"'")]))')"
+check 'the scene cleans itself' 0 \
+  "$(admin -X DELETE "$EDGE/admin-api/blocks?key=$DOS_IP" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/blocks?key=${DOS_NET//\//%2F}" >/dev/null; \
+     admin "$EDGE/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$DOS_IP"'","'"$DOS_NET"'")]))')"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

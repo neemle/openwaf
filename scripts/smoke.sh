@@ -799,6 +799,58 @@ check 'the scene cleans itself, so the rest of the gate runs on the stack it exp
       | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
 rm -f /tmp/openwaf-upstream/dryrun.txt
 
+# One address, one answer (OPEN-70). Every other listing here answers one table;
+# an operator investigating one source had to open six and hold the join in their
+# head. The two shapes this scene checks are the two that join got wrong: a block
+# written on the address itself, and a block written on a network that contains
+# the address - the second is invisible to anything that compares keys.
+echo '- one address, one answer'
+DOS_IP=192.0.2.121
+DOS_NET=192.0.2.128/29          # .128 - .135
+DOS_INSIDE=192.0.2.131
+DOS_OUTSIDE=192.0.2.136
+dossier() { curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/source?ip=$1${2:+&path=$2}"; }
+check 'the operator writes an address and a range' '204 204' \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"192.0.2.121","reason":"dossier scene"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$DOS_NET"'","reason":"dossier range"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
+check 'the dossier answers on the key, and names the rule that made it' yes \
+  "$(dossier "$DOS_IP" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["sourceKey"]=="192.0.2.121" and d["keyRule"]["ipv4PrefixLength"]==32 else "no")')"
+check 'an address the operator blocked on its own key is answered by that row' yes \
+  "$(dossier "$DOS_IP" | python3 -c 'import sys,json;d=json.load(sys.stdin);b=d["operatorBlock"];print("yes" if d["verdict"]=="block_operator" and b and not b["cameFromRange"] and b["live"] and b["reason"]=="dossier scene" else "no")')"
+check 'an address inside a banned range is answered by that range, not by a row that does not exist' yes \
+  "$(dossier "$DOS_INSIDE" | python3 -c 'import sys,json;d=json.load(sys.stdin);b=d["operatorBlock"];print("yes" if d["verdict"]=="block_operator" and b and b["cameFromRange"] and b["match"]=="192.0.2.128/29" else "no")')"
+check 'an address on no list is answered as none, with nothing invented for it' yes \
+  "$(dossier "$DOS_OUTSIDE" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["verdict"]=="none" and d["operatorBlock"] is None and d["allow"] is None and d["engineBan"] is None and d["streak"] is None else "no")')"
+check 'the answer says which store each part came from' yes \
+  "$(dossier "$DOS_IP" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("yes" if d["operatorBlock"]["scope"]=="database" and d["volume"]["scope"]=="this-process" and "allow" in d["scope"]["database"] else "no")')"
+check 'with a path the dossier and the dry run give the same verdict' yes \
+  "$(python3 -c '
+import json,subprocess
+d=json.loads(subprocess.run(["curl","-s","-H","X-Admin-Token: '$TOKEN'",
+  "http://127.0.0.1:'$EDGE_PORT'/admin-api/source?ip='$DOS_INSIDE'&path=/wp-admin"],capture_output=True,text=True).stdout)
+p=json.loads(subprocess.run(["curl","-s","-H","X-Admin-Token: '$TOKEN'",
+  "http://127.0.0.1:'$EDGE_PORT'/admin-api/decide?ip='$DOS_INSIDE'&path=/wp-admin"],capture_output=True,text=True).stdout)
+print("yes" if d["wouldAnswer"]["verdict"]==p["verdict"]==d["verdict"]=="block_operator" else "no")')"
+check 'a question it cannot answer is refused by name' '400 400' \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/source?ip=192.0.2") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/source")"
+check 'asking it six times wrote nothing: the operator list still holds those two rows' 2 \
+  "$(for _ in 1 2 3 4 5 6; do dossier "$DOS_IP" >/dev/null; dossier "$DOS_INSIDE" >/dev/null; done; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("192.0.2.121","192.0.2.128/29")]))')"
+check 'the scene cleans itself' 0 \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=192.0.2.121" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=${DOS_NET//\//%2F}" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("192.0.2.121","192.0.2.128/29")]))')"
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

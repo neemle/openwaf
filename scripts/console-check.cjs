@@ -578,6 +578,72 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
   check('the volume switch is left off, as the stack was seeded',
     (await page.$$eval('#rateMode', (s) => s[0].value)) === 'off', await page.$$eval('#rateMode', (s) => s[0].value));
 
+  // One address, one answer (OPEN-70), asked from the page. Two shapes are worth
+  // asserting because they are the two the six separate listings got wrong: a
+  // block written on the address itself, and a block written on a network that
+  // contains the address - the second is invisible to anything that compares keys.
+  const DOSSIER_IP = '192.0.2.211';
+  const DOSSIER_NET = '192.0.2.216/29';   // .216 - .223
+  const DOSSIER_INSIDE = '192.0.2.219';
+  const DOSSIER_OUTSIDE = '192.0.2.224';
+
+  await page.fill('#blockIp', DOSSIER_IP);
+  await page.fill('#blockReason', 'console gate: dossier address');
+  await page.click('#addBlock');
+  await page.waitForFunction((ip) => [...document.querySelectorAll('#blocks tbody tr')]
+      .some((tr) => tr.children[0].textContent === ip), DOSSIER_IP, { timeout: 15000 }).catch(() => {});
+  await page.fill('#blockIp', DOSSIER_NET);
+  await page.fill('#blockReason', 'console gate: dossier range');
+  await page.click('#addBlock');
+  // The row's first cell carries the `range` badge, so the row is matched by the
+  // key its delete button holds - the same name the delete is keyed by.
+  const blockKeys = () => page.$$eval('#blocks tbody button[data-act="delblock"]',
+    (bs) => bs.map((b) => b.dataset.k));
+  await page.waitForFunction((net) => [...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === net), DOSSIER_NET, { timeout: 15000 }).catch(() => {});
+
+  const askDossier = async (ip) => {
+    // The box is emptied first and then waited on for this address by name. The
+    // console gate caught why: waiting only for "an answer is there" is satisfied
+    // by the previous answer still sitting in the box, so every assertion after
+    // the first reads the address asked one click earlier.
+    await page.evaluate(() => { document.getElementById('dossieranswer').textContent = ''; });
+    await page.fill('#dossierIp', ip);
+    await page.click('#askSource');
+    await page.waitForFunction((asked) => (document.getElementById('dossieranswer').textContent || '')
+        .indexOf('key: ' + asked) === 0, ip, { timeout: 15000 }).catch(() => {});
+    return (await page.textContent('#dossieranswer')).replace(/\s+/g, ' ');
+  };
+
+  const onKey = await askDossier(DOSSIER_IP);
+  check('the page answers for an address the operator blocked on its own key',
+    /block_operator/.test(onKey) && /written on this key/.test(onKey) && /dossier address/.test(onKey),
+    onKey.slice(0, 300));
+
+  const fromRange = await askDossier(DOSSIER_INSIDE);
+  check('an address inside a banned range is answered by that range, not by a row that does not exist',
+    /block_operator/.test(fromRange) && /from the range 192\.0\.2\.216\/29/.test(fromRange),
+    fromRange.slice(0, 300));
+
+  const outside = await askDossier(DOSSIER_OUTSIDE);
+  check('an address on no list is answered as none rather than as a verdict',
+    /- none -/.test(outside) && /operator block: none/.test(outside),
+    outside.slice(0, 300));
+
+  // A read, like the dry run: the dossier wrote nothing, so the operator's table
+  // still holds exactly the two rows the page wrote and no third one.
+  const dossierRows = await blockKeys();
+  check('asking the dossier wrote nothing to the operator list',
+    dossierRows.filter((k) => k === DOSSIER_IP || k === DOSSIER_NET).length === 2,
+    JSON.stringify(dossierRows));
+
+  await page.click(`#blocks tbody button[data-act="delblock"][data-k="${DOSSIER_IP}"]`);
+  await page.click(`#blocks tbody button[data-act="delblock"][data-k="${DOSSIER_NET}"]`);
+  await page.waitForFunction((pair) => ![...document.querySelectorAll('#blocks tbody tr')]
+      .some((tr) => pair.indexOf(tr.children[0].textContent) !== -1),
+    [DOSSIER_IP, DOSSIER_NET], { timeout: 15000 }).catch(() => {});
+
+
 
   await page.fill('#allowMatch', WRITE_CIDR);
   await page.fill('#allowNote', 'console gate: allow entry');
