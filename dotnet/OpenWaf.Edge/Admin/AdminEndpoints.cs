@@ -1321,6 +1321,170 @@ note = t.Note
             });
         });
 
+        // One source through time (OPEN-73). The dossier answers what this edge
+        // knows about an address now; the horizon answers what changes soon. The
+        // question neither answers is the one a complaint on Monday asks: what
+        // already happened to this source, in the order it happened. Every record
+        // is dated and every one is in this database — the block an operator
+        // wrote, the ban this edge decided on its own, the exemption that let it
+        // through, the alerts raised about it, the operator's own change records,
+        // the row that counts its refusals — but they sit in six tables, so the
+        // story is whatever the last-opened listing happened to show.
+        //
+        // The join is here rather than in the page for the same reason the dry run
+        // is: an answer assembled from six calls can have each part true and the
+        // whole wrong, and the ordering is the answer.
+        group.MapGet("/history", async (string? ip, int? within, int? limit,
+            EdgeStateStore state, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!TryKnownQuery(ctx, out var unknown, "ip", "within", "limit"))
+                return Results.BadRequest(new { error = unknown });
+            if (string.IsNullOrWhiteSpace(ip))
+                return Results.BadRequest(new { error = "ip is required: this surface answers about one source" });
+            if (!IsAnAddress(ip.Trim()))
+                return Results.BadRequest(new { error = $"ip must be an address; got \"{ip}\"" });
+
+            var askedIp = ip.Trim();
+            var minutes = within ?? HistoryDefaultMinutes;
+            if (minutes < HistoryMinMinutes || minutes > HistoryMaxMinutes)
+                return Results.BadRequest(new { error = $"within must be {HistoryMinMinutes}..{HistoryMaxMinutes} minutes; got {minutes}" });
+            var take = limit ?? HistoryDefaultLimit;
+            if (take < HistoryMinLimit || take > HistoryMaxLimit)
+                return Results.BadRequest(new { error = $"limit must be {HistoryMinLimit}..{HistoryMaxLimit}; got {take}" });
+
+            var now = DateTimeOffset.UtcNow;
+            var since = now.AddMinutes(-minutes);
+            var policy = state.GetOrRefresh().Policy;
+            // The key, not the address — the same rule the dossier had to learn:
+            // a v6 source is filed under its /64, and looking up the address the
+            // socket carried would answer "nothing happened to it".
+            var key = SourceKey.For(askedIp, policy);
+
+            var blocks = await db.Blocks.AsNoTracking()
+                .Where(b => b.SourceKey == key && b.CreatedAt >= since)
+                .ToListAsync(ct);
+            var alerts = await db.Alerts.AsNoTracking()
+                .Where(a => a.SourceKey == key && a.CreatedAt >= since)
+                .ToListAsync(ct);
+            var observation = await db.Observations.AsNoTracking()
+                .FirstOrDefaultAsync(o => o.SourceKey == key, ct);
+            // A range and an exemption are matched against the address, not the
+            // key, and both lists are the operator's own — small enough to filter
+            // here rather than pretend SQL expresses containment for both
+            // families. The distinction the dossier learned applies to the story
+            // too: a /28 that covers this address is part of its history even
+            // though no row names it.
+            var ranges = (await db.NetworkBans.AsNoTracking().ToListAsync(ct))
+                .Where(r => NetworkMatch.Matches(askedIp, r.Match) && r.CreatedAt >= since)
+                .ToList();
+            var allows = (await db.AllowEntries.AsNoTracking().ToListAsync(ct))
+                .Where(a => NetworkMatch.Matches(askedIp, a.Match) && a.CreatedAt >= since)
+                .ToList();
+            var changes = (await db.ConfigChanges.AsNoTracking()
+                    .Where(c => c.At >= since)
+                    .ToListAsync(ct))
+                .Where(c => string.Equals(c.Target, key, StringComparison.Ordinal)
+                    || string.Equals(c.Target, askedIp, StringComparison.Ordinal)
+                    // A change to a range that covers this address is a change to
+                    // this source's conditions, so it belongs in its story.
+                    || NetworkMatch.Matches(askedIp, c.Target))
+                .ToList();
+
+            var events = new List<HistoryEvent>();
+            foreach (var b in blocks)
+            {
+                // The reason an engine ban carries already narrates its evidence
+                // ("3 consecutive refusals (400-499) within 5 min; last 404
+                // /wp-login.php"), so appending the same fields again would print
+                // the sentence twice with a dash between it. The fields are the
+                // fallback for a row written without a reason, not a suffix.
+                var evidence = !string.IsNullOrWhiteSpace(b.Reason)
+                    ? b.Reason
+                    : b.LastStatusCode is null && b.LastPath is null
+                        ? null
+                        : $"last {b.LastStatusCode?.ToString() ?? "?"} {b.LastPath}"
+                          + (b.ConsecutiveRefusals is > 0
+                              ? $" ({b.ConsecutiveRefusals} refusals in a row)" : "");
+                events.Add(new HistoryEvent(b.CreatedAt,
+                    b.Source == BlockSource.Operator ? "operator block" : "engine ban",
+                    b.Source == BlockSource.Operator
+                        ? "the operator wrote a block on this source"
+                        : "this edge banned the source itself",
+                    string.IsNullOrWhiteSpace(evidence) ? null : evidence,
+                    b.IsLive(now), b.ExpiresAt, key, b.Id));
+            }
+            foreach (var r in ranges)
+                events.Add(new HistoryEvent(r.CreatedAt, "range ban",
+                    $"the operator banned {r.Match}, which covers this address",
+                    string.IsNullOrWhiteSpace(r.Reason) ? null : r.Reason,
+                    r.IsLive(now), r.ExpiresAt, r.Match, r.Id));
+            foreach (var a in allows)
+                events.Add(new HistoryEvent(a.CreatedAt, "allow entry",
+                    $"exempted by \"{a.Match}\" \u2014 an exemption outranks every ban",
+                    string.IsNullOrWhiteSpace(a.Note) ? null : a.Note,
+                    a.IsLive(now), a.ExpiresAt, a.Match, a.Id));
+            foreach (var a in alerts)
+                events.Add(new HistoryEvent(a.CreatedAt, "alert",
+                    $"alert {a.Kind} raised \u00d7{a.Count}",
+                    string.IsNullOrWhiteSpace(a.Detail)
+                        ? $"last {a.LastStatusCode?.ToString() ?? "?"} {a.LastPath}" : a.Detail,
+                    null, null, a.SourceKey, a.Id));
+            foreach (var c in changes)
+                events.Add(new HistoryEvent(c.At, "config change",
+                    $"{c.Section} {c.Action}: {c.Target}",
+                    string.IsNullOrWhiteSpace(c.Detail) ? null : c.Detail,
+                    null, null, c.Target, c.Id));
+            if (observation is not null)
+            {
+                if (observation.FirstSeenAt >= since)
+                    events.Add(new HistoryEvent(observation.FirstSeenAt, "seen",
+                        "first seen by this edge", null, null, null, observation.SourceKey, null));
+                if (observation.LastSeenAt >= since)
+                    events.Add(new HistoryEvent(observation.LastSeenAt, "seen",
+                        $"last seen \u2014 answered {observation.LastStatusCode?.ToString() ?? "?"} on {observation.LastPath}",
+                        $"{observation.TotalRefusals} refusals counted, worst run "
+                        + $"{observation.MaxConsecutiveRefusals} in a row",
+                        null, null, observation.SourceKey, null));
+            }
+            // Oldest first: this is a story, and reading it backwards turns "the
+            // exemption, then the ban" into "the ban, then the exemption".
+            events.Sort((x, y) => x.At.CompareTo(y.At));
+            var shown = events.Take(take).ToList();
+
+            return Results.Ok(new
+            {
+                ip = askedIp,
+                sourceKey = key,
+                keyRule = new
+                {
+                    ipv4PrefixLength = policy.Ipv4KeyPrefixLength,
+                    ipv6PrefixLength = policy.Ipv6KeyPrefixLength,
+                    note = "bans, alerts and observations are filed under sourceKey; ranges and exemptions are matched against ip itself"
+                },
+                window = new { withinMinutes = minutes, since, until = now },
+                scope = "database",
+                count = events.Count,
+                shown = shown.Count,
+                truncated = events.Count > shown.Count,
+                events = shown,
+                // What was looked at, so an empty story is distinguishable from a
+                // surface that read nothing: "nothing happened to this source" and
+                // "this edge holds no records at all" are different answers.
+                searched = new
+                {
+                    block = blocks.Count,
+                    range = ranges.Count,
+                    allow = allows.Count,
+                    alert = alerts.Count,
+                    change = changes.Count,
+                    observation = observation is null ? 0 : 1
+                },
+                note = events.Count == 0
+                    ? "nothing recorded about this source inside the window; `searched` names what was looked at"
+                    : "oldest first; a range or an exemption is in the story because it covers this address, not because a row names it; expired rows stay and say so"
+            });
+        });
+
         // The enforcement horizon (OPEN-72). Every dated entry this edge holds —
         // an operator's block, a range, an engine ban, an exemption, a path rule, a
         // path budget — stops answering on its own, and nothing anywhere shows what
@@ -1714,6 +1878,17 @@ note = t.Note
         }
     };
 
+    // One source through time (OPEN-73). Seven days is the default because that
+    // is how long the observations and alerts that make up most of a story are
+    // kept (OPEN-19); ninety is the ceiling because past the retention window the
+    // rows this joins are gone whatever the window says.
+    private const int HistoryDefaultMinutes = 10080;
+    private const int HistoryMinMinutes = 1;
+    private const int HistoryMaxMinutes = 129600;
+    private const int HistoryDefaultLimit = 200;
+    private const int HistoryMinLimit = 1;
+    private const int HistoryMaxLimit = 2000;
+
     // The enforcement horizon (OPEN-72). A day is the ceiling because that is the
     // longest thing an operator plans for; asking for a year would turn a horizon
     // into a dump of every dated row.
@@ -1976,6 +2151,20 @@ note = t.Note
 
 /// <summary>One dated entry that stops being enforced inside the horizon, and —
 /// for the address-shaped kinds — what answers once it is gone.</summary>
+/// <summary>One moment in one source's story (OPEN-73). `InForce` is null for the
+/// kinds that are events rather than states — an alert, a change record, a
+/// sighting — because "is it in force" is not a question they answer; a `false`
+/// there would say the alert was switched off.</summary>
+internal sealed record HistoryEvent(
+    DateTimeOffset At,
+    string Kind,
+    string What,
+    string? Detail,
+    bool? InForce,
+    DateTimeOffset? ExpiresAt,
+    string? Match,
+    long? Id);
+
 internal sealed record HorizonRow(
     string Kind,
     long Id,

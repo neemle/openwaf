@@ -1871,6 +1871,54 @@ check 'the scene cleans itself' 0 \
      admin "$EDGE/admin-api/blocks?live=false" \
        | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$HOR_IP"'","'"$HOR_NET"'")]))')"
 
+# One source through time (OPEN-73), on the shipped image: the join runs against
+# the database the container holds, so the story has to be assembled there too.
+echo '- the shipped edge tells one source story in order'
+HIS_IP=198.51.100.187
+HIS_NET=198.51.100.184/29     # .184 - .191
+HIS_NONE=192.31.196.7         # outside every range this run writes
+check 'the shipped edge bans the network, the address inside it, then exempts it' '204 204 204' \
+  "$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HIS_NET"'","reason":"history netblock"}' "$EDGE/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HIS_IP"'","reason":"history address"}' "$EDGE/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$HIS_IP"'","note":"history allow","expiresInMinutes":60}' "$EDGE/admin-api/allow")"
+check 'the shipped story names the block, the covering range and the exemption, oldest first' yes \
+  "$(admin "$EDGE/admin-api/history?ip=$HIS_IP" | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+k=[e["kind"] for e in d["events"]]
+stamps=[e["at"] for e in d["events"]]
+print("yes" if d["sourceKey"]=="'"$HIS_IP"'" and d["scope"]=="database"
+      and all(x in k for x in ("range ban","operator block","allow entry","config change"))
+      and stamps == sorted(stamps) else "no")')"
+check 'the shipped story says the range is there because it covers the address' yes \
+  "$(admin "$EDGE/admin-api/history?ip=$HIS_IP" | python3 -c '
+import sys,json
+e=[x for x in json.load(sys.stdin)["events"] if x["kind"]=="range ban"]
+r=e[0] if e else None
+print("yes" if r and r["match"]=="'"$HIS_NET"'" and r["inForce"]
+      and "covers this address" in r["what"] else "no")')"
+check 'the shipped story answers an address with nothing recorded in words' yes \
+  "$(admin "$EDGE/admin-api/history?ip=$HIS_NONE" | python3 -c '
+import sys,json
+d=json.load(sys.stdin); s=d["searched"]
+print("yes" if d["count"]==0 and not any(s.values()) and "nothing recorded" in d["note"] else "no")')"
+check 'the shipped history refuses a window of zero minutes and a bare address' '400 400' \
+  "$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/history?ip=$HIS_IP&within=0") \
+$(code -H "X-Admin-Token: $OPENWAF_ADMIN_TOKEN" "$EDGE/admin-api/history?ip=198.51.100")"
+check 'the shipped read-only token reads a story, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $OPENWAF_READ_ONLY_TOKEN" "$EDGE/admin-api/history?ip=$HIS_IP") \
+$(code "$EDGE/admin-api/history?ip=$HIS_IP")"
+HIS_ALLOW_ID="$(admin "$EDGE/admin-api/allow?live=false" | python3 -c 'import sys,json;print([a["id"] for a in json.load(sys.stdin) if a["match"]=="'"$HIS_IP"'"][0])')"
+check 'the scene cleans itself' 0 \
+  "$(admin -X DELETE "$EDGE/admin-api/blocks?key=$HIS_IP" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/blocks?key=${HIS_NET//\//%2F}" >/dev/null; \
+     admin -X DELETE "$EDGE/admin-api/allow/$HIS_ALLOW_ID" >/dev/null; \
+     admin "$EDGE/admin-api/blocks?live=false" \
+       | python3 -c 'import sys,json;print(len([r for r in json.load(sys.stdin) if r["sourceKey"] in ("'"$HIS_IP"'","'"$HIS_NET"'")]))')"
+
 echo
 printf 'compose smoke: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

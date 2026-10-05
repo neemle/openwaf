@@ -169,6 +169,13 @@ internal static class AdminConsole
 </div>
 <div id="horizonanswer" class="muted"></div>
 
+<h2>One source through time</h2>
+<div class="bar">
+  <input id="historyIp" placeholder="address" autocomplete="off" size="18">
+  <button id="askHistory">what happened to it, in order?</button>
+</div>
+<div id="historyanswer" class="muted"></div>
+
 <h2>Sources the edge is watching</h2>
 <div class="bar">
   <input id="srcfilter" placeholder="filter observations and streaks by source key" autocomplete="off" size="28">
@@ -1014,6 +1021,49 @@ el('askSource').onclick = async () => {
   }
   const box = el('dossieranswer');
   box.textContent = '';
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
+  }
+};
+
+el('askHistory').onclick = async () => {
+  // One source through time (OPEN-73). The dossier above answers now and the
+  // horizon answers soon; this answers what already happened, in the order it
+  // happened. The six stores that can name a source are joined by the edge, not
+  // by whoever last opened a listing, and the rows come oldest-first because the
+  // order is the answer: "the exemption, then the ban" and "the ban, then the
+  // exemption" are different incidents.
+  const ip = el('historyIp').value.trim();
+  if (!ip) { note('an address first - the story is about one source', true); return; }
+  // Emptied first, and the first line names the address that was asked for: a
+  // wait for "an answer is in the box" must never be satisfied by the previous
+  // answer, which is how the dossier scene once read the wrong address.
+  el('historyanswer').textContent = '';
+  const r = await apiRaw('/admin-api/history?ip=' + encodeURIComponent(ip));
+  if (failed(r)) return;
+  const d = r.body || {};
+  const searched = d.searched || {};
+  const lines = [];
+  lines.push('asked: ' + (d.ip || ip) + ' filed as ' + (d.sourceKey || '?')
+    + ' - ' + (d.count === undefined ? '?' : d.count) + ' events'
+    + (d.truncated ? ' (showing ' + d.shown + ')' : '')
+    + ' - searched: block ' + (searched.block ?? '?') + ', range ' + (searched.range ?? '?')
+    + ', allow ' + (searched.allow ?? '?') + ', alert ' + (searched.alert ?? '?')
+    + ', change ' + (searched.change ?? '?') + ', seen ' + (searched.observation ?? '?'));
+  const w = d.window || {};
+  if (w.since) lines.push('window: ' + w.since + ' \u2192 ' + w.until);
+  for (const ev of (d.events || [])) {
+    const when = (ev.at || '').replace('T', ' ').slice(0, 19);
+    let line = when + ' \u00b7 ' + (ev.kind || '?') + ' \u00b7 ' + (ev.what || '');
+    if (ev.inForce === true) line += ' \u00b7 in force';
+    else if (ev.inForce === false) line += ' \u00b7 EXPIRED ' + ((ev.expiresAt || '').replace('T', ' ').slice(0, 19));
+    if (ev.detail) line += ' \u00b7 ' + ev.detail;
+    lines.push(line);
+  }
+  if (d.note) lines.push(d.note);
+  const box = el('historyanswer');
   for (const line of lines) {
     const div = document.createElement('div');
     div.textContent = line;

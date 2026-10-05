@@ -1562,6 +1562,101 @@ const rgb = (s) => s.match(/\d+/g).slice(0, 3).map(Number);
       !horizonTorn.includes(HORIZON_NET), JSON.stringify(horizonTorn));
   }
 
+  // One source through time (OPEN-73): the six stores that can name a source are
+  // joined by the edge and returned oldest-first. Seeded through the page's own
+  // forms — a range that covers the address, a block written on the address
+  // itself, and an exemption for it — so the story the panel prints is the story
+  // this run actually wrote.
+  {
+    const HIST_RANGE = '192.0.2.240/29';  // .240 - .247
+    const HIST_IP = '192.0.2.241';        // inside it
+    // Outside every range this run touches. 192.0.2.248 would not do: the
+    // netblock scene writes and removes 192.0.2.0/24 through the run, and a
+    // change to a /24 really is part of the story of an address inside it — the
+    // surface was right and the assertion had picked the wrong address.
+    const HIST_NONE = '192.31.196.7';
+
+    await page.fill('#blockIp', HIST_RANGE);
+    await page.fill('#blockReason', 'console gate: history range');
+    await page.click('#addBlock');
+    await page.waitForFunction((k) => [...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), HIST_RANGE, { timeout: 15000 }).catch(() => {});
+    await page.fill('#blockIp', HIST_IP);
+    await page.fill('#blockReason', 'console gate: history block');
+    await page.click('#addBlock');
+    await page.waitForFunction((k) => [...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), HIST_IP, { timeout: 15000 }).catch(() => {});
+    await page.fill('#allowMatch', HIST_IP);
+    await page.fill('#allowNote', 'console gate: history allow');
+    await page.fill('#allowTtl', '60');
+    await page.click('#addAllow');
+    await page.waitForFunction((m) => [...document.querySelectorAll('#allow tbody tr')]
+      .some((tr) => (tr.children[0].textContent || '').trim() === m), HIST_IP,
+      { timeout: 15000 }).catch(() => {});
+
+    const historyRows = () => page.$$eval('#historyanswer div', (ds) => ds.map((d) => d.textContent));
+    const askHistory = async (ip) => {
+      await page.evaluate(() => { document.getElementById('historyanswer').textContent = ''; });
+      await page.fill('#historyIp', ip);
+      await page.click('#askHistory');
+      await page.waitForFunction((asked) => (document.getElementById('historyanswer').textContent || '')
+        .indexOf('asked: ' + asked + ' filed as') === 0, ip, { timeout: 15000 }).catch(() => {});
+      return historyRows();
+    };
+
+    const storyBefore = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k).sort());
+    const story = await askHistory(HIST_IP);
+    const rangeLine = story.find((l) => l.includes('\u00b7 range ban \u00b7'));
+    const blockLine = story.find((l) => l.includes('\u00b7 operator block \u00b7'));
+    const allowLine = story.find((l) => l.includes('\u00b7 allow entry \u00b7'));
+    const changeLine = story.find((l) => l.includes('config change') && l.includes(HIST_RANGE));
+
+    check('the story names the block on the address, the range covering it and the exemption',
+      !!rangeLine && !!blockLine && !!allowLine, JSON.stringify(story));
+    check('the range is in the story because it covers the address, and says so',
+      !!rangeLine && rangeLine.includes(HIST_RANGE)
+        && /covers this address/.test(rangeLine) && /in force/.test(rangeLine),
+      JSON.stringify(rangeLine));
+    check('the exemption says it outranks every ban and until when',
+      !!allowLine && /exempted by/.test(allowLine) && /outranks every ban/.test(allowLine)
+        && /console gate: history allow/.test(allowLine), JSON.stringify(allowLine));
+    check('the story is told oldest first, not in the order the rows were written',
+      !!rangeLine && !!blockLine && story.indexOf(rangeLine) < story.indexOf(blockLine),
+      JSON.stringify(story.filter((l) => /\u00b7 (range ban|operator block|allow entry) \u00b7/.test(l))));
+    check('a change to the range that covers this address is part of this address\u2019s story',
+      !!changeLine, JSON.stringify(story.filter((l) => l.includes('config change'))));
+    check('the header names the key the address is filed under and counts what was searched',
+      /^asked: 192\.0\.2\.241 filed as 192\.0\.2\.241 - \d+ events - searched: block 1, range 1, allow 1, alert \d+, change \d+, seen \d+$/.test(story[0] || ''),
+      JSON.stringify(story[0]));
+
+    const empty = await askHistory(HIST_NONE);
+    check('an address with nothing recorded is answered in words, with the counts of what was searched',
+      /^asked: 192\.31\.196\.7 filed as 192\.31\.196\.7 - 0 events - searched: block 0, range 0, allow 0, alert 0, change 0, seen 0$/.test(empty[0] || '')
+        && empty.some((l) => /nothing recorded about this source/.test(l)),
+      JSON.stringify(empty));
+
+    const storyAfter = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k).sort());
+    check('reading a story wrote nothing to the operator list',
+      JSON.stringify(storyAfter) === JSON.stringify(storyBefore), JSON.stringify(storyAfter));
+
+    await page.click(`#allow tbody button[data-act="delallow"][data-k="${
+      await page.$$eval('#allow tbody tr', (trs, t) => {
+        const tr = trs.find((r) => (r.children[0].textContent || '').trim() === t);
+        const b = tr && tr.querySelector('button[data-act="delallow"]');
+        return b ? b.dataset.k : '';
+      }, HIST_IP)}"]`);
+    await page.click(`#blocks tbody button[data-act="delblock"][data-k="${HIST_IP}"]`);
+    await page.click(`#blocks tbody button[data-act="delblock"][data-k="${HIST_RANGE}"]`);
+    await page.waitForFunction((k) => ![...document.querySelectorAll('#blocks tbody button[data-act="delblock"]')]
+      .some((b) => b.dataset.k === k), HIST_RANGE, { timeout: 15000 }).catch(() => {});
+    const torn = await page.$$eval('#blocks tbody button[data-act="delblock"]',
+      (bs) => bs.map((b) => b.dataset.k));
+    check('the history seeds left the operator list the way they were found',
+      !torn.includes(HIST_RANGE) && !torn.includes(HIST_IP), JSON.stringify(torn));
+  }
+
   // A phone in dark mode is the case an operator actually reaches the console
   // from — the address that got them blocked is the one they are typing about.
   // Both halves of this used to be broken and measured: the page overflowed a

@@ -1030,6 +1030,115 @@ b=json.load(open("/tmp/hor-blocks2.json")); r=json.load(open("/tmp/hor-rules2.js
 print(len([x for x in b if x["sourceKey"] in ("192.0.2.151","192.0.2.152/29")]),
       len([x for x in r if x["pattern"]=="/horizon-gate*"]))')"
 
+# One source through time (OPEN-73). Every record is dated and every one is in
+# this database — the range, the block, the exemption, the change records, the
+# alerts — but they sit in six tables, so an operator rebuilding the story gets
+# whichever listing they opened last. The order is the answer: "the exemption,
+# then the ban" and "the ban, then the exemption" are different incidents.
+echo '- one source through time'
+HIS_IP=192.0.2.171
+HIS_NET=192.0.2.168/29        # .168 - .175
+HIS_NONE=192.31.196.7         # outside every range this run writes
+history() { curl -s -H "X-Admin-Token: $TOKEN" \
+  "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=$1${2:+&$2}"; }
+hist_counts() {
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/his-blocks.json
+  curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" -o /tmp/his-allow.json
+  python3 -c '
+import json
+b=json.load(open("/tmp/his-blocks.json")); a=json.load(open("/tmp/his-allow.json"))
+print(len(b), len(a))'
+}
+check 'the operator bans the network, then the address inside it, then exempts it' '204 204 204' \
+  "$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HIS_NET"'","reason":"history netblock"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"ip":"'"$HIS_IP"'","reason":"history address"}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks") \
+$(code -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
+       --data-binary '{"match":"'"$HIS_IP"'","note":"history allow","expiresInMinutes":60}' \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow")"
+check 'the story names the block, the range covering the address and the exemption' yes \
+  "$(history "$HIS_IP" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+k=[e["kind"] for e in d["events"]]
+print("yes" if d["sourceKey"]=="192.0.2.171" and d["scope"]=="database"
+      and all(x in k for x in ("range ban","operator block","allow entry","config change"))
+      else "no")')"
+check 'the story is told oldest first, whatever order the rows were written in' yes \
+  "$(history "$HIS_IP" | python3 -c '
+import json,sys
+stamps=[e["at"] for e in json.load(sys.stdin)["events"]]
+print("yes" if len(stamps) >= 6 and stamps == sorted(stamps) else "no")')"
+check 'the range is in the story because it covers the address, and says so' yes \
+  "$(history "$HIS_IP" | python3 -c '
+import json,sys
+e=[x for x in json.load(sys.stdin)["events"] if x["kind"]=="range ban"]
+r=e[0] if e else None
+print("yes" if r and r["match"]=="192.0.2.168/29" and r["inForce"]
+      and "covers this address" in r["what"] and r["detail"]=="history netblock" else "no")')"
+check 'the exemption says it outranks every ban and until when it stops' yes \
+  "$(history "$HIS_IP" | python3 -c '
+import json,sys
+e=[x for x in json.load(sys.stdin)["events"] if x["kind"]=="allow entry"]
+r=e[0] if e else None
+print("yes" if r and r["inForce"] and r["expiresAt"] and r["detail"]=="history allow"
+      and "outranks every ban" in r["what"] else "no")')"
+check 'a change to the range that covers this address is part of this address story' yes \
+  "$(history "$HIS_IP" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+ch=[x for x in d["events"] if x["kind"]=="config change"]
+print("yes" if any(x["match"]=="192.0.2.168/29" for x in ch)
+      and d["searched"]["change"] >= 2 else "no")')"
+check 'the answer counts what it searched, not only what it found' '1 1 1' \
+  "$(history "$HIS_IP" | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["searched"]
+print(s["block"], s["range"], s["allow"])')"
+check 'a limit says how much it left out' yes \
+  "$(history "$HIS_IP" "limit=2" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print("yes" if d["shown"]==2 and len(d["events"])==2 and d["truncated"] and d["count"]>2 else "no")')"
+check 'an address with nothing recorded is answered in words, with the counts beside it' yes \
+  "$(history "$HIS_NONE" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+s=d["searched"]
+print("yes" if d["count"]==0 and not d["events"] and not any(s.values())
+      and "nothing recorded" in d["note"] else "no")')"
+check 'a window or a limit it cannot answer with is refused by name' '400 400 400 400 400' \
+  "$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=$HIS_IP&within=0") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=$HIS_IP&limit=0") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=192.0.2") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/history?within=60") \
+$(code -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=$HIS_IP&nonsense=1")"
+check 'the read-only token reads a story, no token does not' '200 401' \
+  "$(code -H "X-Admin-Token: $RO_TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=$HIS_IP") \
+$(code "http://127.0.0.1:$EDGE_PORT/admin-api/history?ip=$HIS_IP")"
+check 'asking it six times wrote nothing: the listings hold the same rows' \
+  "$(hist_counts)" \
+  "$(for _ in 1 2 3 4 5 6; do history "$HIS_IP" >/dev/null; history "$HIS_NONE" >/dev/null; done; hist_counts)"
+HIS_ALLOW_ID="$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" \
+  | python3 -c 'import sys,json;print([a["id"] for a in json.load(sys.stdin) if a["match"]=="192.0.2.171"][0])')"
+check 'the scene cleans itself' '0 0' \
+  "$(code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=$HIS_IP" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?key=${HIS_NET//\//%2F}" >/dev/null; \
+     code -X DELETE -H "X-Admin-Token: $TOKEN" \
+       "http://127.0.0.1:$EDGE_PORT/admin-api/allow/$HIS_ALLOW_ID" >/dev/null; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?live=false" -o /tmp/his-blocks2.json; \
+     curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/allow?live=false" -o /tmp/his-allow2.json; \
+     python3 -c '
+import json
+b=json.load(open("/tmp/his-blocks2.json")); a=json.load(open("/tmp/his-allow2.json"))
+print(len([r for r in b if r["sourceKey"] in ("192.0.2.171","192.0.2.168/29")]),
+      len([r for r in a if r["match"]=="192.0.2.171"]))')"
+
 echo '- admin surface'
 check 'no token is refused' 401 "$(code "http://127.0.0.1:$EDGE_PORT/admin-api/blocks")"
 check 'the policy is readable' Enforce \

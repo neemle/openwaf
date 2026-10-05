@@ -431,6 +431,9 @@ GET    /admin-api/expiring?within=  what stops being enforced inside the window
                                     (1..1440 min, 30 by default), each row
                                     carrying what the engine WOULD answer for that
                                     source with only that entry removed
+GET    /admin-api/history?ip=       one source's story: every dated record naming
+                                    it or covering its address, oldest first
+                                    (within=1..129600 min, 7d default; limit=200)
 ```
 
 `?source=` on `/admin-api/blocks` is a provenance filter, and it used to accept
@@ -1369,6 +1372,58 @@ it answers about every edge that shares that store. A `within` out of bounds is 
 everywhere else on the surface, and the read-only token can ask it — it writes
 nothing, and six asks leave every counter and every row where they were.
 
+### One source through time
+
+`GET /admin-api/history?ip=<address>` answers the Monday question the other two
+surfaces do not. The dossier says what this edge knows about an address **now**;
+the horizon says what changes **soon**; this says what already happened to that
+source, **in the order it happened**.
+
+```
+GET /admin-api/history?ip=203.0.113.69
+{ "ip": "203.0.113.69", "sourceKey": "203.0.113.69",
+  "window": { "withinMinutes": 10080, "since": "...", "until": "..." },
+  "scope": "database", "count": 6, "shown": 6, "truncated": false,
+  "events": [
+    { "at": "...", "kind": "range ban", "what": "the operator banned 203.0.113.64/29, which covers this address",
+      "detail": "netblock scanning the site", "inForce": true, "expiresAt": null },
+    { "at": "...", "kind": "config change", "what": "block added: 203.0.113.64/29",
+      "detail": "netblock scanning the site", "inForce": null },
+    { "at": "...", "kind": "allow entry", "what": "exempted by \"203.0.113.69\" — an exemption outranks every ban",
+      "detail": "ticket 441", "inForce": false, "expiresAt": "..." },
+    { "at": "...", "kind": "alert", "what": "alert server_error_streak raised ×3", "detail": "..." },
+    { "at": "...", "kind": "engine ban", "what": "this edge banned the source itself",
+      "detail": "3 consecutive refusals (400-499) within 5 min; last 404 /wp-login.php",
+      "inForce": true, "expiresAt": "..." },
+    { "at": "...", "kind": "seen", "what": "last seen — answered 403 on /anything",
+      "detail": "4 refusals counted, worst run 3 in a row", "inForce": null } ],
+  "searched": { "block": 1, "range": 1, "allow": 1, "alert": 1, "change": 2, "observation": 1 } }
+```
+
+**The order is the answer.** "The exemption, then the ban" and "the ban, then the
+exemption" are different incidents, and an operator assembling this from six
+listings gets whichever one they opened last. Rows come oldest-first whatever
+order the writes happened in, and the sort is asserted that way.
+
+**A range is in the story because it covers the address, not because a row names
+it.** The same distinction the dossier had to learn: no row says
+`203.0.113.69`, and the `/29` that refuses it is still part of its history — as
+is the change record for that `/29`, because a change to the range is a change to
+this source's conditions.
+
+**`inForce` is null for the kinds that are events, not states.** An alert, a
+change record and a sighting do not answer "is it in force"; printing `false`
+would say the alert had been switched off. Expired rows stay in the story and
+carry `inForce: false` with their `expiresAt`: "this exemption stopped exempting
+on Tuesday" is part of what happened, not a row to hide.
+
+**`searched` says what was looked at**, so an empty story is distinguishable from
+a surface that read nothing: "nothing recorded about this source" and "this edge
+holds no records at all" are different answers. The window is 1..129600 minutes
+(7 days by default, because that is how long the observations and alerts that make
+up most of a story are kept); `limit` is 200 by default and says how much it left
+out. The read-only token can ask it, and six asks write nothing.
+
 ## Console
 
 `GET /admin` serves a single page over those endpoints — mode and snapshot age,
@@ -1419,6 +1474,13 @@ instead of guessing at one. The window is checked on the page before the call
 goes out, and the answer box is emptied first and headed with the window that was
 asked for, so neither a scene nor an operator on a slow link can read the previous
 answer as the new one.
+Under the horizon sits the story (OPEN-73): the same address box and one button,
+and the page prints the joined timeline oldest-first — the range that covers the
+address, the block written on it, the exemption, the alerts, the operator's own
+change records and the sightings — each line stamped, marked `in force` or
+`EXPIRED …`, with the reason the row carries. The header names the key the address
+is filed under and counts what was searched, so an address with nothing recorded
+reads as an answer rather than as a broken panel.
 It also writes, with the two controls an incident actually reaches for: block
 one address or netblock with a reason, and allowlist an address or CIDR with a
 note and an optional expiry (the "my customer is locked out" control — an allow
@@ -1608,9 +1670,10 @@ into one green line. macOS host, this tree, re-measured 2026-10-05 with the dura
 alert-push queue, the config transfer, the second token, the startup refusals, the change
 log and that log on the console, the operator's ranges, the netblock watch and
 the per-path request budgets, the volume answer of the dry run, one address
-answered in one call, the sources a budget is pausing and the enforcement horizon:
-build 0 warnings / 0 errors, unit **377/377**, integration **375/375 in 35 s**,
-console **142 assertions, 0 failed**, smoke **passed 217, failed 0**, and compose **324 passed,
+answered in one call, the sources a budget is pausing, the enforcement horizon and one
+source told in order:
+build 0 warnings / 0 errors, unit **377/377**, integration **383/383 in 34 s**,
+console **151 assertions, 0 failed**, smoke **passed 230, failed 0**, and compose **331 passed,
 0 failed** against the built image at 262 MB, 0 containers left behind. One integration run and
 four console runs earned their keep in this cycle. The integration run caught a product
 defect, not a test one: the alert push queue's worker was registered as a hosted service
@@ -1634,7 +1697,11 @@ could not retry past a one-hour ban. Those bans are now cleared by name
 (`?source=engine&key=`), which leaves the engine bans the netblock scene reads standing,
 and this cycle found the same trap twice more in the budget scene: it cleared the ban
 *after* the probe the ban was failing, and its reopen retry loop banned itself three
-refusals deep. The smoke story from the
+refusals deep. One assertion had to be moved rather than the product: the history scene
+asked for the story of an address "with nothing recorded" and got 34 change records,
+because the netblock scene writes and removes `192.0.2.0/24` through the run and a
+change to a /24 really is part of the story of every address inside it — the surface was
+right and the assertion had picked an address that was not outside anything. The smoke story from the
 previous cycle is kept here because the numbers are read next to it: the edge used
 to be started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
