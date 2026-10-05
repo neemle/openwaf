@@ -129,15 +129,24 @@ public sealed class PillarFailureVisibilityTests
     [Fact]
     public async Task The_snapshot_age_is_measured_against_the_ttl_it_is_supposed_to_respect()
     {
-        // A TTL of one second with no traffic is the honest way to ask "is this
-        // snapshot older than the bound the process refuses to start without" —
-        // the refresh is driven off the request path, so nothing refreshes it.
-        await using var f = new EdgeFixture(refreshTtlSeconds: 1);
+        // A short TTL with no traffic is the honest way to ask "is this snapshot
+        // older than the bound the process refuses to start without" — the refresh
+        // is driven off the request path, so nothing refreshes it while nobody is
+        // asking. The TTL is 10 rather than 1 because the first assertion is about
+        // the age at the moment of the first read, and that age already includes
+        // however long the fixture took to come up: measured on a loaded machine
+        // (OPEN-76), a one-second bound was already blown by WebApplicationFactory
+        // start-up before the assertion ran, and the test went red on a snapshot
+        // that was honestly stale. Ten seconds is a bound start-up cannot blow and
+        // still short enough that the wait below is a wait and not a fixture.
+        await using var f = new EdgeFixture(refreshTtlSeconds: 10);
         var first = await StateAsync(f);
         Assert.False(first.Body.GetProperty("snapshotStale").GetBoolean());
         Assert.Equal(0, first.Body.GetProperty("snapshotRefreshFailures").GetInt32());
 
-        await Task.Delay(2500);
+        // Past the TTL, and by enough margin that scheduling cannot land this read
+        // inside the window it is supposed to have left.
+        await Task.Delay(13_000);
         var later = await StateAsync(f);
         Assert.True(later.Body.GetProperty("snapshotStale").GetBoolean(),
             $"age {later.Body.GetProperty("snapshotAgeSeconds")} over a ttl of {later.Body.GetProperty("snapshotTtlSeconds")}: {later.Text}");

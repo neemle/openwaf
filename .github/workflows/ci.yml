@@ -409,12 +409,28 @@ jobs:
           EDGE: http://${{ env.OPENWAF_EDGE_HOST }}:8090
         run: ./scripts/ci-gates.sh console
 
-      # always(): the failure case is the one worth looking at.
-      - name: Publish the console screenshots
+      # Not an artifact upload, and that is a measurement rather than a
+      # preference. Run 2370 (head 36d9338) drove the page through every
+      # assertion — `console check: all assertions passed` — and the job still
+      # went red one step later: `actions/upload-artifact@v4` reports
+      # `@actions/artifact v2.0.0+, upload-artifact@v4+ and download-artifact@v4+
+      # are not currently supported on GHES`, which is what Gitea's runner looks
+      # like to that action. The other pipeline on this instance says the same
+      # thing about the same instance: "actions/upload-artifact is not mirrored on
+      # git.vezha.io" (tskr, .gitea/workflows/ci.yml). So the evidence this job
+      # owes is in the log: the gate already prints every assertion with the value
+      # it read, and the step below names each screenshot with its size and hash
+      # so a reader can tell which picture the log describes.
+      - name: Report the console screenshots
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: console-evidence
-          path: console-evidence*.png
-          if-no-files-found: warn
-          retention-days: 14
+        run: |
+          set -eu
+          seen=0
+          for f in console-evidence.png console-evidence.phone.png; do
+            if [ -f "$f" ]; then
+              seen=1
+              printf 'screenshot %s - %s bytes - sha256 %s\n' \
+                "$f" "$(wc -c < "$f" | tr -d ' ')" "$(sha256sum "$f" | cut -d' ' -f1)"
+            fi
+          done
+          [ "$seen" -eq 1 ] || echo "no screenshot was written: the gate never reached the page"
