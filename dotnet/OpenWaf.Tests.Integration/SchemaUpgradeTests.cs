@@ -1,7 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore.Migrations;
+using OpenWaf.Infrastructure.Persistence;
 
 namespace OpenWaf.Tests.Integration;
 
@@ -32,6 +35,18 @@ public sealed class SchemaUpgradeTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
     }
+
+    /// <summary>
+    /// How many migrations the shipped assembly carries. The baseline test wants
+    /// this number to come from the same place the upgrader reads it, so adding a
+    /// migration never turns a working upgrade into a red test.
+    /// </summary>
+    private static int MigrationCount() =>
+        typeof(OpenWafDbContext).Assembly
+            .GetTypes()
+            .Count(t => !t.IsAbstract
+                && typeof(Migration).IsAssignableFrom(t)
+                && t.GetCustomAttribute<MigrationAttribute>() is not null);
 
     /// <summary>
     /// The host starts on first use, and the schema step runs when it starts — so
@@ -234,10 +249,15 @@ public sealed class SchemaUpgradeTests
             {
                 var state = await StateAsync(second);
                 Assert.Equal("migrate", state.GetProperty("schemaStrategy").GetString());
-                // Both migrations are demonstrably applied to a database that
+                // Every migration is demonstrably applied to a database that
                 // already has every table they describe, so nothing is left to
-                // run — and that is stated as a number, not assumed.
-                Assert.Equal(2, state.GetProperty("schemaMigrationsBaselined").GetInt32());
+                // run — and that is stated as a number, not assumed. The number
+                // is counted from the migrations assembly, not typed here: a
+                // literal would make the next migration fail this test with a
+                // passing product.
+                Assert.Equal(
+                    MigrationCount(),
+                    state.GetProperty("schemaMigrationsBaselined").GetInt32());
                 Assert.Equal(0, state.GetProperty("schemaMigrationsApplied").GetInt32());
                 Assert.Empty(state.GetProperty("schemaMissingTables").EnumerateArray());
             }

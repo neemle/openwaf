@@ -1,5 +1,7 @@
-using System.Threading.Channels;
 using System.Net.Http.Json;
+using System.Threading.Channels;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenWaf.Domain.Security;
@@ -7,37 +9,62 @@ using OpenWaf.Domain.Security;
 namespace OpenWaf.Infrastructure.Persistence;
 
 /// <summary>
-/// Pushes the alerts the edge already raised to one HTTP endpoint, so an
-/// outage at 03:00 reaches something that acts on it instead of waiting for an
-/// operator to open a page (OPEN-53).
+/// Tells somebody about the alerts the edge raised (OPEN-53), and keeps trying
+/// until it can (OPEN-60).
 ///
 /// The alerting pillar used to end at a table. That is the same posture this
 /// project removed for blocking — "blocking is usually manual: a human notices
 /// abuse and adds an IP. That never fires at 3am" — applied to alerts: the row
 /// exists, is correct, and is read by nobody until the morning.
 ///
-/// Three properties, each because the alternative was measured elsewhere in
-/// this codebase:
-///  * It never runs on the request path. Alerts are raised from the response
-///    path; a webhook that is slow or down must not slow or break the response.
-///    The queue is bounded, and an alert dropped because the queue was full is
-///    counted, not silently lost.
-///  * The database row stays the record of truth. A failed push does not undo
-///    an alert, and the alert table is still what the operator reads.
-///  * The endpoint is counted like every other write side pillar — consecutive
-///    failures, entries lost, last error, last success — because a push that
-///    has been failing for a week is otherwise indistinguishable from a quiet
-///    night.
+/// The first version of the push fixed that and introduced a quieter hole: the
+/// queue of "not pushed yet" was a channel in one process, so a delivery got
+/// three attempts inside one attempt, and then it was gone for good. An endpoint
+/// down for ten minutes swallowed every alert raised in that window, and a
+/// restart swallowed everything still waiting. Measured here rather than assumed:
+/// with the endpoint refusing, the alert row was there, the counter said the push
+/// failed, and nothing ever asked again.
+///
+/// So the queue is a table now. Three properties follow from that and each is a
+/// decision:
+///
+///  * <b>Eventually, across a restart.</b> A row that is still owed is picked up
+///    by the next process that starts, which is the difference between "the
+///    endpoint was down during the outage" and "the operator was never told".
+///  * <b>Bounded, and honest about the bound.</b> Attempts are configuration,
+///    validated at startup; when they run out the row records that, and the
+///    surface says how many were given up. A counter that cannot tell "still
+///    retrying" from "stopped retrying" is the blindness this item removes.
+///  * <b>Claimed before it is sent.</b> Two edges sharing one database would
+///    otherwise push the same alert twice, and a duplicate page at 03:00 is not a
+///    harmless bug. A claim left by a process that died is taken over after a
+///    bounded window, so a crash delays a delivery rather than losing it.
+///
+/// The database row of the alert stays the record of truth: a refused push does
+/// not undo an alert, and the request path never waits on the webhook.
 /// </summary>
 public sealed class AlertNotifier : BackgroundService
 {
     public const string Pillar = "alertWebhook";
 
-    /// <summary>How long one push may take. Out of range refuses startup rather
-    /// than falling back: a 0-second timeout drops every push, and a 600-second
-    /// one parks a queue worker on a dead endpoint — the same reasoning as
+    /// <summary>How long one HTTP attempt may take. Out of range refuses startup
+    /// rather than falling back: a 0-second timeout drops every push, and a
+    /// 600-second one parks the worker on a dead endpoint — the same reasoning as
     /// <c>OpenWaf:State:RefreshTtlSeconds</c>.</summary>
     public const int TimeoutSecondsFloor = 1, TimeoutSecondsCeiling = 60;
+
+    /// <summary>How often the worker looks for owed deliveries. Not on any
+    /// request path, and a fresh enqueue wakes it immediately, so this is only
+    /// the ceiling on how long a delivery waits when nothing else is happening.</summary>
+    private const int PollSeconds = 2;
+    private const int BatchSize = 20;
+
+    /// <summary>How often the cached queue counts are refreshed. <c>/metrics</c>
+    /// reads the cache rather than issuing a query per scrape — the metrics
+    /// endpoint's rule is that it never leans on the database — so the gauge is
+    /// labelled with that bound. <c>/admin-api/state</c> reads the table, because
+    /// an operator asking directly should get the current answer.</summary>
+    private static readonly TimeSpan CountsRefresh = TimeSpan.FromSeconds(5);
 
     public static int ParseTimeoutSeconds(string? configured)
     {
@@ -50,62 +77,97 @@ public sealed class AlertNotifier : BackgroundService
         return seconds;
     }
 
-    /// <summary>The queue is bounded on purpose. An edge under a 5xx storm can
-    /// raise alerts faster than a third-party endpoint accepts them; an
-    /// unbounded queue turns an outage into an out-of-memory process. Overflow
-    /// is counted as lost pushes — the alert row still exists.</summary>
-    private const int QueueCapacity = 1000;
-
-    private readonly Channel<EdgeAlert> _queue =
-        Channel.CreateBounded<EdgeAlert>(new BoundedChannelOptions(QueueCapacity)
-        {
-            // Wait, not DropWrite — and nothing here ever awaits a write. The
-            // mode is chosen for what TryWrite does when the queue is full: in
-            // Wait mode it returns false, so the overflow is counted; in
-            // DropWrite mode it returns true and the alert vanishes with no
-            // trace (measured, not assumed — the first version of this class
-            // used DropWrite and its own test caught the silence). The response
-            // path stays safe because it calls TryWrite, which cannot block.
-            FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true
-        });
-
+    private readonly IServiceScopeFactory _scopeFactory;
     private readonly DurabilityHealth _health;
     private readonly ILogger<AlertNotifier> _log;
     private readonly string? _url;
     private readonly HttpClient _http;
+    private readonly int _maxAttempts;
+    private readonly int _retryBaseSeconds;
+
+    /// <summary>Identifies this process in a claim. Machine plus pid plus a
+    /// random suffix, because two edges on one host share a pid namespace in a
+    /// container and a stale claim has to name who left it.</summary>
+    private readonly string _processId =
+        $"{Environment.MachineName}-{Environment.ProcessId}-{Guid.NewGuid().ToString("N")[..8]}";
+
+    private readonly Channel<byte> _wake = Channel.CreateBounded<byte>(
+        new BoundedChannelOptions(16) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
+
+    private volatile PushQueueCounts _counts = new(0, 0, 0, null, null);
+    private DateTimeOffset _countsAt = DateTimeOffset.MinValue;
 
     /// <summary>Host only, never the URL: webhook URLs routinely carry the
     /// secret in the path, and this is echoed to the operator page and the log.</summary>
     public string? WebhookHost { get; }
     public bool IsConfigured => _url is not null;
 
-    public AlertNotifier(DurabilityHealth health, ILogger<AlertNotifier> log, string? webhookUrl, int timeoutSeconds)
+    /// <summary>The queue as this process last measured it. Cached on purpose:
+    /// <c>/metrics</c> and <c>/admin-api/state</c> read it without touching the
+    /// database, so a scrape cannot become a query per poll.</summary>
+    public PushQueueCounts Counts => _counts;
+
+    public AlertNotifier(
+        IServiceScopeFactory scopeFactory, DurabilityHealth health, ILogger<AlertNotifier> log,
+        string? webhookUrl, int timeoutSeconds, int maxPushAttempts, int retryBaseSeconds)
     {
+        _scopeFactory = scopeFactory;
         _health = health;
         _log = log;
         _url = string.IsNullOrWhiteSpace(webhookUrl) ? null : webhookUrl.Trim();
         WebhookHost = _url is null ? null : new Uri(_url).Host;
+        _maxAttempts = maxPushAttempts;
+        _retryBaseSeconds = retryBaseSeconds;
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
     }
 
-    /// <summary>Called by <see cref="AlertWriter"/> after the row is durably
-    /// written. Never blocks: a full queue drops this push and counts it.</summary>
-    public void Enqueue(EdgeAlert alert)
+    /// <summary>Queue one delivery, durably. Returns false when the queue itself
+    /// could not be written, which is a lost delivery and is counted as one —
+    /// the alert row still exists, so what is lost is the telling.</summary>
+    public async Task<bool> EnqueueAsync(EdgeAlert alert, CancellationToken ct = default)
     {
-        if (_url is null) return;
-        if (!_queue.Writer.TryWrite(alert))
-            _health.RecordFailure(Pillar, "the push queue was full; the alert exists in the table but was not pushed", 1);
+        if (_url is null) return false;
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            db.AlertPushes.Add(new AlertPush
+            {
+                AlertId = alert.Id,
+                Kind = alert.Kind,
+                SourceKey = alert.SourceKey,
+                Count = alert.Count,
+                LastStatusCode = alert.LastStatusCode,
+                LastPath = alert.LastPath,
+                Detail = alert.Detail,
+                AlertCreatedAt = alert.CreatedAt,
+                CreatedAt = DateTimeOffset.UtcNow,
+                NextAttemptAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync(ct);
+            _wake.Writer.TryWrite(0);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _health.RecordFailure(Pillar, $"the delivery could not be queued: {ex.Message}", 1);
+            _log.LogWarning(ex, "AlertNotifier: could not queue a {Kind} delivery for {Key}.", alert.Kind, alert.SourceKey);
+            return false;
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (_url is null) return;
-        await foreach (var alert in _queue.Reader.ReadAllAsync(stoppingToken))
+
+        // Nothing is replayed from memory on purpose: whatever this process was
+        // holding is in the table, and whatever a previous process left is picked
+        // up here. That is the whole of "eventually".
+        while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await PushAsync(alert, stoppingToken);
+                await DrainAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -113,58 +175,181 @@ public sealed class AlertNotifier : BackgroundService
             }
             catch (Exception ex)
             {
-                // The third attempt threw — a timeout, a refused connection. A
-                // delivery was lost, not a record: the alert row is in the
-                // table either way, so nothing is counted as entries lost.
+                // The queue itself is unreachable. Counted, because a worker that
+                // cannot read its own queue is the same blindness as an endpoint
+                // that is down, and quieter.
                 _health.RecordFailure(Pillar, ex);
-                _log.LogWarning(ex, "AlertNotifier: could not push a {Kind} alert to {Host}.", alert.Kind, WebhookHost);
+                _log.LogWarning(ex, "AlertNotifier: the delivery queue could not be read.");
             }
+
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            wait.CancelAfter(TimeSpan.FromSeconds(PollSeconds));
+            try { _ = await _wake.Reader.ReadAsync(wait.Token); }
+            catch (OperationCanceledException) { }
         }
     }
 
-    private async Task PushAsync(EdgeAlert alert, CancellationToken ct)
+    /// <summary>One pass over the owed deliveries: claim a batch atomically, then
+    /// send each one.</summary>
+    private async Task DrainAsync(CancellationToken ct)
     {
-        // Three attempts, short backoff. A webhook that answers 500 once is
-        // usually a blip at the other end; one that answers 500 three times is
-        // a broken endpoint, and the counters say so rather than the log.
-        for (var attempt = 1; ; attempt++)
+        var now = DateTimeOffset.UtcNow;
+        var staleClaim = now - PushRetryPolicy.ClaimReclaimWindow;
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+
+        var due = await db.AlertPushes
+            .Where(p => p.PushedAt == null && p.GivenUpAt == null
+                        && (p.NextAttemptAt == null || p.NextAttemptAt <= now)
+                        && (p.ClaimedBy == null || p.ClaimedAt == null || p.ClaimedAt <= staleClaim))
+            .OrderBy(p => p.Id)
+            .Select(p => p.Id)
+            .Take(BatchSize)
+            .ToListAsync(ct);
+
+        if (due.Count > 0)
         {
-            try
+            // The guard is in the UPDATE, not in the code around it: two edges
+            // reading the same due list at the same moment must end up with the
+            // row claimed by exactly one of them, and the loser simply finds
+            // nothing of its own to send.
+            await db.AlertPushes
+                .Where(p => due.Contains(p.Id) && p.PushedAt == null && p.GivenUpAt == null
+                            && (p.ClaimedBy == null || p.ClaimedAt == null || p.ClaimedAt <= staleClaim))
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(p => p.ClaimedBy, _processId)
+                    .SetProperty(p => p.ClaimedAt, now), ct);
+
+            var rows = await db.AlertPushes
+                .Where(p => due.Contains(p.Id) && p.ClaimedBy == _processId)
+                .OrderBy(p => p.Id)
+                .ToListAsync(ct);
+
+            // Saved per row rather than once per batch: a process killed between
+            // two deliveries must not lose the record of the one it already made,
+            // because that record is what decides whether the next process retries
+            // it or gives up on it.
+            foreach (var row in rows)
             {
-                using var response = await _http.PostAsJsonAsync(_url!, new
-                {
-                    kind = alert.Kind,
-                    sourceKey = alert.SourceKey,
-                    count = alert.Count,
-                    lastStatusCode = alert.LastStatusCode,
-                    lastPath = alert.LastPath,
-                    createdAt = alert.CreatedAt,
-                    detail = alert.Detail
-                }, ct);
-                if (response.IsSuccessStatusCode)
-                {
-                    _health.RecordSuccess(Pillar, 1);
-                    return;
-                }
-                if (attempt >= 3)
-                {
-                    // Named with the status, because "the push failed" is not
-                    // actionable and "the endpoint answered 404" is. Nothing is
-                    // counted as lost here: the alert row is in the table and
-                    // the operator can still read it, so what this costs is a
-                    // delivery, not a record. EntriesLost stays reserved for
-                    // the one case where the push is gone for good — a queue
-                    // that filled faster than the endpoint drains it.
-                    _health.RecordFailure(Pillar,
-                        $"the endpoint answered {(int)response.StatusCode}");
-                    return;
-                }
-            }
-            catch (Exception ex) when (attempt < 3 && !ct.IsCancellationRequested)
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
-                _log.LogDebug(ex, "AlertNotifier: push attempt {Attempt} failed; retrying.", attempt);
+                await DeliverAsync(db, row, now, ct);
+                await db.SaveChangesAsync(ct);
             }
         }
+
+        await RefreshCountsAsync(db, now, ct);
+    }
+
+    private async Task DeliverAsync(OpenWafDbContext db, AlertPush row, DateTimeOffset now, CancellationToken ct)
+    {
+        var (ok, error) = await TryPushAsync(row, ct);
+        row.Attempts++;
+        row.ClaimedBy = null;
+        row.ClaimedAt = null;
+        row.LastError = error;
+
+        if (ok)
+        {
+            row.PushedAt = now;
+            row.NextAttemptAt = null;
+            _health.RecordSuccess(Pillar, 1);
+            return;
+        }
+
+        if (PushRetryPolicy.HasGivenUp(row.Attempts, _maxAttempts))
+        {
+            // The one case where a delivery is gone for good, so it is the one
+            // case counted as lost. The alert row is still there; what is lost is
+            // that nobody was told, and the surface has to be able to say so.
+            row.GivenUpAt = now;
+            row.NextAttemptAt = null;
+            // The row says why it stopped, not only what the last attempt said,
+            // because the row is what an operator reads an hour later.
+            row.LastError = $"gave up after {row.Attempts} attempts: {error}";
+            _health.RecordFailure(Pillar, $"gave up after {row.Attempts} attempts: {error}", 1);
+            _log.LogWarning(
+                "AlertNotifier: gave up pushing a {Kind} alert to {Host} after {Attempts} attempts ({Error}).",
+                row.Kind, WebhookHost, row.Attempts, error);
+            return;
+        }
+
+        row.NextAttemptAt = now + PushRetryPolicy.NextDelay(row.Attempts, _retryBaseSeconds);
+        _health.RecordFailure(Pillar, error ?? "the push failed");
+        _log.LogDebug("AlertNotifier: attempt {Attempt} for a {Kind} alert failed ({Error}); next try at {Next}.",
+            row.Attempts, row.Kind, error, row.NextAttemptAt);
+    }
+
+    /// <summary>One HTTP attempt. The retry policy lives in the queue now, so the
+    /// old three-tries-in-a-row loop is gone: a durable backoff and an in-line
+    /// backoff are the same decision made twice, and the one that survives a
+    /// restart is the one worth keeping.</summary>
+    private async Task<(bool Ok, string? Error)> TryPushAsync(AlertPush row, CancellationToken ct)
+    {
+        try
+        {
+            using var response = await _http.PostAsJsonAsync(_url!, new
+            {
+                kind = row.Kind,
+                sourceKey = row.SourceKey,
+                count = row.Count,
+                lastStatusCode = row.LastStatusCode,
+                lastPath = row.LastPath,
+                createdAt = row.AlertCreatedAt,
+                detail = row.Detail,
+                attempts = row.Attempts + 1
+            }, ct);
+
+            if (response.IsSuccessStatusCode) return (true, null);
+            // Named with the status, because "the push failed" is not actionable
+            // and "the endpoint answered 404" is.
+            return (false, $"the endpoint answered {(int)response.StatusCode}");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task RefreshCountsAsync(OpenWafDbContext db, DateTimeOffset now, CancellationToken ct)
+    {
+        if (now - _countsAt < CountsRefresh) return;
+        _counts = await PushQueueCounts.QueryAsync(db, ct);
+        _countsAt = now;
+    }
+
+    /// <summary>For the surfaces and the tests: the queue as the database holds
+    /// it, not as this process last cached it.</summary>
+    public async Task<PushQueueCounts> ReadCountsAsync(CancellationToken ct = default)
+    {
+        if (_url is null) return new PushQueueCounts(0, 0, 0, null, null);
+        using var scope = _scopeFactory.CreateScope();
+        return await PushQueueCounts.QueryAsync(scope.ServiceProvider.GetRequiredService<OpenWafDbContext>(), ct);
+    }
+
+    /// <summary>Force one pass, for tests and for an operator who wants the queue
+    /// drained now rather than on the next poll.</summary>
+    public Task PumpAsync(CancellationToken ct = default) => DrainAsync(ct);
+}
+
+/// <summary>The push queue in four numbers and one error. Every one of them is a
+/// count of rows rather than an in-process counter, so the answer survives a
+/// restart and agrees between edges sharing the database.</summary>
+public sealed record PushQueueCounts(
+    int Pending, int Delivered, int GivenUp, string? LastError, DateTimeOffset? OldestPendingAt)
+{
+    public static async Task<PushQueueCounts> QueryAsync(OpenWafDbContext db, CancellationToken ct)
+    {
+        var pending = db.AlertPushes.Where(p => p.PushedAt == null && p.GivenUpAt == null);
+        return new PushQueueCounts(
+            await pending.CountAsync(ct),
+            await db.AlertPushes.CountAsync(p => p.PushedAt != null, ct),
+            await db.AlertPushes.CountAsync(p => p.GivenUpAt != null, ct),
+            await db.AlertPushes.Where(p => p.LastError != null)
+                .OrderByDescending(p => p.Attempts).Select(p => p.LastError).FirstOrDefaultAsync(ct),
+            await pending.OrderBy(p => p.CreatedAt).Select(p => p.CreatedAt).FirstOrDefaultAsync(ct));
     }
 }

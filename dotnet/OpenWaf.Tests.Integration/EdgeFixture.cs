@@ -40,6 +40,8 @@ internal sealed class EdgeFixture : IAsyncDisposable
         bool sharedStreaks = false,
         string? alertWebhookPath = null,
         int? alertWebhookTimeoutSeconds = null,
+        int? maxPushAttempts = null,
+        int? pushRetrySeconds = null,
         string rate = "Off",
         int rateLimitPerWindow = 100,
         double rateWindowSeconds = 60,
@@ -85,6 +87,13 @@ internal sealed class EdgeFixture : IAsyncDisposable
                     Upstream.Address.TrimEnd('/') + alertWebhookPath);
             if (alertWebhookTimeoutSeconds is { } wts)
                 builder.UseSetting("OpenWaf:Alerts:WebhookTimeoutSeconds", wts.ToString());
+            // How hard the delivery queue tries, and how long it waits between
+            // tries (OPEN-60). A test that asks about giving up has to be able to
+            // ask for a small bound rather than wait out an hour.
+            if (maxPushAttempts is { } mpa)
+                builder.UseSetting("OpenWaf:Alerts:MaxPushAttempts", mpa.ToString());
+            if (pushRetrySeconds is { } prs)
+                builder.UseSetting("OpenWaf:Alerts:PushRetrySeconds", prs.ToString());
             // The volume pillar (OPEN-56). Off by default here exactly as in the
             // shipped default, so every other test in this suite proves the
             // counter costs nothing when the pillar is not asked for.

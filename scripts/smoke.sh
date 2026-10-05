@@ -145,6 +145,12 @@ check 'the verdict counter counts the ban this scene just made' yes \
   "$([ "${BLOCK_ENGINE:-0}" -gt 0 ] 2>/dev/null && echo yes || echo no)"
 check 'the live blocks gauge counts the engine ban' 1 \
   "$(msample 'openwaf_blocks_live{source="engine"} ')"
+# The push queue (OPEN-60) is a table, so its numbers are publishable the same
+# way. No endpoint is configured in this scene, so the honest answer is three
+# zeros — and a gauge that is missing is a different failure from a gauge that
+# says 0, which is why msample's empty answer fails the check.
+check 'the push queue is published as gauges as well' '0 0 0' \
+  "$(msample 'openwaf_alert_push_pending ') $(msample 'openwaf_alert_push_delivered_total ') $(msample 'openwaf_alert_push_given_up_total ')"
 # The aggregate-only invariant, asserted over the whole body with the markers
 # from the scene above actually in the database behind it.
 check 'the body names no address, no path and no operator note' yes \
@@ -300,6 +306,13 @@ check 'the state says the snapshot is inside its ttl' False \
 # surface has to say which of "no alerts" and "no push" it is answering.
 check 'the state says alerts are not pushed anywhere by default' False \
   "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;print(json.load(sys.stdin)["alertWebhookConfigured"])')"
+# What the push queue holds (OPEN-60): owed, delivered, given up. The keys are
+# asserted before the values, because "0" from a surface that never writes the
+# queue is indistinguishable from "0" from one that does.
+check 'the state names the push queue it keeps' True \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(all(k in d for k in ("alertPushPending","alertPushDelivered","alertPushGivenUp","alertPushLastError","alertPushOldestPendingAt")))')"
+check 'and with no endpoint configured it keeps nothing' '0 0 0' \
+  "$(printf '%s' "$STATE_JSON" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["alertPushPending"], d["alertPushDelivered"], d["alertPushGivenUp"])')"
 check 'the policy answer carries its provenance header' 0 \
   "$(curl -s -D- -o /dev/null -H "X-Admin-Token: $TOKEN" \
       "http://127.0.0.1:$EDGE_PORT/admin-api/policy" | tr -d '\r' \

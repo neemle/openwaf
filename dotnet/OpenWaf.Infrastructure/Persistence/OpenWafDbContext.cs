@@ -20,6 +20,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
     public DbSet<PolicySetting> PolicySettings => Set<PolicySetting>();
     public DbSet<SourceStreak> Streaks => Set<SourceStreak>();
     public DbSet<RequestRule> RequestRules => Set<RequestRule>();
+    public DbSet<AlertPush> AlertPushes => Set<AlertPush>();
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
@@ -115,6 +116,23 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
             e.Property(r => r.Pattern).HasMaxLength(PathPattern.MaxLength).IsRequired();
             e.Property(r => r.Note).HasMaxLength(512);
             e.Property(r => r.Action).HasConversion<int>();
+        });
+
+        mb.Entity<AlertPush>(e =>
+        {
+            e.ToTable("alert_pushes");
+            e.HasKey(a => a.Id);
+            // The worker's query is "not delivered, not given up, due now, not
+            // claimed", and it runs every couple of seconds against a table that
+            // retention keeps short. Without this index that query is a scan of
+            // every delivery this edge has ever owed.
+            e.HasIndex(a => new { a.PushedAt, a.GivenUpAt, a.NextAttemptAt });
+            e.HasIndex(a => a.AlertId);
+            e.Property(a => a.Kind).HasMaxLength(64).IsRequired();
+            e.Property(a => a.SourceKey).HasMaxLength(128).IsRequired();
+            e.Property(a => a.Detail).HasMaxLength(1024).IsRequired();
+            e.Property(a => a.LastError).HasMaxLength(512);
+            e.Property(a => a.ClaimedBy).HasMaxLength(128);
         });
 
         mb.Entity<PolicySetting>(e =>

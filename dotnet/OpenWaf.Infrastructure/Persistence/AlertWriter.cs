@@ -76,7 +76,10 @@ public sealed class AlertWriter
             // Push only what is durably there, and only after the write: the
             // table is the record of truth, and a push that arrives before the
             // row exists would report an alert the operator then cannot find.
-            _notifier.Enqueue(alert);
+            // Queuing is awaited now because the queue is a row: a delivery that
+            // was never written down is a delivery that will not happen, and the
+            // caller has to know that rather than assume it (OPEN-60).
+            await _notifier.EnqueueAsync(alert, ct);
         }
         catch (Exception ex)
         {

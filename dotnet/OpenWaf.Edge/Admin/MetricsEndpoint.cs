@@ -175,6 +175,30 @@ internal static class MetricsEndpoint
             webhook.With(notifier.IsConfigured ? 1 : 0, ("outcome", "configured"));
             families.Add(webhook);
 
+            // The queue behind the push (OPEN-60). Cached rather than queried:
+            // this endpoint's rule is that a scrape never leans on the database,
+            // so the gauge is at most five seconds behind the rows and says so.
+            var queue = notifier.Counts;
+            families.Add(MetricFamily.Gauge("openwaf_alert_push_pending",
+                "Deliveries this edge still owes the webhook, including the ones a "
+                + "previous process left behind. Read at most five seconds stale.")
+                .With(queue.Pending));
+            families.Add(MetricFamily.Counter("openwaf_alert_push_delivered_total",
+                "Deliveries the endpoint accepted, counted as rows rather than as an "
+                + "in-process counter, so the answer survives a restart.")
+                .With(queue.Delivered));
+            families.Add(MetricFamily.Counter("openwaf_alert_push_given_up_total",
+                "Deliveries that ran out of attempts. This is the number that says "
+                + "'nobody was told', as distinct from 'we are still asking'.")
+                .With(queue.GivenUp));
+            if (queue.Pending > 0 && queue.OldestPendingAt is { } oldest)
+            {
+                families.Add(MetricFamily.Gauge("openwaf_alert_push_oldest_pending_age_seconds",
+                    "How long the longest-owed delivery has been waiting. A webhook that "
+                    + "is down looks idle until this number moves.")
+                    .With(Math.Round((now - oldest).TotalSeconds, 1)));
+            }
+
             // 6. How current what this edge enforces actually is.
             families.Add(MetricFamily.Gauge("openwaf_snapshot_age_seconds",
                 "How old the guard's snapshot is right now. Behind a load balancer this is the "

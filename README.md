@@ -263,8 +263,10 @@ process registers:
 | `OpenWaf:Policy:ObservationRetentionDays` | `7` | how long a `source_observations` row survives past its last request. 1–365 whole days; anything else aborts startup naming the key, exactly as `RefreshTtlSeconds` does rather than falling back to 7 — a silently widened window keeps rows longer than the deployment asked for and nothing would say so. Surfaced as `observationRetentionDays` on `/admin-api/state` and `/admin-api/policy`, and as `rows are pruned after Nd` on the console. |
 | `OpenWaf:Policy:BanRetentionDays` | `7` | how long an expired engine ban and an alert stay readable after they stopped being live. Same 1–365 bound, same startup refusal, surfaced as `banRetentionDays` and `alerts are pruned after Nd`. Two keys rather than one because the two windows answer different questions, and their sharing 7 days was coincidence. Operator-written rows are never pruned by either window. |
 | `OpenWaf:Policy:SharedStreaks` | `false` | where the streak counters live. `false` is the in-process map: no I/O on the request path, and a threshold counted per instance. `true` moves the same rules onto a row in the database, so N edges mature one streak — the gap measured in `research/2026-10-01-multi-instance/` (four refusals split 2+2 over two edges at a threshold of 3 banned nobody). It costs one round trip per observed response and one optimistic-concurrency retry when two edges touch the same source at once. `/admin-api/state` answers `streakScope`, and `/admin-api/streaks` answers `scope` as `this-process` or `shared-database`, because a count is meaningless without the store it came from. |
-| `OpenWaf:Alerts:WebhookUrl` (OPEN-53) | empty | where a raised alert is pushed. Empty is no push: the alert table stays the whole record, which is what it was. Set one URL and every alert the edge raises is POSTed there as JSON — `kind`, `sourceKey`, `count`, `lastStatusCode`, `lastPath`, `createdAt`, `detail` — from a bounded queue of 1000, off the request path, after the row is durably written. A failed push never undoes a row. `OPENWAF_ALERT_WEBHOOK_URL` is the environment fallback. `/admin-api/state` answers `alertWebhookConfigured`, `alertWebhookHost` (host only: a webhook URL carries its secret in the path), `alertWebhookDelivered`, `alertWebhookFailures`, `alertWebhookLost`, `alertWebhookLastError`, `alertWebhookLastSuccessAt`, and the console prints the same on its alert line. |
+| `OpenWaf:Alerts:WebhookUrl` (OPEN-53) | empty | where a raised alert is pushed. Empty is no push: the alert table stays the whole record, which is what it was. Set one URL and every alert the edge raises is POSTed there as JSON — `kind`, `sourceKey`, `count`, `lastStatusCode`, `lastPath`, `createdAt`, `detail` — from a **durable queue** — one row in `alert_pushes` per owed delivery, off the request path, written after the alert row is durable (OPEN-60). A failed push never undoes a row, and it is asked again on the schedule below until it lands or the attempts run out; a restart does not lose what is still owed, and two edges sharing one database push each row once, not twice. `OPENWAF_ALERT_WEBHOOK_URL` is the environment fallback. `/admin-api/state` answers `alertWebhookConfigured`, `alertWebhookHost` (host only: a webhook URL carries its secret in the path), `alertWebhookDelivered`, `alertWebhookFailures`, `alertWebhookLost`, `alertWebhookLastError`, `alertWebhookLastSuccessAt`, and the console prints the same on its alert line. The queue itself answers `alertPushPending`, `alertPushDelivered`, `alertPushGivenUp`, `alertPushOldestPendingAt` and `alertPushLastError` — counts of rows, so they survive a restart and agree between edges. |
 | `OpenWaf:Alerts:WebhookTimeoutSeconds` | `5` | how long one push may take. 1–60 whole seconds; anything else aborts startup naming the key, as the other startup-parsed bounds do — a 0-second timeout drops every push and a 600-second one parks a queue worker on an endpoint that is not answering, and neither is what the operator typed. |
+| `OpenWaf:Alerts:MaxPushAttempts` (OPEN-60) | `6` | how many attempts one delivery gets before the edge stops asking. 1–20 whole attempts; anything else aborts startup naming the key. Against an endpoint that refuses, the default spends its last attempt a little over three minutes in (30 s, 60 s, 120 s, 240 s, 480 s — each step capped at 30 min) and then records the row as given up: `alertPushGivenUp` counts those rows and `alertPushLastError` says why in the sentence the row carries (`gave up after 6 attempts: the endpoint answered 500`). A row that has given up is never retried, and the alert row behind it is untouched — what is lost is the telling, not the record. |
+| `OpenWaf:Alerts:PushRetrySeconds` | `30` | the base of the backoff between attempts: attempt *n* waits `base × 2^(n−1)`, capped at 30 minutes per step, because exponential growth from a 30-second base reaches a day in eight steps and a day is not a retry interval for a page meant to fire at 03:00. 1–3600 whole seconds, same startup refusal — a 0-second interval against a dead endpoint is a busy loop. |
 
 Database: `Database:Provider` = `sqlite` (default) or `postgres`,
 `ConnectionStrings__OpenWaf`. GeoIP: `GEOIP_MAXMIND_DB_PATH`.
@@ -908,8 +910,8 @@ point of the alerting pillar: an alert nobody reads is a log line — which is
 why `OpenWaf:Alerts:WebhookUrl` exists: the same reasoning that removed "a human
 notices abuse and adds an IP" from blocking applies one level up, and an alert
 nobody is told about never fires at 3am either. With an endpoint configured the
-page says `pushed to <host>`, with how many landed and how many failed; without
-one it says `not pushed anywhere: each row waits for someone to open this page`,
+page says `pushed to <host>`, with how many landed, how many failed and how many
+are still owed; without one it says `not pushed anywhere: each row waits for someone to open this page`,
 so "no alerts" and "alerts go nowhere" stay two different sentences.
 It decides nothing: every control on it is one call to the API above. It is on
 the always-pass list, so an operator who is themselves blocked can still reach
@@ -1039,11 +1041,11 @@ Rehearsed 2026-10-02, most recently at `dc88f36`, each stage run on its own.
 
 On the head of this file the host suite has been re-run and the container stages
 have not, so the two sets of numbers are labelled separately rather than merged
-into one green line. macOS host, this tree, re-measured 2026-10-04 with the
-schema upgrade on it: build 0 warnings / 0 errors, unit **256/256**, integration
-**245/245 in 19 s**, console **90 assertions, 0 failed**, smoke **passed 65,
-failed 0**, and compose **229 passed, 0 failed** against the built image at
-261 MB. The smoke count moved by more than its new scene: the edge was being
+into one green line. macOS host, this tree, re-measured 2026-10-05 with the durable
+alert-push queue on it: build 0 warnings / 0 errors, unit **277/277**, integration
+**251/251 in 34 s**, console **90 assertions, 0 failed**, smoke **passed 68,
+failed 0**, and compose **232 passed, 0 failed** against the built image at
+261 MB, 0 containers left behind. The smoke count moved by more than its new scene: the edge was being
 started from the repository root, where there is no `appsettings.json`, so it
 loaded no `ReverseProxy` section, logged "Request reached the end of the
 middleware pipeline without being handled by application code" for every request,
@@ -1069,7 +1071,11 @@ the default parallel scheduling answered **208/208 in 25 s**, and the same tree
 run inside a filesystem-and-network sandbox failed **every** fixture with exactly
 that timeout — a test host that cannot bind a loopback socket hangs in this
 shape. Scheduling is one variable in that symptom; whether the test host can
-open a socket at all is another, and it is the one that decided the run today. Earlier in the
+open a socket at all is another, and it is the one that decided the run today. Re-measured on 2026-10-05 and it decided another run the same way: the same tree
+inside a sandbox answered **9 failures of 251**, every one of them that same
+`Timed out waiting for the entry point to build the IHost after 00:05:00`, while the
+identical build outside it answered **251/251 in 34 s**. The suite is not slow in
+there; it cannot bind a loopback socket, and the failure it reports is a timeout. Earlier in the
 same cycle two overlapping runs of the suite produced the older OPEN-47 symptom
 on `PillarFailureVisibilityTests.The_snapshot_age_is_measured_against_the_ttl_it_is_supposed_to_respect`
 — a real `Assert.False`, not a timeout — while that test passed on its own. The
@@ -1226,6 +1232,16 @@ Stated, because a defence that hides its failure modes is not a defence.
   same surface as the admin API with the same token, so a scrape is a
   credentialed request. Per-source metrics are out for the same reason the project
   keeps no request log.
+* **The push queue is durable; the delivery is still not guaranteed.** What is owed
+  is a row in `alert_pushes`, so a restart picks it up and two edges over one
+  database claim a row before sending it — but the bound is attempts, not time.
+  After `MaxPushAttempts` the row says `gave up after N attempts: …` and stops,
+  because an endpoint that has refused for an hour is broken and the honest answer
+  is to say so rather than keep asking. A process killed mid-delivery leaves its
+  claim for up to 5 minutes, so a crash delays a delivery instead of losing one.
+  At-least-once would need the receiver to deduplicate; nothing here promises that.
+  The alert table stays the record of truth either way — a refused push never
+  undoes an alert.
 * **Geo is a probabilistic claim about an address**, not a fact about a person.
   The 451 body says so. The database is pinned by a build argument and ages with
   the image, so `/healthz` reports its build date and `geoStale`.

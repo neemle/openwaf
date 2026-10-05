@@ -54,6 +54,17 @@ public sealed class RetentionWorker : BackgroundService
                 .Where(b => b.Source == BlockSource.Engine && b.ExpiresAt != null && b.ExpiresAt < now - policy.BanRetention)
                 .ExecuteDeleteAsync(ct);
             await db.Alerts.Where(a => a.CreatedAt < now - policy.BanRetention).ExecuteDeleteAsync(ct);
+
+            // The push queue keeps its rows after they resolve, so "how many were
+            // delivered" and "what did we give up on" are counts of rows rather
+            // than counters that reset on restart. That only holds while the table
+            // stays short, so resolved rows age out on the same window as the
+            // alerts they came from. Still-pending rows are never pruned: a
+            // delivery that is owed outlives the alert row it was copied from
+            // (OPEN-60), which is exactly why the payload is copied.
+            await db.AlertPushes
+                .Where(p => (p.PushedAt != null || p.GivenUpAt != null) && p.CreatedAt < now - policy.BanRetention)
+                .ExecuteDeleteAsync(ct);
             // The shared streak map (OPEN-52) is the one table this edge writes
             // on the request path, so it is also the one that could grow without
             // bound if nothing swept it. Same window as observations: a source

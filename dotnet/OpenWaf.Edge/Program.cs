@@ -87,10 +87,19 @@ if (string.IsNullOrWhiteSpace(alertWebhookUrl))
     alertWebhookUrl = Environment.GetEnvironmentVariable("OPENWAF_ALERT_WEBHOOK_URL");
 var alertWebhookTimeout = AlertNotifier.ParseTimeoutSeconds(
     builder.Configuration["OpenWaf:Alerts:WebhookTimeoutSeconds"]);
+// How hard to try, and how long to wait between tries (OPEN-60). Validated here
+// rather than defaulted: MaxPushAttempts=0 means "never tell anybody" and a
+// 0-second retry against a dead endpoint is a busy loop, and neither is what the
+// operator meant when they wrote the number.
+var alertPushAttempts = PushRetryPolicy.ParseMaxAttempts(
+    builder.Configuration["OpenWaf:Alerts:MaxPushAttempts"]);
+var alertPushRetrySeconds = PushRetryPolicy.ParseRetrySeconds(
+    builder.Configuration["OpenWaf:Alerts:PushRetrySeconds"]);
 builder.Services.AddSingleton<AlertNotifier>(sp => new AlertNotifier(
+    sp.GetRequiredService<IServiceScopeFactory>(),
     sp.GetRequiredService<DurabilityHealth>(),
     sp.GetRequiredService<ILogger<AlertNotifier>>(),
-    alertWebhookUrl, alertWebhookTimeout));
+    alertWebhookUrl, alertWebhookTimeout, alertPushAttempts, alertPushRetrySeconds));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertNotifier>());
 builder.Services.AddSingleton<AlertWriter>();
 // An empty string in appsettings.json is not the same as "unset" to the

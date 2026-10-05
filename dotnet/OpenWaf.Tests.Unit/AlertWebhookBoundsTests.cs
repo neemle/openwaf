@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using OpenWaf.Domain.Security;
 using OpenWaf.Infrastructure.Persistence;
 
@@ -58,36 +59,53 @@ public sealed class AlertWebhookBoundsTests
     }
 
     [Fact]
-    public void A_push_dropped_for_a_full_queue_is_counted_and_not_silently_lost()
+    public async Task A_delivery_that_could_not_be_queued_is_counted_as_lost_rather_than_assumed_sent()
     {
-        // The queue is bounded on purpose — an edge under a 5xx storm raises
-        // alerts faster than a third-party endpoint accepts them, and an
-        // unbounded queue turns an outage into an out-of-memory process. The
-        // alternative to counting the overflow is the failure this project has
-        // already measured twice: a loss that looks like a quiet night.
+        // The queue used to be a bounded channel in this process, and its
+        // overflow was the counted loss. The queue is a table now, so the
+        // equivalent failure is the write that never happened: the alert row is
+        // in the database, the operator can read it, and nobody was ever going to
+        // be told. Assuming the delivery in that moment is the silence this
+        // whole pillar exists to remove.
         var health = new DurabilityHealth();
         var notifier = new AlertNotifier(
+            new Microsoft.Extensions.DependencyInjection.ServiceCollection().BuildServiceProvider()
+                .GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
             health,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<AlertNotifier>.Instance,
-            "https://hooks.example.test/notify", 5);
-        var alert = new EdgeAlert
+            "https://hooks.example.test/notify", 5, 6, 30);
+
+        var queued = await notifier.EnqueueAsync(new EdgeAlert
         {
             Kind = "server_error_streak", SourceKey = "203.0.113.9", Count = 3,
             LastStatusCode = 502, LastPath = "/checkout", Detail = "d",
             CreatedAt = DateTimeOffset.UtcNow
-        };
-        // Nothing drains this queue — the worker is not running — so every write
-        // past the capacity is an overflow.
-        for (var i = 0; i < 2000; i++) notifier.Enqueue(alert);
+        });
 
+        Assert.False(queued);
         var pillar = health.Get(AlertNotifier.Pillar);
-        Assert.True(pillar.EntriesLost >= 1000, pillar.ToString());
         Assert.True(pillar.Failing, pillar.ToString());
-        Assert.Contains("queue was full", pillar.LastError);
+        Assert.Equal(1, pillar.EntriesLost);
+        Assert.Contains("could not be queued", pillar.LastError);
+    }
+
+    [Fact]
+    public async Task An_unconfigured_endpoint_queues_nothing_and_reports_nothing()
+    {
+        // "No webhook" is a configuration, not a failure: no row is written, no
+        // counter moves, and the surface says the push is off rather than that it
+        // is failing.
+        var health = new DurabilityHealth();
+        var notifier = Build(null);
+        var queued = await notifier.EnqueueAsync(new EdgeAlert { Kind = "candidate_ban", SourceKey = "203.0.113.9" });
+        Assert.False(queued);
+        Assert.False(health.Get(AlertNotifier.Pillar).Failing);
     }
 
     private static AlertNotifier Build(string? url) => new(
+        new Microsoft.Extensions.DependencyInjection.ServiceCollection().BuildServiceProvider()
+            .GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
         new DurabilityHealth(),
         Microsoft.Extensions.Logging.Abstractions.NullLogger<AlertNotifier>.Instance,
-        url, 5);
+        url, 5, 6, 30);
 }

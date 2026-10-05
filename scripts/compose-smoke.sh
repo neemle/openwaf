@@ -1332,6 +1332,10 @@ import sqlite3
 c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
 c.execute("DROP TABLE request_rules")
 c.execute("DROP TABLE source_streaks")
+# OPEN-60 added a table. A volume written by the previous release is exactly the
+# state an upgrading operator is in, so the queue table goes too: the edge has to
+# put it back by itself, with no operator migration step.
+c.execute("DROP TABLE alert_pushes")
 print("dropped; tables now:", sorted(r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")))
 PYSQL
 docker compose restart edge >/dev/null 2>&1
@@ -1347,7 +1351,23 @@ OPEN55_STATE=$(admin "$EDGE/admin-api/state")
 OPEN55_ADDED=$(printf '%s' "$OPEN55_STATE" | jval schemaTablesAdded)
 printf '  info tables this start had to create: %s\n' "${OPEN55_ADDED:-none}"
 check 'the state names the tables it had to add' 'yes' \
-  "$([ "${OPEN55_ADDED:-0}" -ge 2 ] && echo yes || echo no)"
+  "$([ "${OPEN55_ADDED:-0}" -ge 3 ] && echo yes || echo no)"
+# The table the durable push queue (OPEN-60) lives in, added by the edge to a
+# database that predates it. A restart is the only thing that ran between the
+# drop and this read.
+OPEN55_PUSH_TABLE=$(sidecar <<'PYSQL'
+import sqlite3
+c = sqlite3.connect("/app/data/openwaf.db", isolation_level=None)
+print("yes" if c.execute(
+    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='alert_pushes'"
+).fetchone()[0] else "no")
+PYSQL
+)
+check 'the push queue table was added to a database that predates it' 'yes' "$OPEN55_PUSH_TABLE"
+check 'and the state counts the queue it now keeps' '0 0 0' \
+  "$(printf '%s' "$OPEN55_STATE" | jval alertPushPending) \
+$(printf '%s' "$OPEN55_STATE" | jval alertPushDelivered) \
+$(printf '%s' "$OPEN55_STATE" | jval alertPushGivenUp)"
 check 'and says nothing the build needs is missing now' '[]' \
   "$(printf '%s' "$OPEN55_STATE" | jval schemaMissingTables)"
 check 'the rules pillar is reading again' 'true' \
@@ -1386,6 +1406,8 @@ check 'the verdict counter counts the rule refusal this stack just made' 'yes' \
   "$([ "$(msample 'openwaf_requests_total{verdict="block_rule"} ')" -gt 0 ] 2>/dev/null && echo yes || echo no)"
 check 'the schema gauge says nothing the build needs is missing' '0' \
   "$(msample 'openwaf_schema_missing_tables ')"
+check 'the push queue is published as gauges on the shipped image' '0 0 0' \
+  "$(msample 'openwaf_alert_push_pending ') $(msample 'openwaf_alert_push_delivered_total ') $(msample 'openwaf_alert_push_given_up_total ')"
 check 'the write counters are published even on a healthy stack' '0' \
   "$(msample 'openwaf_write_failures_total{pillar="bans"} ')"
 check 'the body names no address from the scene above' 'yes' \

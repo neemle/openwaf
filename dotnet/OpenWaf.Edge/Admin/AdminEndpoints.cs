@@ -697,10 +697,15 @@ note = t.Note
             });
         });
 
-        group.MapGet("/state", (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, HttpContext ctx) =>
+        group.MapGet("/state", async (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
             var now = DateTimeOffset.UtcNow;
+            // The push queue read straight from the table: an operator at this
+            // page is asking now, and "how many alerts is the edge still trying
+            // to tell someone about" is the question that has an answer only in
+            // the rows (OPEN-60).
+            var pushQueue = await notifier.ReadCountsAsync(ct);
             var allowLive = state.Current.AllowEntries.Count(a => a.IsLive(now));
             var allowExpired = state.Current.AllowEntries.Count - allowLive;
             return Results.Ok(new
@@ -783,6 +788,15 @@ note = t.Note
             alertWebhookDelivered = durability.Get(AlertNotifier.Pillar).EntriesWritten,
             alertWebhookLastError = durability.Get(AlertNotifier.Pillar).LastError,
             alertWebhookLastSuccessAt = durability.Get(AlertNotifier.Pillar).LastSuccessAt,
+            // The queue behind the push (OPEN-60). The counters above say how the
+            // attempts are going; these say what is still owed, and the difference
+            // between "the endpoint is down and we are still asking" and "we
+            // stopped asking" is the difference an operator acts on.
+            alertPushPending = pushQueue.Pending,
+            alertPushDelivered = pushQueue.Delivered,
+            alertPushGivenUp = pushQueue.GivenUp,
+            alertPushLastError = pushQueue.LastError,
+            alertPushOldestPendingAt = pushQueue.OldestPendingAt,
             retentionPruneFailures = durability.Get(DurabilityHealth.Retention).Failures,
             retentionLastError = durability.Get(DurabilityHealth.Retention).LastError,
             retentionLastPruneAt = durability.Get(DurabilityHealth.Retention).LastSuccessAt,
