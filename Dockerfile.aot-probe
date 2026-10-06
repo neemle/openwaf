@@ -65,16 +65,12 @@ RUN . /rid && dotnet publish OpenWaf.Edge/OpenWaf.Edge.csproj \
       -o /publish/api \
  && mkdir -p /publish/data
 
-# The static-link claim, checked at build time rather than asserted in a comment:
-# a fully static executable has no PT_INTERP and `file` calls it static.
-RUN apk add --no-cache file binutils \
- && BIN=/publish/api/OpenWaf.Edge \
- && printf 'binary bytes: %s\n' "$(wc -c < "$BIN" | tr -d ' ')" \
- && printf 'file says: %s\n' "$(file -b "$BIN")" \
- && printf 'program headers naming an interpreter: %s\n' \
-      "$(readelf -l "$BIN" 2>/dev/null | grep -c 'program interpreter' )" \
- && printf 'NEEDED shared objects: %s\n' \
-      "$(readelf -d "$BIN" 2>/dev/null | grep -c '(NEEDED)')"
+# The static-link claim, checked against the binary rather than asserted in a
+# comment. The same script is what CI runs — see scripts/aot-link-report.sh for
+# why the gate does not grep this build's log (a cached layer prints nothing, and
+# run 2503 turned a good artifact red that way).
+COPY scripts/aot-link-report.sh /report.sh
+RUN sh /report.sh /publish/api/OpenWaf.Edge
 
 FROM curlimages/curl:8.10.1 AS geoip
 ARG DBIP_VERSION

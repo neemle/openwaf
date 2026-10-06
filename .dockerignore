@@ -4,6 +4,10 @@
 research
 docs
 scripts
+# The one script the build needs inside the image: it is the gate that asks the
+# AOT binary whether the link is static (Dockerfile.aot-probe, and the
+# aot-probe.yml job runs it with `docker run`).
+!scripts/aot-link-report.sh
 dotnet/**/bin
 dotnet/**/obj
 *.db

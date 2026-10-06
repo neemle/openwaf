@@ -55,19 +55,20 @@ jobs:
           fi
           [ -S /var/run/docker.sock ] || { echo "no /var/run/docker.sock on this runner"; exit 1; }
 
-      - name: Build the AOT image and keep the link report
+      # Two builds, one cache. The image build produces the artifact; the
+      # `--target build` build produces the stage that HOLDS the binary, and a
+      # `docker run` of the report script against it always executes — which is
+      # what the gate needs, since a cached build layer prints nothing (run 2503
+      # failed on exactly that).
+      - name: Build the AOT image and ask the binary whether it is static
         run: |
           set -eu
-          docker build -f Dockerfile.aot-probe -t "$IMAGE" --progress=plain . 2>&1 | tee /tmp/aot-build.log
+          docker build -f Dockerfile.aot-probe -t "$IMAGE" --progress=plain . 2>&1 \
+            | tail -20
           printf 'image size: %s\n' "$(docker image ls --format '{{.Size}}' "$IMAGE")"
-          # The gate: the two lines the build stage prints about the binary itself.
-          grep -E 'program headers naming an interpreter: 0$' /tmp/aot-build.log >/dev/null \
-            || { echo 'the AOT binary names an interpreter — the link is not static'; exit 1; }
-          grep -E 'NEEDED shared objects: 0$' /tmp/aot-build.log >/dev/null \
-            || { echo 'the AOT binary needs a shared object — the link is not static'; exit 1; }
-          grep -E 'static-pie linked' /tmp/aot-build.log >/dev/null \
-            || { echo 'file(1) does not call this a static-pie executable'; exit 1; }
-          grep -E 'binary bytes: [0-9]+' /tmp/aot-build.log || true
+          docker build -f Dockerfile.aot-probe --target build -t openwaf-aot-build:ci . 2>&1 \
+            | tail -5
+          docker run --rm --entrypoint sh openwaf-aot-build:ci /report.sh
 
       # Reported, not gated: what the binary does once it is running. It is
       # expected to die, and the log line it dies with is the finding.
