@@ -5,12 +5,16 @@
 # and Dockerfile.scratch (self-contained on no base) are what ship.
 #
 # What this proves: the AOT build of this program links FULLY STATIC against musl
-# — no libc, no interpreter — so a scratch layer holding one binary is reachable
-# for openwaf too. What it does not prove: that the binary serves traffic. EF
-# refuses to compile a LINQ query at run time in a NativeAOT binary and EF
-# 10.0.12's precompile-queries generator cannot produce code for this model;
-# docs/ARCHITECTURE.md (NativeAOT entry) carries the four refusal shapes and the
-# codegen bug, and scripts/aot-probe.sh reproduces the runtime half.
+# — no libc, no interpreter — AND carries sqlite inside itself rather than
+# loading one: sqlite-static on the link line plus DirectPInvoke in
+# OpenWaf.Edge.csproj, so ILC emits a direct call to the symbol and nothing ever
+# asks NativeLibrary.Load. Measured 2026-10-06: 0 e_sqlite3 lines in the log and
+# the edge creating 12 tables from the DDL it carries. What it does not prove:
+# that the binary serves traffic. EF refuses to compile a LINQ query at run time
+# in a NativeAOT binary and EF 10.0.12's precompile-queries generator cannot
+# produce code for this model; docs/ARCHITECTURE.md (NativeAOT entry) carries the
+# four refusal shapes and the codegen bug, and scripts/aot-probe.sh reproduces
+# the runtime half.
 #
 # The recipe is not invented here. ~/work/tskr ships a .NET 10 NativeAOT API FROM
 # scratch as one static musl binary (app/api/Dockerfile, app/api/leasevibe.csproj)
@@ -33,7 +37,8 @@ FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION}-alpine AS restore
 WORKDIR /src
 # The AOT link needs a real toolchain plus the STATIC system libs: libz.a,
 # libssl.a, libcrypto.a. cmake is pulled in by the StaticOpenSslLinking step.
-RUN apk add --no-cache clang build-base cmake zlib-dev zlib-static openssl-dev openssl-libs-static
+RUN apk add --no-cache clang build-base cmake zlib-dev zlib-static openssl-dev openssl-libs-static \
+        sqlite-dev sqlite-static
 COPY dotnet/global.json dotnet/Directory.Build.props dotnet/NuGet.Config dotnet/OpenWaf.slnx ./
 COPY dotnet/OpenWaf.Domain/OpenWaf.Domain.csproj                       OpenWaf.Domain/
 COPY dotnet/OpenWaf.Infrastructure/OpenWaf.Infrastructure.csproj       OpenWaf.Infrastructure/

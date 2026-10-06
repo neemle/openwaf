@@ -83,17 +83,44 @@ classifies the status, and is the only thing that can create an engine ban.
   `StaticExecutable=true`, `StaticOpenSslLinking=true`, `IlcSingleThreaded=true`)
   and the result is one fully static binary — `file`: `static-pie linked`,
   `readelf -l`: **0** program interpreters, `readelf -d`: **0** `NEEDED` shared
-  objects, **56,820,992 bytes**, a **94 MB** scratch image against 222 MB
-  self-contained and 262 MB chiseled. It dies one step before the query wall:
-  `Microsoft.Data.Sqlite.SqliteConnection..cctor` → `DllNotFoundException:
-  e_sqlite3`, `Dynamic loading not supported`, because SQLitePCLRaw resolves
-  sqlite by loading a shared library and a NativeAOT binary cannot load one.
-  The deployment that does ship this way has neither EF Core nor SQLite: Npgsql
-  (managed) plus a Roslyn source generator that turns `Where(...)` into generated
-  code at build time. Re-measured on x86-64 weekly by
-  `.github/workflows/aot-probe.yml`, which gates only the static-link claim —
-  the musl AOT ILC crashes under emulation on Apple Silicon, so the x86 number
-  cannot come from a laptop.
+  objects — a **96.4 MB** scratch image against 222 MB self-contained and 262 MB
+  chiseled.
+
+  **Ruling, 2026-10-06: every native dependency is baked into the link, and the
+  link is checked after it runs.** The sentence this entry used to carry — that
+  the binary dies in `SqliteConnection..cctor` with `DllNotFoundException:
+  e_sqlite3` — described a build that did not link sqlite. Two musl-only items in
+  `OpenWaf.Edge.csproj` close that wall: `NativeLibrary` puts
+  `/usr/lib/libsqlite3.a` (Alpine `sqlite-static`) on the link line, and
+  `DirectPInvoke` makes ILC emit a **direct call to the symbol** instead of a
+  run-time module load. Only the first is not enough: the binary then still calls
+  `NativeLibrary.Load("e_sqlite3")` at the first query and NativeAOT answers
+  `Dynamic loading not supported`. The pair is what the runtime pack itself uses
+  for `System.Native` and the OpenSSL shim (`Microsoft.NETCore.Native.Unix.targets`
+  140–155), so it is the SDK's mechanism, not a fork of it. Measured on the arm64
+  half: **58,343,456-byte** static-pie binary, 0 interpreters, 0 NEEDED, and a log
+  with **0** `e_sqlite3` lines that says the edge **created 12 tables** from the
+  DDL it carries. A standalone probe with the same link shows `Microsoft.Data.Sqlite`
+  opening a connection and reading `sqlite_version()` (3.53.4) back — so the ADO
+  layer survives and **only EF's query compilation is left**.
+  The check that sqlite is inside the binary is **behavioural**, and has to be:
+  the binary is stripped, and `nm` reports **0** `sqlite3_` symbols on a binary
+  that demonstrably runs sqlite. `nm` cannot answer this question; only the run
+  can. `.github/workflows/aot-probe.yml` now gates three things after the link —
+  no interpreter, no `NEEDED`, no `e_sqlite3` line — plus the positive half, the
+  schema line, because a gate that only forbids an error string also passes when
+  the feature is simply absent.
+
+  What remains is the query wall and nothing else: the edge starts, creates its
+  schema, refuses every query (`Query wasn't precompiled and dynamic code isn't
+  supported with NativeAOT`, 2 refusals in a 25-second window) and never reaches
+  `Now listening`. The shape that ships past it, in a neighbouring deployment of
+  the same runtime, has no EF Core at all: a Roslyn source generator emits the
+  queries — and the endpoints, and the OpenAPI document — at build time over
+  `System.Data.Common`, with the concrete driver supplied at composition. That is
+  the slice this entry now points at, and the reason it is the *correct* step
+  rather than the cheap one: it removes the only remaining wall instead of
+  routing around it.
 * **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
   varies its UA multiplies into many sources and never reaches the threshold.
 * **Banning on 5xx because the original wording said `> 400`**: turns an outage

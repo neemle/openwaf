@@ -5,18 +5,25 @@
 # the musl AOT ILC crashes under emulation on Apple Silicon, so a local build
 # can only ever produce the arm64 half of the story.
 #
-# What it gates, and only this: that the AOT link is FULLY STATIC — no PT_INTERP,
-# no NEEDED shared object — because that is the claim `Dockerfile.aot-probe`
-# makes and the claim a scratch image depends on. A build that links against a
-# shared libc would still produce a bootable-looking image and a silently
-# different artifact.
+# What it gates:
 #
-# What it reports without gating: that the binary then refuses to start, because
-# SQLitePCLRaw resolves libe_sqlite3 by dynamic loading and NativeAOT says
-# "Dynamic loading not supported". Behind that wall sits the next one — EF's
-# precompile-queries generator (docs/ARCHITECTURE.md, NativeAOT entry). Both are
-# recorded here rather than argued, and both are why the shipped images are the
-# chiseled and the self-contained-scratch ones.
+#   1. that the AOT link is FULLY STATIC — no PT_INTERP, no NEEDED shared object
+#      — because that is the claim `Dockerfile.aot-probe` makes and the claim a
+#      scratch image depends on. A build that links against a shared libc would
+#      still produce a bootable-looking image and a silently different artifact.
+#   2. since 2026-10-06, that sqlite is INSIDE the binary rather than loaded by
+#      it. `OpenWaf.Edge.csproj` links libsqlite3.a and asks ILC for a direct
+#      call to the symbol (`NativeLibrary` + `DirectPInvoke`), and the proof is
+#      behavioural: the log must carry the schema this binary creates for itself
+#      and must NOT carry an `e_sqlite3` line. Behavioural because the binary is
+#      stripped — `nm` cannot answer this question at all, and a stripped binary
+#      with a missing symbol and a stripped binary with it inside look identical
+#      to any tool that only reads the file.
+#
+# What it reports without gating: that the edge then refuses every query —
+# "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" —
+# which is EF's precompile-queries generator, the next wall and the one the
+# generator slice is about (docs/ARCHITECTURE.md, NativeAOT entry).
 name: aot-probe
 
 on:
@@ -85,14 +92,61 @@ jobs:
             -e OPENWAF_ADMIN_TOKEN=ci-only-throwaway \
             -e ReverseProxy__Clusters__upstream__Destinations__upstream1__Address=http://127.0.0.1:1/ \
             "$IMAGE" >/dev/null
-          sleep 20
+          # A bounded wait, not a fixed sleep. Measured on 2026-10-06 against the
+          # same image: on a quiet host the edge reached its schema step in about
+          # 6 seconds; on a loaded one it had not got there after 22. A gate that
+          # reads the log too early reports a missing schema line as if the sqlite
+          # link had regressed, so it waits for the edge to say something — the
+          # schema, or a startup failure — and prints how long it waited.
+          waited=0
+          while [ "$waited" -lt 180 ]; do
+            docker logs aotprobe > aotprobe.log 2>&1
+            if grep -qE 'created 12 table\\(s\\)|Hosting failed to start|DllNotFoundException|Dynamic loading not supported' aotprobe.log; then
+              break
+            fi
+            sleep 3; waited=$((waited + 3))
+          done
+          printf 'waited %s s for the edge to reach its schema step\n' "$waited"
           docker inspect --format 'container state: {{.State.Status}} health: {{if .State.Health}}{{.State.Health.Status}}{{else}}no healthcheck{{end}}' aotprobe
           # `|| true` on both greps: grep exits 1 when it matches nothing, and a
           # zero count is a finding, not a step failure. Measured on run 2501,
           # where the reporting step died on exactly that while the static-link
           # gate above it had already passed (56,351,320-byte static-pie x86-64
           # binary, 0 interpreters, 0 NEEDED, 94.5 MB image).
-          docker logs aotprobe 2>&1 | { grep -m1 -E 'Hosting failed to start|DllNotFoundException|Dynamic loading not supported' || echo 'no startup failure line found — that would be news worth reading'; }
-          docker logs aotprobe 2>&1 | { grep -c "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" || true; } \
-            | sed 's/^/queries refused at run time: /'
+          { grep -m1 -E 'Hosting failed to start|DllNotFoundException|Dynamic loading not supported' aotprobe.log \
+              || echo 'no startup failure line found — that would be news worth reading'; }
+
+          # Reported, not gated: the SECOND wall, found on 2026-10-06 once the
+          # sqlite one came down. The web host itself refuses to start because the
+          # admin API's request DTOs have no JSON source-generation metadata —
+          # `JsonTypeInfo metadata for type 'OpenWaf.Edge.Admin.NewBlockRequest'
+          # was not provided by TypeInfoResolver`. The route handlers are already
+          # the generated ones (`GeneratedRouteBuilderExtensionsCore` is in the
+          # stack), so this is the API half of the same slice: register the
+          # contract, do not reflect over it at run time.
+          printf 'json metadata refusals at startup: %s\n' "$(grep -c 'JsonTypeInfo metadata for type' aotprobe.log || true)"
+          { grep -m1 -o "JsonTypeInfo metadata for type '[^']*'" aotprobe.log || true; } | sed 's/^/first type without a contract: /'
+          grep -c "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" aotprobe.log \
+            | sed 's/^/queries refused at run time: /' || true
+
+          # Gate 2: sqlite inside the binary, not loaded by it. Measured on the
+          # arm64 half of this same recipe on 2026-10-06: 58,343,456-byte
+          # static-pie binary, 0 interpreters, 0 NEEDED, 96.4 MB image, and a log
+          # with 0 `e_sqlite3` lines that says it created 12 tables from the DDL
+          # the binary carries. Before the link those two numbers were the other
+          # way round: the run died in `SqliteConnection..cctor` with
+          # `DllNotFoundException: e_sqlite3`.
+          printf 'e_sqlite3 lines in the log: %s\n' "$(grep -c e_sqlite3 aotprobe.log || true)"
+          printf 'schema lines from the carried DDL: %s\n' "$(grep -c 'created 12 table(s)' aotprobe.log || true)"
+          if grep -q 'e_sqlite3' aotprobe.log; then
+            echo 'NOT static sqlite: the binary is reaching for a shared library again — the DirectPInvoke/NativeLibrary link regressed'
+            docker rm -f aotprobe >/dev/null 2>&1 || true
+            exit 1
+          fi
+          if ! grep -q 'created 12 table(s)' aotprobe.log; then
+            echo 'the binary never created its schema: sqlite is not working inside it'
+            docker rm -f aotprobe >/dev/null 2>&1 || true
+            exit 1
+          fi
+          echo 'sqlite is inside the binary: no dynamic load, schema created from the DDL it carries'
           docker rm -f aotprobe >/dev/null 2>&1 || true

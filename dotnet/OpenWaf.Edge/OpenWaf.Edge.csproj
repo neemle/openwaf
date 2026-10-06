@@ -24,4 +24,22 @@
     <InternalsVisibleTo Include="OpenWaf.Tests.Integration" />
   </ItemGroup>
 
+  <!-- The static sqlite link, for the NativeAOT probe only (musl RIDs).
+       Measured 2026-10-06 with a standalone probe: a fully static musl AOT
+       binary — `file`: static-pie, `readelf -l`: 0 interpreters, `readelf -d`:
+       0 NEEDED — opens a sqlite database and reads rows back, through
+       Microsoft.Data.Sqlite, with no dynamic loading anywhere. Two items do it,
+       and both are needed: `NativeLibrary` puts libsqlite3.a on the link line,
+       `DirectPInvoke` makes ILC emit a DIRECT call to the symbol instead of a
+       run-time module load. With only the first, the binary still calls
+       NativeLibrary.Load("e_sqlite3") at the first query and NativeAOT answers
+       "Dynamic loading not supported" — which is exactly how this probe died
+       before. These are the same two items the runtime pack uses for
+       System.Native and the OpenSSL shim (Microsoft.NETCore.Native.Unix.targets
+       lines 140-155), not an invention of this file. -->
+  <ItemGroup Condition="$(RuntimeIdentifier.StartsWith('linux-musl'))">
+    <DirectPInvoke Include="e_sqlite3" />
+    <NativeLibrary Include="/usr/lib/libsqlite3.a" />
+  </ItemGroup>
+
 </Project>

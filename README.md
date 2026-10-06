@@ -379,19 +379,51 @@ And the fully static shape, measured the same day rather than argued:
 `Dockerfile.aot-probe` publishes this edge NativeAOT against musl and puts the
 result on scratch. The link really is static — `file` calls the binary
 `static-pie linked`, `readelf -l` finds **0** program interpreters, `readelf -d`
-finds **0** `NEEDED` shared objects — one **56,820,992-byte** file in a **94 MB**
-image, against 222 MB self-contained and 262 MB chiseled. It does not serve. It
-dies in `Microsoft.Data.Sqlite.SqliteConnection..cctor` with
-`DllNotFoundException: e_sqlite3` and `Dynamic loading not supported`:
-SQLitePCLRaw resolves sqlite by loading a shared library, and a NativeAOT binary
-has no way to load one. Behind that wall sits EF's query precompiler (the
-NativeAOT entry in `docs/ARCHITECTURE.md`). So the packaging is reachable and the
-data layer is the wall — which is the choice a neighbouring deployment of the same
-runtime made: no EF Core and no SQLite, Npgsql plus a Roslyn source generator that
-emits the queries at build time, one static binary in production.
-`.github/workflows/aot-probe.yml` re-measures this on the x86-64 runner weekly,
-because the musl AOT compiler crashes under emulation on Apple Silicon and a
-laptop can only ever produce the arm64 half.
+finds **0** `NEEDED` shared objects — one **58,343,456-byte** file in a
+**96.4 MB** image (arm64/musl, measured 2026-10-06), against 222 MB
+self-contained and 262 MB chiseled.
+
+**The sqlite wall is closed, and the sentence this paragraph used to carry was
+wrong for this tree.** It said the binary dies in
+`Microsoft.Data.Sqlite.SqliteConnection..cctor` with `DllNotFoundException:
+e_sqlite3`. That was true of a build that *did not link sqlite*. Two items in
+`OpenWaf.Edge.csproj`, musl-only, close it: `NativeLibrary` puts
+`/usr/lib/libsqlite3.a` (Alpine `sqlite-static`) on the link line and
+`DirectPInvoke` makes ILC emit a **direct call to the symbol** instead of a
+run-time module load. With only the first, the binary still calls
+`NativeLibrary.Load("e_sqlite3")` at the first query and NativeAOT answers
+`Dynamic loading not supported` — which is what the probe was reporting. These
+are the same two items the runtime pack uses for `System.Native` and the OpenSSL
+shim (`Microsoft.NETCore.Native.Unix.targets`), not an invention here. Measured
+after the change: the log carries **0** `e_sqlite3` lines and says the edge
+**created 12 tables** from the DDL the binary carries. The proof is behavioural
+because the binary is stripped — `nm` reports **0** `sqlite3_` symbols on a
+binary that demonstrably runs sqlite, so no tool that only reads the file can
+answer this question. A standalone probe says the same thing one level down:
+`Microsoft.Data.Sqlite` opens a connection and reads `sqlite_version()` back
+(3.53.4) from a fully static AOT binary — so the ADO layer survives and only
+EF's *query compilation* is the wall.
+
+It still does not serve, and the probe now names **two** walls rather than one,
+which is what closing the first one buys:
+
+- the web host refuses to start at all — `Hosting failed to start` /
+  `JsonTypeInfo metadata for type 'OpenWaf.Edge.Admin.NewBlockRequest' was not
+  provided by TypeInfoResolver`. The route handlers in the stack are already the
+  generated ones (`GeneratedRouteBuilderExtensionsCore`), so the API half is not
+  missing code generation; it is missing a registered JSON contract for the admin
+  DTOs.
+- and every query is refused — `Query wasn't precompiled and dynamic code isn't
+  supported with NativeAOT`, 2 refusals in the probe window — which is EF's
+  precompiler (the NativeAOT entry in `docs/ARCHITECTURE.md` carries its four
+  untranslatable query shapes and its codegen bug).
+
+The shape that ships past both walls, in a neighbouring deployment of the same
+runtime, has no EF Core at all: Npgsql plus Roslyn source generators that emit
+the queries — and the endpoints, and the OpenAPI document — at build time, one
+static binary in production. `.github/workflows/aot-probe.yml` re-measures this
+on the x86-64 runner weekly, because the musl AOT compiler crashes under
+emulation on Apple Silicon and a laptop can only ever produce the arm64 half.
 
 ## Schema
 
