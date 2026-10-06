@@ -333,7 +333,7 @@ after a rebuild**. Measured on 2026-10-01: the same rebuilt image reported
 `docker volume rm openwaf_openwaf-geoip`. That is the command to reach for when
 the pin moves.
 
-### Two images, one program, and the same 375 assertions against both
+### Two images, one program, and the same 379 assertions against both
 
 `Dockerfile` ships the edge on `aspnet:10.0-noble-chiseled`: a distroless
 runtime, no shell, no package manager. `Dockerfile.scratch` ships the same
@@ -350,9 +350,13 @@ same **12** shared objects and **19.9 MB**, scratch **218 MB** against chiseled
 **258 MB**. `scripts/compose-smoke.sh` runs unchanged against either image — the
 only change is the `docker-compose.scratch.yml` override — and it answered
 **368 passed, 0 failed** on both architectures. Re-measured on the same arm64
-host the evening of 2026-10-06, against the 375-assertion version of this gate:
-**375 passed, 0 failed** against the chiseled image and **375 passed, 0 failed**
-against scratch.
+host the evening of 2026-10-06, against the 379-assertion version of this gate:
+**379 passed, 0 failed** against the chiseled image at load average 12. Against
+scratch this revision is not green here yet, and the README says so rather than
+borrowing the other image's number: the shared host has held load average 26–48
+since that run, and the scratch runs came back **377 passed, 2 failed** at load 39
+and **378 passed, 1 failed** at load 48 — every failure in the load-sensitive
+scenes named below (OPEN-78), none in the instruments this revision changed.
 
 The assertions are the reason the second Dockerfile is worth having, and the
 first scratch image built here is the reason they were needed: it started, its
@@ -368,7 +372,7 @@ by application code."* A healthy container was not a working edge.
 
 ```
 scripts/ci-gates.sh scratch-image   # build it, print both images' sizes
-scripts/ci-gates.sh scratch-smoke   # the 375, against it
+scripts/ci-gates.sh scratch-smoke   # the 379, against it
 ```
 
 And the fully static shape, measured the same day rather than argued:
@@ -1745,7 +1749,7 @@ cannot mean different things.
 
 ```
 scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, both images, both smokes
-scripts/ci-gates.sh scratch-smoke  # the 375, against the image with no base
+scripts/ci-gates.sh scratch-smoke  # the 379, against the image with no base
 scripts/ci-gates.sh unit           # or any one gate on its own
 scripts/ci-gates.sh console        # the page, in a real Chromium (not part of `all`)
 ```
@@ -1869,6 +1873,26 @@ mean: a read that did not parse prints `-1` where a real zero would sit, and bot
 of those runs printed `0`, so in the first the reads answered and agreed — what
 was missing was the requests, or the rows, not the parse.
 
+The family came back the same evening, one level away from transport. Four runs of
+the 379-assertion tree went red on the shared host at load average 31, 39, 48 and
+31 — **375/4**, **377/2**, **378/1** — and every failure sat in a scene that reads
+a projection right after a write that was answered. Three of them were the two
+alert-escalation scenes: `alert rows for 12 server errors at N=3: 0` and `1` where
+3 were expected, `candidate_ban rows for 10 refusals at N=3: 0` and `1` where 2
+were expected. No `000` anywhere near them: the twelve 502s were answered, the same
+scene's own ban assertions passed, and `settle_alerts` reported a settled number —
+zero rows, three reads in a row. So the requests happened and the escalation
+arithmetic still under-reported. The fourth was a different scene with the same
+shape: `the shipped story names the block, the covering range and the exemption,
+oldest first` read `no` at load 48 in a run where both alert scenes were green —
+three writes answered `204 204 204`, and the history read taken immediately after
+them was missing one of the four events it names.
+
+That is not OPEN-77's shape and it has its own item now (OPEN-78): each scene
+asserts only the final answer, so none of them can tell "the projection had not
+caught up" from "the product never recorded it". The same tree at load average 10
+and 12 was **379 passed, 0 failed** with those scenes reading 3 and 2.
+
 A write that never reached the edge is now retried, and the retry is said out
 loud. `code`'s `000` is the gate failing to reach the stack (OPEN-39), and for a
 write that is worse than a wrong number: every assertion after it measures a
@@ -1891,7 +1915,32 @@ that is really stopped — the write still answers `000`, and it says so three
 times — because neither green run printed a retry line at all: the host was
 quiet, and a rule like this is gated by a scene that makes the condition happen,
 not by waiting to catch one. Two assertions, three bare `next()` reads given the
-sentinel treatment OPEN-48 wrote for `jval`, and the gate's total is **375**.
+sentinel treatment OPEN-48 wrote for `jval`, and the gate's total moved to **375**.
+
+The claim that paragraph made was false, and the gate now counts it. `a8f440b`
+wrote that the gate's admin writes go through `admin_write`. Measured against the
+same file an hour later: of its 60 writes that do not go through `admin`, 34 went
+through the helper, 25 still answered through the un-retried `code` and one went
+straight to `curl`; and the other 91 writes and 157 reads went through `admin`,
+which carried no part of OPEN-39's rule at all — a read that reached nothing
+answered `NO_JSON_BODY` and the log said nothing about why, because the sentinel
+names the missing body, not the missing request. The dead-edge scene asserted the
+opposite of the fix: that those dead reads write **no line to stderr**, which is
+the gate agreeing to be blind. So `admin` now sits on the same retry as
+`admin_write` — three retries on a transport failure, each printing the container
+it sampled, an HTTP answer returned after one attempt — the 25 and the 1 joined
+the helper, and that assertion asks for the nine diagnosis lines and for the
+absence of a traceback instead of for silence. The body comes back byte for byte:
+`$(curl …)` strips trailing newlines, and the six-parallel-POSTs scene writes six
+`%{http_code}` lines into one shared file, which a wrapper that re-printed the
+body carelessly would have collapsed into `204204204204204204`. And the claim
+itself is now a gate: the file greps its own source and goes red, printing the
+count, if any write answers through the un-retried status helper or goes straight
+to curl — because a sentence about the gate is worth exactly what asserts it.
+Three assertions added, one removed, 375 → **379**; the retry itself was again
+proved against a stub (`000` twice then a body: two diagnosis lines, the body's
+trailing newline intact; an unreachable edge: three lines and an empty body; a
+`400`: none), and again neither green run needed it — the host was quiet.
 
 The README's own numbers became a gate. `scripts/ci-gates.sh readme-counts
 scripts/<gate>` compares the assertion count the README prints for a gate with the
@@ -2325,7 +2374,7 @@ dotnet/
   OpenWaf.Tests.Unit/      378 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
   OpenWaf.Tests.Integration/  405 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           256 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     375 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     379 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    168 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push
