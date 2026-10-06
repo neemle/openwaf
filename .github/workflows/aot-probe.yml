@@ -80,8 +80,12 @@ jobs:
             "$IMAGE" >/dev/null
           sleep 20
           docker inspect --format 'container state: {{.State.Status}} health: {{if .State.Health}}{{.State.Health.Status}}{{else}}no healthcheck{{end}}' aotprobe
-          docker logs aotprobe 2>&1 | grep -m1 -E 'Hosting failed to start|unable to start|DllNotFoundException|Dynamic loading not supported|queries refused' \
-            || echo 'no startup failure line found — that would be news worth reading'
-          docker logs aotprobe 2>&1 | grep -c "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" \
+          # `|| true` on both greps: grep exits 1 when it matches nothing, and a
+          # zero count is a finding, not a step failure. Measured on run 2501,
+          # where the reporting step died on exactly that while the static-link
+          # gate above it had already passed (56,351,320-byte static-pie x86-64
+          # binary, 0 interpreters, 0 NEEDED, 94.5 MB image).
+          docker logs aotprobe 2>&1 | { grep -m1 -E 'Hosting failed to start|DllNotFoundException|Dynamic loading not supported' || echo 'no startup failure line found — that would be news worth reading'; }
+          docker logs aotprobe 2>&1 | { grep -c "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" || true; } \
             | sed 's/^/queries refused at run time: /'
           docker rm -f aotprobe >/dev/null 2>&1

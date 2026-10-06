@@ -620,9 +620,25 @@ for src in "$NET_A" "$NET_B"; do
   code -H "X-Forwarded-For: $src" "$(from wp-admin)" >/dev/null
   code -H "X-Forwarded-For: $src" "$(from wp-admin)" >/dev/null
 done
-check 'the two bans the edge wrote are inside one block' 2 \
-  "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
-    | python3 -c "import sys,json;print(len([b for b in json.load(sys.stdin) if b['sourceKey'].startswith('203.0.113.2')]))")"
+# Polled, not sampled once. The engine's bans leave the request path through the
+# durable writer, so the listing is eventually consistent: measured on the runner
+# at d08ec30 (run 2500) this read 0 and the gate went red, while the same code
+# read 2 at 149b2c0 (run 2482) — the host's load average was over 100 and the
+# writer had not run yet. An assertion on one instant of an async write is not a
+# contract; the bound is, so a ban that never arrives still fails.
+engine_bans_in_range() {
+  local seen=0 _
+  for _ in $(seq 1 40); do
+    seen=$(curl -s -H "X-Admin-Token: $TOKEN" \
+        "http://127.0.0.1:$EDGE_PORT/admin-api/blocks?source=engine" \
+      | python3 -c "import sys,json;print(len([b for b in json.load(sys.stdin) if b['sourceKey'].startswith('203.0.113.2')]))" \
+      2>/dev/null || printf 0)
+    [ "$seen" = 2 ] && break
+    sleep 0.5
+  done
+  printf '%s' "$seen"
+}
+check 'the two bans the edge wrote are inside one block' 2 "$(engine_bans_in_range)"
 check 'the edge offers that block as a range' "$NET_RANGE" \
   "$(curl -s -H "X-Admin-Token: $TOKEN" "http://127.0.0.1:$EDGE_PORT/admin-api/netblocks" \
     | python3 -c "import sys,json;print(next(n['match'] for n in json.load(sys.stdin)['netblocks'] if n['match']=='$NET_RANGE'))")"
