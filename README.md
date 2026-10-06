@@ -368,10 +368,23 @@ scripts/ci-gates.sh scratch-image   # build it, print both images' sizes
 scripts/ci-gates.sh scratch-smoke   # the 368, against it
 ```
 
-What is still not measured: a NativeAOT build of this edge that serves traffic.
-The NativeAOT entry in `docs/ARCHITECTURE.md` says what EF 10.0.12's precompiler
-refuses and what it emits when it does not — the static-binary shape is blocked
-there, not in the Dockerfile.
+And the fully static shape, measured the same day rather than argued:
+`Dockerfile.aot-probe` publishes this edge NativeAOT against musl and puts the
+result on scratch. The link really is static — `file` calls the binary
+`static-pie linked`, `readelf -l` finds **0** program interpreters, `readelf -d`
+finds **0** `NEEDED` shared objects — one **56,820,992-byte** file in a **94 MB**
+image, against 222 MB self-contained and 262 MB chiseled. It does not serve. It
+dies in `Microsoft.Data.Sqlite.SqliteConnection..cctor` with
+`DllNotFoundException: e_sqlite3` and `Dynamic loading not supported`:
+SQLitePCLRaw resolves sqlite by loading a shared library, and a NativeAOT binary
+has no way to load one. Behind that wall sits EF's query precompiler (the
+NativeAOT entry in `docs/ARCHITECTURE.md`). So the packaging is reachable and the
+data layer is the wall — which is the choice a neighbouring deployment of the same
+runtime made: no EF Core and no SQLite, Npgsql plus a Roslyn source generator that
+emits the queries at build time, one static binary in production.
+`.github/workflows/aot-probe.yml` re-measures this on the x86-64 runner weekly,
+because the musl AOT compiler crashes under emulation on Apple Silicon and a
+laptop can only ever produce the arm64 half.
 
 ## Schema
 

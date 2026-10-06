@@ -77,6 +77,23 @@ classifies the status, and is the only thing that can create an engine ban.
   required are kept: they are behaviour-identical (378 unit, 405 integration,
   256 smoke at the same commit) and they are the precondition for trying again
   when EF's precompiler is fixed.
+
+  The **packaging** half of NativeAOT is not the problem and is now measured:
+  `Dockerfile.aot-probe` publishes against musl (`linux-musl-*`,
+  `StaticExecutable=true`, `StaticOpenSslLinking=true`, `IlcSingleThreaded=true`)
+  and the result is one fully static binary — `file`: `static-pie linked`,
+  `readelf -l`: **0** program interpreters, `readelf -d`: **0** `NEEDED` shared
+  objects, **56,820,992 bytes**, a **94 MB** scratch image against 222 MB
+  self-contained and 262 MB chiseled. It dies one step before the query wall:
+  `Microsoft.Data.Sqlite.SqliteConnection..cctor` → `DllNotFoundException:
+  e_sqlite3`, `Dynamic loading not supported`, because SQLitePCLRaw resolves
+  sqlite by loading a shared library and a NativeAOT binary cannot load one.
+  The deployment that does ship this way has neither EF Core nor SQLite: Npgsql
+  (managed) plus a Roslyn source generator that turns `Where(...)` into generated
+  code at build time. Re-measured on x86-64 weekly by
+  `.github/workflows/aot-probe.yml`, which gates only the static-link claim —
+  the musl AOT ILC crashes under emulation on Apple Silicon, so the x86 number
+  cannot come from a laptop.
 * **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
   varies its UA multiplies into many sources and never reaches the threshold.
 * **Banning on 5xx because the original wording said `> 400`**: turns an outage

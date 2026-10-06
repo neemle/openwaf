@@ -1,0 +1,11 @@
+# The same stack against the NativeAOT probe image (Dockerfile.aot-probe):
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.aot.yml scripts/compose-smoke.sh
+# This is a measurement, not a deployment: the binary is one fully static musl
+# executable on a scratch layer, and EF refuses its queries at run time, so the
+# suite is expected to fail — the point is how much of it survives and what the
+# edge says while it fails.
+services:
+  edge:
+    build:
+      context: .
+      dockerfile: Dockerfile.aot-probe
