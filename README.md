@@ -333,7 +333,7 @@ after a rebuild**. Measured on 2026-10-01: the same rebuilt image reported
 `docker volume rm openwaf_openwaf-geoip`. That is the command to reach for when
 the pin moves.
 
-### Two images, one program, and the same 368 assertions against both
+### Two images, one program, and the same 373 assertions against both
 
 `Dockerfile` ships the edge on `aspnet:10.0-noble-chiseled`: a distroless
 runtime, no shell, no package manager. `Dockerfile.scratch` ships the same
@@ -349,7 +349,10 @@ Actions run 2476, head `be6c608`, the `scratch-image` job): RID `linux-x64`, the
 same **12** shared objects and **19.9 MB**, scratch **218 MB** against chiseled
 **258 MB**. `scripts/compose-smoke.sh` runs unchanged against either image — the
 only change is the `docker-compose.scratch.yml` override — and it answered
-**368 passed, 0 failed** on both architectures.
+**368 passed, 0 failed** on both architectures. Re-measured on the same arm64
+host the evening of 2026-10-06, against the 373-assertion version of this gate:
+**373 passed, 0 failed** against the chiseled image and **373 passed, 0 failed**
+against scratch.
 
 The assertions are the reason the second Dockerfile is worth having, and the
 first scratch image built here is the reason they were needed: it started, its
@@ -365,7 +368,7 @@ by application code."* A healthy container was not a working edge.
 
 ```
 scripts/ci-gates.sh scratch-image   # build it, print both images' sizes
-scripts/ci-gates.sh scratch-smoke   # the 368, against it
+scripts/ci-gates.sh scratch-smoke   # the 373, against it
 ```
 
 And the fully static shape, measured the same day rather than argued:
@@ -1742,7 +1745,7 @@ cannot mean different things.
 
 ```
 scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, both images, both smokes
-scripts/ci-gates.sh scratch-smoke  # the 368, against the image with no base
+scripts/ci-gates.sh scratch-smoke  # the 373, against the image with no base
 scripts/ci-gates.sh unit           # or any one gate on its own
 scripts/ci-gates.sh console        # the page, in a real Chromium (not part of `all`)
 ```
@@ -1818,6 +1821,53 @@ container the request was aimed at and prints what it reports, and the gate ends
 with a scene that makes the dead case happen on purpose — `compose stop edge`,
 one request, `exited/unhealthy` in the log beside the `000`, `compose start`, and
 the stack back to `running/healthy` answering 404. Five assertions.
+
+The gate also has to refuse to describe *its own* failure as the product's, and
+until 2026-10-06 it did not. `jval` was given three answers for three states
+(OPEN-48) — no body, a field the object does not carry, a field that is there —
+and `jcount` and `jget` never received the same treatment: they piped the body
+straight into `json.load`. Measured in the NativeAOT measurement run of that day
+(`/tmp/aot-smoke.log`), which is what a run against an edge that dies at
+start-up looks like: **125 Python tracebacks**, **32 `integer expression
+expected` shell errors**, `docker: volumes-from specification cannot be an empty
+string` **6** times, `invalid container name or ID: value is empty` **121**
+times. And two assertions reported **pass** about an edge that had never started:
+
+```
+  info policy reload failures counted after the table went away: NO_JSON_BODY
+  ok   the state counts a policy pillar that cannot read its table yes
+  info observation write failures counted after writes were blocked: NO_JSON_BODY
+  ok   the state counts observations this edge could not persist yes
+```
+
+because the comparison was `!= "0"`, and a value that was never read is not the
+string `0`. That is the worst shape this file has caught: not a red gate, a green
+one about a dead process. Now `jcount` answers `-1` for a body it cannot read —
+the sentinel `streaks_where` has used since it was written — and `jget` answers
+the `NO_JSON_BODY` that `jval` prints; every count comparison goes through
+`count_ge`/`count_gt`/`count_moved`/`count_sub`, which treat anything that is not
+a run of digits as "not read" rather than as a number or as the shell's problem;
+the sidecar names the edge container it cannot share a volume with instead of
+handing docker an empty `--volumes-from`; and the health wait asks a container
+that is not there for its health in words (`no-container`), which is what the
+121 `docker inspect ""` lines become. The dead-edge scene asserts the behaviour
+against a container that is really stopped rather than against a canned string:
+the three helpers answer their sentinels, a comparison on a value that was never
+read answers no, and none of those reads or comparisons wrote a line to stderr.
+Five assertions, green in both runs that first made them, and the gate's total
+moved from 368 to **373**.
+
+Two runs on that same day went red on this tree and neither red was this file's
+fault, so they are recorded rather than smoothed: one lost four alert assertions
+(`alert rows for 12 server errors at N=3: 0`) and the other lost five range
+assertions, and the second names its own cause — `curl answered 000 … the edge
+container reports running/healthy`, a request the gate could not make while
+another project's dotnet suite was running on the same daemon and the same
+machine (load average 11, and the run that followed it, on a quieter host, was
+373/0). The count arithmetic now separates the two shapes a red alert scene can
+mean: a read that did not parse prints `-1` where a real zero would sit, and both
+of those runs printed `0`, so in the first the reads answered and agreed — what
+was missing was the requests, or the rows, not the parse.
 
 The README's own numbers became a gate. `scripts/ci-gates.sh readme-counts
 scripts/<gate>` compares the assertion count the README prints for a gate with the
@@ -2251,7 +2301,7 @@ dotnet/
   OpenWaf.Tests.Unit/      378 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
   OpenWaf.Tests.Integration/  405 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           256 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     368 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     373 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    168 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push

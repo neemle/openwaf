@@ -267,7 +267,7 @@ jobs:
       - name: README assertion counts match what the gate ran
         run: ./scripts/ci-gates.sh readme-counts scripts/compose-smoke.sh
 
-  # The same stack, the same 368 assertions, and an image whose base is nothing:
+  # The same stack, the same 373 assertions, and an image whose base is nothing:
   # scratch plus the shared objects the program was linked against, the NSS
   # modules getaddrinfo needs, OpenSSL, and the CA bundle. This is the job that
   # answers "will it behave on a production host" for that shape — the first
