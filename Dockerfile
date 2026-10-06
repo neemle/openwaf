@@ -6,9 +6,18 @@
 # reference deployment. The AOT build compiles and the binary creates its own
 # schema from the DDL it carries, and then never serves: EF cannot compile a LINQ
 # query at run time in a NativeAOT binary, and EF 10.0.12's precompile-queries
-# generator cannot precompile this model — it refused 40 queries and then emitted
-# uncompilable C# for every entity materialisation. scripts/aot-probe.sh
-# reproduces the verdict in one command; docs/ARCHITECTURE.md carries the numbers.
+# generator cannot precompile this model — it refused 40 queries, the 4 that
+# remain are shapes it cannot translate at all (Contains over a captured
+# collection, any method parameter inside a query, an ExecuteUpdate set-list),
+# and for the queries it does accept it emits an uncompilable declaration per
+# entity materialisation. scripts/aot-probe.sh reproduces the verdict in one
+# command; docs/ARCHITECTURE.md carries the numbers.
+#
+# The static-binary shape is not abandoned, it is blocked upstream. Meanwhile
+# Dockerfile.scratch ships this same program on an image with no base at all, and
+# scripts/compose-smoke.sh runs against it unchanged — the README's "Two images"
+# section has both sizes, and the 7 assertions the first scratch image failed for
+# a reason its own HEALTHCHECK could not see.
 #
 # Stages:
 #   1. restore  – NuGet layer, cached independently of source changes

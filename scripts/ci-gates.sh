@@ -4,7 +4,8 @@
 # the job log still names the gate that failed; `all` runs them in order and
 # stops at the first failure.
 #
-#   scripts/ci-gates.sh restore|build|unit|integration|schema-script|smoke|image|compose-smoke|all
+#   scripts/ci-gates.sh restore|build|unit|integration|schema-script|smoke
+#   scripts/ci-gates.sh image|scratch-image|compose-smoke|scratch-smoke|all
 #   scripts/ci-gates.sh console   (needs a real Chromium; not part of `all`)
 #   scripts/ci-gates.sh readme-counts scripts/<gate>   (compares the README's
 #                                  assertion count with what that gate printed
@@ -58,8 +59,15 @@ schema_script() {
   local committed=dotnet/OpenWaf.Infrastructure/Persistence/Schema/schema.sqlite.sql
   local regenerated
   regenerated="$(mktemp)"
-  if ! dotnet tool restore >/dev/null 2>&1; then
-    printf 'the pinned dotnet-ef tool could not be restored: cannot check the schema script\n' >&2
+  # --tool-manifest: the manifest lives in dotnet/, and `dotnet tool restore`
+  # from the repo root finds no manifest, prints "No tools were restored." and
+  # still exits 0 — measured on the runner at 7c5e1ef, where the gate then died
+  # on "Run \"dotnet tool restore\" to make the \"dotnet-ef\" command available."
+  # A successful restore is therefore checked by asking the tool for its version,
+  # not by trusting the restore's exit code.
+  if ! dotnet tool restore --tool-manifest dotnet/dotnet-tools.json >/dev/null 2>&1 \
+     || ! (cd dotnet && dotnet ef --version) >/dev/null 2>&1; then
+    printf 'the pinned dotnet-ef tool is not available: cannot check the schema script\n' >&2
     return 2
   fi
   # OPENWAF_MIGRATE_PROVIDER=sqlite: the design-time factory defaults to postgres,
@@ -86,6 +94,27 @@ schema_script() {
 image()         { banner image;         docker build -t openwaf:ci .; docker image ls openwaf:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}'; }
 
 compose_smoke() { banner compose-smoke; ./scripts/compose-smoke.sh; }
+
+# The same program on a base of nothing at all: scratch, plus the shared objects
+# it was linked against, plus the CA bundle. Its size is printed next to the
+# chiseled one's because the difference between the two is the claim being made.
+scratch_image() {
+  banner scratch-image
+  docker build -f Dockerfile.scratch -t openwaf-scratch:ci .
+  # One argument per `docker image ls` — two is a usage error, exit 1. The
+  # chiseled line prints nothing in a job that never built it (the scratch job
+  # is its own job), which is why it is a separate call rather than a failure.
+  docker image ls --format 'scratch   {{.Repository}}:{{.Tag}} {{.Size}}' openwaf-scratch:ci
+  docker image ls --format 'chiseled  {{.Repository}}:{{.Tag}} {{.Size}}' openwaf:ci
+}
+
+# The production smoke, unchanged, against the scratch image. COMPOSE_FILE is
+# appended to rather than replaced, so a caller that already names the CI
+# overlay (the workflow does) keeps it and gains only the dockerfile swap.
+scratch_smoke() {
+  banner scratch-smoke
+  COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}:docker-compose.scratch.yml" ./scripts/compose-smoke.sh
+}
 
 # The browser gate over the operator page. It is a gate, so it lives here too and
 # CI calls it by the same name. It is NOT part of `all`: it needs a real
@@ -227,7 +256,9 @@ case "${1:-all}" in
   smoke)         smoke ;;
   schema-script)   schema_script ;;
   image)         image ;;
+  scratch-image) scratch_image ;;
   compose-smoke) compose_smoke ;;
+  scratch-smoke) scratch_smoke ;;
   console)       console ;;
   lint)          lint ;;
   readme-counts) readme_counts "${2:-}" ;;
@@ -237,6 +268,10 @@ case "${1:-all}" in
     # same invocation.
     export GATE_TOTALS_DIR="${GATE_TOTALS_DIR:-$(mktemp -d)}"
     restore; build; unit; integration; schema-script; smoke; image; compose_smoke
+    # The scratch image and the same 368 assertions against it. It is in `all`
+    # because it is the shipped shape, not an experiment: the only difference a
+    # caller can see is what is under the program.
+    scratch_image; scratch_smoke
     # The two gates `all` actually ran. console is not among them, so its README
     # number is verified by the console job (or by an operator who ran it and
     # then calls readme-counts with the same GATE_TOTALS_DIR).

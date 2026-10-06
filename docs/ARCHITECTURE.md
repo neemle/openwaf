@@ -47,13 +47,36 @@ classifies the status, and is the only thing that can create an engine ban.
   binary, and the only alternative, `dotnet ef dbcontext optimize
   --precompile-queries`, first refused 40 of this tree's queries (parameter-symbol
   roots and captures, dotnet/efcore#35887 / #38030 / #35494, fixed only in the
-  12.0-preview1 line) and, after every one of them was rewritten into a shape it
-  accepts, emitted 14 declarations with dots in the identifier
-  (`var openWaf.Domain.Security.BlockEntryPrimaryKeyProperties = …`) — 28 CS1002
-  and CS1003 errors, for every entity materialisation in the model. Reproduce with
-  `scripts/aot-probe.sh`. The query rewrites that attempt required are kept: they
-  are behaviour-identical (378 unit, 405 integration, 256 smoke at the same commit)
-  and they are the precondition for trying again when EF's precompiler is fixed.
+  12.0-preview1 line). Four refusals remain, and they are not a style to rewrite
+  around — they are four shapes the 10.0.12 generator cannot translate at all,
+  each measured with its own exception:
+
+  * `Contains` over a captured collection — a `List<long>` local dies in
+    `SqlConstantExpression.Quote()` with `ArgumentException: Argument types do not
+    match`; an array is worse, `Expression of type 'System.Int64[]' cannot be used
+    for parameter of type 'System.ReadOnlySpan\`1[System.Int64]'`;
+  * **any method parameter referenced inside a query**, down to the
+    `CancellationToken` — `UnreachableException: IdentifierName of type
+    ParameterSymbol: token`. Only locals declared in the querying method work;
+  * an `ExecuteUpdateAsync` set-list — `NullReferenceException` in
+    `ExpressionTreeFuncletizer.VisitUnary`, reached from
+    `PrecompiledQueryCodeGenerator.ProcessCapturedVariables`, whether the value is
+    a cast literal or a nullable local;
+  * a literal whose type is not the column's — `p.AlertId >= 0` against a `long`
+    throws `ArgumentException: Argument types do not match` in
+    `CSharpToLinqTranslator.VisitLiteralExpression`; `0L` is accepted.
+
+  With those two alert-queue queries taken out the generator reports **0
+  precompilation errors** and writes 8 interceptor files — and 14 of their
+  declarations have dots in the identifier
+  (`var openWaf.Domain.Security.BlockEntryPrimaryKeyProperties = …`), because the
+  local is named from the entity type's full name: 28 CS1002 and CS1003 errors,
+  one pair per entity materialisation in the model. So the wall is EF's
+  precompiler and its code generator, twice over, not this tree's code. Reproduce
+  the runtime half with `scripts/aot-probe.sh`. The query rewrites that attempt
+  required are kept: they are behaviour-identical (378 unit, 405 integration,
+  256 smoke at the same commit) and they are the precondition for trying again
+  when EF's precompiler is fixed.
 * **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
   varies its UA multiplies into many sources and never reaches the threshold.
 * **Banning on 5xx because the original wording said `> 400`**: turns an outage

@@ -267,6 +267,133 @@ jobs:
       - name: README assertion counts match what the gate ran
         run: ./scripts/ci-gates.sh readme-counts scripts/compose-smoke.sh
 
+  # The same stack, the same 368 assertions, and an image whose base is nothing:
+  # scratch plus the shared objects the program was linked against, the NSS
+  # modules getaddrinfo needs, OpenSSL, and the CA bundle. This is the job that
+  # answers "will it behave on a production host" for that shape — the first
+  # scratch image built here passed its own HEALTHCHECK and still failed 7 of the
+  # 368, because a self-contained apphost with no WORKDIR starts in / and never
+  # finds its appsettings.json, so the proxy had no routes and every request that
+  # should have reached the upstream answered the edge's own 404.
+  scratch-image:
+    name: the same smoke on an image with no base
+    runs-on: ubuntu-latest
+    # Longer than the image job: a self-contained publish carries the runtime
+    # into the image instead of borrowing a base layer's, and the build cache on
+    # the shared runner is cold for a second Dockerfile.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # The gate below talks to docker, and the runner's job image does not ship
+      # the docker CLI. Measured, not guessed: the first real run of this file
+      # (Gitea Actions run 2316, head 6f92d37) died here with
+      # `./scripts/ci-gates.sh: line 44: docker: command not found`, exit 127.
+      # /var/run/docker.sock is mounted from the host, so what is missing is the
+      # client side: the CLI, the compose v2 plugin, and buildx — `docker compose
+      # up --build` reaches the daemon through buildx, so the compose plugin alone
+      # does not bring this stack up. The same install the neemle-landing
+      # pipeline on this instance uses. Pinned to the Debian bookworm docker.com
+      # repo so the version does not drift with the image.
+      - name: Install Docker CLI + compose plugin
+        run: |
+          set -eu
+          if command -v docker >/dev/null 2>&1; then
+            echo "docker already present: $(docker --version)"
+          else
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -qq -y ca-certificates curl gnupg >/dev/null
+            install -m 0755 -d /etc/apt/keyrings
+            curl -fsSL https://download.docker.com/linux/debian/gpg \
+              | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+            chmod a+r /etc/apt/keyrings/docker.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" \
+              > /etc/apt/sources.list.d/docker.list
+            apt-get update -qq
+            apt-get install -qq -y docker-ce-cli docker-compose-plugin docker-buildx-plugin >/dev/null
+          fi
+          # compose-smoke.sh calls `docker compose`, and every command in it
+          # talks to the host daemon over the mounted socket. A missing socket is
+          # an infrastructure answer, so it says so here rather than failing
+          # three steps later as a broken product.
+          docker --version
+          docker compose version
+          docker buildx version
+          [ -S /var/run/docker.sock ] || { echo "no /var/run/docker.sock on this runner"; exit 1; }
+          docker info --format 'daemon {{.ServerVersion}} on {{.OperatingSystem}}'
+
+      # The scratch build plus both images' sizes, so the difference between
+      # "chiseled" and "nothing at all" is a number in the run log rather than a
+      # claim in a README.
+      - name: docker build -f Dockerfile.scratch and image size
+        run: ./scripts/ci-gates.sh scratch-image
+
+      # The nginx config reaches the upstream container through a named volume
+      # here, not through a workspace path — docker-compose.ci.yml explains why
+      # (the host daemon cannot see the job container's workspace). Compose names
+      # the volume after the project, so the name is built, not guessed.
+      - name: Put the upstream config where the host daemon can see it
+        env:
+          COMPOSE_PROJECT_NAME: openwafci-scratch
+        run: |
+          set -eu
+          VOL="${COMPOSE_PROJECT_NAME}_openwaf-upstream-conf"
+          # A run that died mid-scene leaves its bans in the stack's data volume:
+          # `compose down` keeps named volumes, and the runner reuses the same
+          # project name every push. Measured on run 2361, where the 502-upstream
+          # scene opened with the source already banned (expected 502, got 403)
+          # because runs 2350 and 2355 left state behind. The gate's own scenes
+          # rely on data outliving `compose down`, so the clean has to happen
+          # before the stack starts, not in its teardown.
+          docker volume rm "${COMPOSE_PROJECT_NAME}_openwaf-data" \
+                         "${COMPOSE_PROJECT_NAME}_openwaf-geoip" >/dev/null 2>&1 || true
+          docker volume create "$VOL" >/dev/null
+          docker run --rm -i -v "$VOL:/conf" busybox:1.37 sh -c 'cat > /conf/default.conf' < deploy/upstream.conf
+          docker run --rm -v "$VOL:/conf" busybox:1.37 sh -c 'wc -c /conf/default.conf'
+
+      # The second half of the same asymmetry: compose publishes the edge's port on
+      # the HOST, while the job that curls it lives in its own network namespace, so
+      # 127.0.0.1:<port> is refused there. Measured on run 2350: the edge container
+      # reached `healthy`, and the gate's first admin call died with curl exit 7.
+      # The default-route address of the job container is the host's own address on
+      # that network, and compose publishes on 0.0.0.0, so that is the address the
+      # gate has to be pointed at. (tskr solves the same platform quirk by running
+      # its gates in sibling containers — see docker/test/workspace-mount.sh there.)
+      - name: Name the address the job can reach the published ports on
+        run: |
+          set -eu
+          # `ip` is not in this image (measured: `ip: command not found`, exit 127),
+          # so the route is read from the kernel's own table. The gateway there is
+          # hex, little-endian, and bash turns it back into dotted quad.
+          GWHEX=$(awk '$2=="00000000" {print $3; exit}' /proc/net/route)
+          [ -n "$GWHEX" ] || { echo "no default route in /proc/net/route"; exit 1; }
+          GW=$(printf '%d.%d.%d.%d' "0x${GWHEX:6:2}" "0x${GWHEX:4:2}" "0x${GWHEX:2:2}" "0x${GWHEX:0:2}")
+          echo "OPENWAF_EDGE_HOST=$GW" >> "$GITHUB_ENV"
+          echo "the gate will ask the edge at $GW"
+
+      # Brings up edge + nginx, waits for the image's own HEALTHCHECK, asserts
+      # over a socket, and tears the stack down on exit.
+      - name: Compose smoke — the scratch image
+        env:
+          # The CI overlay: the upstream config comes from the volume the step
+          # above filled. Compose reads COMPOSE_FILE itself, so the gate script
+          # stays the one an operator runs.
+          COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
+          # Its own compose project and its own host port. The console job below
+          # brings up the same file, and on any machine where two jobs share one
+          # docker daemon (a self-hosted runner, a local act run) the default
+          # project name and the default 8080 make them the same stack: one
+          # job's `compose down` is the other's connection refused. Measured, not
+          # guessed — see the comment in docker-compose.yml.
+          COMPOSE_PROJECT_NAME: openwafci-scratch
+          EDGE_PORT: "8081"
+          EDGE: http://${{ env.OPENWAF_EDGE_HOST }}:8081
+        run: ./scripts/ci-gates.sh scratch-smoke
+
+      - name: README assertion counts match what the gate ran
+        run: ./scripts/ci-gates.sh readme-counts scripts/compose-smoke.sh
+
   # The console is a page, and a page fails in ways curl cannot see: a typo in
   # the inline script, a fetch that 401s, a table that renders nothing while the
   # summary looks fine. This drives it in a real Chromium.

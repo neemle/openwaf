@@ -333,6 +333,41 @@ after a rebuild**. Measured on 2026-10-01: the same rebuilt image reported
 `docker volume rm openwaf_openwaf-geoip`. That is the command to reach for when
 the pin moves.
 
+### Two images, one program, and the same 368 assertions against both
+
+`Dockerfile` ships the edge on `aspnet:10.0-noble-chiseled`: a distroless
+runtime, no shell, no package manager. `Dockerfile.scratch` ships the same
+program on **nothing at all** — no base image, no distro, no shell — and carries
+the shared objects itself: the ones `ldd` reports, the dynamic loader (the kernel
+looks for it at the path recorded inside the binary, so it has to land at exactly
+that path), the NSS modules `getaddrinfo` dlopen()s, OpenSSL, and the CA bundle.
+
+Measured on this tree on 2026-10-06, one host, arm64: chiseled **262 MB**,
+scratch **222 MB**, of which 12 shared objects and a CA bundle make **18.7 MB**.
+`scripts/compose-smoke.sh` runs unchanged against either one — the only change is
+the `docker-compose.scratch.yml` override — and both answer **368 passed,
+0 failed**.
+
+The assertions are the reason the second Dockerfile is worth having, and the
+first scratch image built here is the reason they were needed: it started, its
+own `HEALTHCHECK` reported healthy, and it still failed **7 of the 368**. A
+self-contained apphost takes its content root from the process's working
+directory; a scratch image has no `WORKDIR`, so the process started in `/`, never
+found the `appsettings.json` next to it, the reverse proxy had no routes, and
+every request that should have reached the upstream answered the edge's own 404 —
+including the `/boom` 502 the "server errors alert, they never ban" scene is
+built on, which turned that scene into a streak ban. The edge said it in its own
+log: *"Request reached the end of the middleware pipeline without being handled
+by application code."* A healthy container was not a working edge.
+
+```
+scripts/ci-gates.sh scratch-image   # build it, print both images' sizes
+scripts/ci-gates.sh scratch-smoke   # the 368, against it
+```
+
+Not measured here: the linux-x86-64 scratch image. The `scratch-image` CI job
+builds it on the runner, and that run is where the amd64 number will come from.
+
 ## Schema
 
 Migrations are the schema of record for PostgreSQL, which is the provider a
@@ -1688,7 +1723,8 @@ calls the same script one gate per step, so a local green run and a CI green run
 cannot mean different things.
 
 ```
-scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, image, compose-smoke
+scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, both images, both smokes
+scripts/ci-gates.sh scratch-smoke  # the 368, against the image with no base
 scripts/ci-gates.sh unit           # or any one gate on its own
 scripts/ci-gates.sh console        # the page, in a real Chromium (not part of `all`)
 ```

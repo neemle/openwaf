@@ -1,0 +1,9 @@
+# Run the production smoke against the scratch image instead of the chiseled one:
+#   docker compose -f docker-compose.yml -f docker-compose.scratch.yml up -d --build
+# Everything else — ports, env, volumes, the nginx upstream — is the shipped
+# stack, so the assertions in scripts/compose-smoke.sh are the same 368.
+services:
+  edge:
+    build:
+      context: .
+      dockerfile: Dockerfile.scratch
