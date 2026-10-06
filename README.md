@@ -333,7 +333,7 @@ after a rebuild**. Measured on 2026-10-01: the same rebuilt image reported
 `docker volume rm openwaf_openwaf-geoip`. That is the command to reach for when
 the pin moves.
 
-### Two images, one program, and the same 373 assertions against both
+### Two images, one program, and the same 375 assertions against both
 
 `Dockerfile` ships the edge on `aspnet:10.0-noble-chiseled`: a distroless
 runtime, no shell, no package manager. `Dockerfile.scratch` ships the same
@@ -350,8 +350,8 @@ same **12** shared objects and **19.9 MB**, scratch **218 MB** against chiseled
 **258 MB**. `scripts/compose-smoke.sh` runs unchanged against either image — the
 only change is the `docker-compose.scratch.yml` override — and it answered
 **368 passed, 0 failed** on both architectures. Re-measured on the same arm64
-host the evening of 2026-10-06, against the 373-assertion version of this gate:
-**373 passed, 0 failed** against the chiseled image and **373 passed, 0 failed**
+host the evening of 2026-10-06, against the 375-assertion version of this gate:
+**375 passed, 0 failed** against the chiseled image and **375 passed, 0 failed**
 against scratch.
 
 The assertions are the reason the second Dockerfile is worth having, and the
@@ -368,7 +368,7 @@ by application code."* A healthy container was not a working edge.
 
 ```
 scripts/ci-gates.sh scratch-image   # build it, print both images' sizes
-scripts/ci-gates.sh scratch-smoke   # the 373, against it
+scripts/ci-gates.sh scratch-smoke   # the 375, against it
 ```
 
 And the fully static shape, measured the same day rather than argued:
@@ -1745,7 +1745,7 @@ cannot mean different things.
 
 ```
 scripts/ci-gates.sh all            # restore, build, unit, integration, smoke, both images, both smokes
-scripts/ci-gates.sh scratch-smoke  # the 373, against the image with no base
+scripts/ci-gates.sh scratch-smoke  # the 375, against the image with no base
 scripts/ci-gates.sh unit           # or any one gate on its own
 scripts/ci-gates.sh console        # the page, in a real Chromium (not part of `all`)
 ```
@@ -1868,6 +1868,30 @@ machine (load average 11, and the run that followed it, on a quieter host, was
 mean: a read that did not parse prints `-1` where a real zero would sit, and both
 of those runs printed `0`, so in the first the reads answered and agreed — what
 was missing was the requests, or the rows, not the parse.
+
+A write that never reached the edge is now retried, and the retry is said out
+loud. `code`'s `000` is the gate failing to reach the stack (OPEN-39), and for a
+write that is worse than a wrong number: every assertion after it measures a
+scene that never happened. Measured the same day (`/tmp/compose-diag.log`, the
+run named above): one `POST` of a `/29` answered `000` while the container
+reported `running/healthy`, and four range assertions went red about a row that
+was never written — one of them a Python `StopIteration` from a bare `next()`
+over a listing that held no such row. Writes now go through `admin_write`: a
+non-answer is retried three times with the container's own state printed each
+time, and a refusal is an answer, so `400` and `403` come back after one attempt
+untouched. Retrying a write that got no response is safe on this surface because
+every write it takes is keyed and idempotent — the six-parallel-POSTs scene
+asserts that one address lands as one row, the transfer scene asserts that
+importing the same document twice adds nothing — and the retry is bounded, so a
+surface that is really closed still goes red. Measured against a stubbed `code`
+that answers `000` twice and then `204`: the write returns `204` after three
+attempts with two retry lines in the log, and a `400` comes back after one
+attempt with none. The dead-edge scene asserts both halves against a container
+that is really stopped — the write still answers `000`, and it says so three
+times — because neither green run printed a retry line at all: the host was
+quiet, and a rule like this is gated by a scene that makes the condition happen,
+not by waiting to catch one. Two assertions, three bare `next()` reads given the
+sentinel treatment OPEN-48 wrote for `jval`, and the gate's total is **375**.
 
 The README's own numbers became a gate. `scripts/ci-gates.sh readme-counts
 scripts/<gate>` compares the assertion count the README prints for a gate with the
@@ -2301,7 +2325,7 @@ dotnet/
   OpenWaf.Tests.Unit/      378 tests over the decision logic, the budget window, the refusal wording, the schema baseline and the durability counters
   OpenWaf.Tests.Integration/  405 tests driving the real pipeline against a fake upstream
 scripts/smoke.sh           256 assertions against a running edge + a real upstream
-scripts/compose-smoke.sh     373 assertions against the built image (compose + nginx)
+scripts/compose-smoke.sh     375 assertions against the built image (compose + nginx)
 scripts/console-check.cjs    168 assertions against the page, in a real Chromium
 scripts/geo-db-freshness.sh  the pinned geo database vs the vendor (0/1/2)
 .github/workflows/ci.yml   runs the gates on every push

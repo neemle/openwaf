@@ -268,7 +268,7 @@ case "${1:-all}" in
     # same invocation.
     export GATE_TOTALS_DIR="${GATE_TOTALS_DIR:-$(mktemp -d)}"
     restore; build; unit; integration; schema-script; smoke; image; compose_smoke
-    # The scratch image and the same 373 assertions against it. It is in `all`
+    # The scratch image and the same 375 assertions against it. It is in `all`
     # because it is the shipped shape, not an experiment: the only difference a
     # caller can see is what is under the program.
     scratch_image; scratch_smoke
