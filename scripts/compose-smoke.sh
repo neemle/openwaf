@@ -153,6 +153,28 @@ print('' if v is None else (json.dumps(v) if isinstance(v,(bool,int,float)) else
 # assertion, which is exactly the kind of gate that reports nothing.
 alerts_for() { admin "$EDGE/admin-api/alerts?limit=500" | jcount "b['kind']=='$1' and b['sourceKey']=='$2'"; }
 
+# Read the alert rows for a source once they have stopped moving. The alert is
+# written after the response is, so a count taken the instant the last request
+# returns undercounts — and a fixed pause is a coin toss on a loaded host: the
+# same tree read 3 rows on one run and 1 on the next, and the assertion that
+# follows is about a settled number either way. Three equal reads in a row is the
+# definition of settled here, with a bounded wait so a queue that never settles
+# fails the gate rather than hiding.
+settle_alerts() {
+  local prev=-1 stable=0 now
+  for _ in $(seq 1 24); do
+    now=$(alerts_for "$1" "$2")
+    if [ "$now" = "$prev" ]; then
+      stable=$((stable + 1))
+      [ "$stable" -ge 3 ] && { printf '%s' "$now"; return; }
+    else
+      stable=0; prev=$now
+    fi
+    sleep 0.5
+  done
+  printf '%s' "${prev:-0}"
+}
+
 cleanup() {
   admin -X PUT -H 'Content-Type: application/json' \
     -d '{"mode":"Enforce","geo":"Off","streakThreshold":10,"trustProxyHeaders":false}' "$EDGE/admin-api/policy" >/dev/null
@@ -377,8 +399,7 @@ check 'a server_error_streak alert was written for that source' 'yes' "$([ "$ERR
 # response is, so a count read the instant the last request returns undercounts
 # — the first version of this line read 1 where the settled number was 2, and a
 # number that is wrong by a race is worse than no number.
-sleep 2
-ERR_SETTLED=$(alerts_for server_error_streak "$ERR_SRC")
+ERR_SETTLED=$(settle_alerts server_error_streak "$ERR_SRC")
 ERR_ROWS=$(( ${ERR_SETTLED:-0} - ${BEFORE_ERR:-0} ))
 printf '  info alert rows for 12 server errors at N=3: %s (expected 3: the crossing, then the doublings)\n' "$ERR_ROWS"
 check 'a 5xx storm alerts per escalation, not per request' '3' "$ERR_ROWS"
@@ -404,8 +425,7 @@ check 'the dry run is visible as a candidate_ban alert' 'yes' "$OBS_ALERT"
 # observed and the threshold stays "triggered" on all eight past N. A dry run
 # that writes a row per request is the safest mode doubling as a way to grow the
 # operator's tables.
-sleep 2
-OBS_ROWS=$(( $(alerts_for candidate_ban "$OBS_SRC") - ${BEFORE_OBS:-0} ))
+OBS_ROWS=$(( $(settle_alerts candidate_ban "$OBS_SRC") - ${BEFORE_OBS:-0} ))
 printf '  info candidate_ban rows for 10 refusals at N=3: %s (expected 2: at 3 and at 6)\n' "$OBS_ROWS"
 check 'a dry run announces a candidate ban per escalation, not per request' '2' "$OBS_ROWS"
 admin -X PUT -H 'Content-Type: application/json' \

@@ -8,31 +8,52 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.0" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.0">
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.12" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.12">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.12" />
     <!-- NU1903: EF's transitive SQLitePCLRaw 2.1.11 carries a known high
          severity advisory (GHSA-2m69-gcr7-jv3q). Pinned forward rather than
          suppressed, because TreatWarningsAsErrors is on and the audit is the
          thing that caught it. -->
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
     <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" />
-    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
     <PackageReference Include="MaxMind.GeoIP2" Version="5.2.0" />
   </ItemGroup>
 
   <PropertyGroup>
+    <!-- The EF compiled model under Persistence/CompiledModel is generated for
+         ONE provider — sqlite, the one the shipped image runs. The framework-
+         dependent build serves sqlite *and* postgres and builds its model at
+         startup, so the compiled model is compiled in only for the AOT publish
+         (`-p:OpenWafCompiledModel=true`), where EF refuses to build a model at
+         runtime at all. Leaving it in every build would hand a sqlite model to a
+         postgres connection. -->
+    <OpenWafCompiledModel Condition="'$(OpenWafCompiledModel)' == ''">false</OpenWafCompiledModel>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The DDL this build ships with, generated from the model by
+         `dotnet ef dbcontext script` and checked by the schema-script gate. It is
+         the schema of a NativeAOT binary, which cannot ask EF to build a model at
+         run time; see Persistence/EmbeddedSchema.cs. -->
+    <EmbeddedResource Include="Persistence/Schema/schema.sqlite.sql"
+                      LogicalName="OpenWaf.Infrastructure.Persistence.Schema.schema.sqlite.sql" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="OpenWaf.Tests.Unit" />
     <InternalsVisibleTo Include="OpenWaf.Tests.Integration" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(OpenWafCompiledModel)' != 'true'">
+    <Compile Remove="Persistence/CompiledModel/**/*.cs" />
   </ItemGroup>
 
 </Project>

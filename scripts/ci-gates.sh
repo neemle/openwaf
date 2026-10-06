@@ -4,7 +4,7 @@
 # the job log still names the gate that failed; `all` runs them in order and
 # stops at the first failure.
 #
-#   scripts/ci-gates.sh restore|build|unit|integration|smoke|image|compose-smoke|all
+#   scripts/ci-gates.sh restore|build|unit|integration|schema-script|smoke|image|compose-smoke|all
 #   scripts/ci-gates.sh console   (needs a real Chromium; not part of `all`)
 #   scripts/ci-gates.sh readme-counts scripts/<gate>   (compares the README's
 #                                  assertion count with what that gate printed
@@ -46,6 +46,40 @@ unit()          { banner unit;          dotnet test dotnet/OpenWaf.Tests.Unit/Op
 integration()   { banner integration;   dotnet test dotnet/OpenWaf.Tests.Integration/OpenWaf.Tests.Integration.csproj -c Release --no-build; }
 
 smoke()         { banner smoke;         ./scripts/smoke.sh; }
+
+# The DDL the shipped binary carries (Persistence/Schema/schema.sqlite.sql) is
+# generated from the EF model, not written by hand. This gate regenerates it and
+# refuses the run when the committed copy is not what the current model produces,
+# which is what keeps "the image creates the schema the model describes" a
+# checked claim. It exists because the NativeAOT build cannot ask EF to build a
+# model at run time at all, so for that build the file *is* the schema step.
+schema_script() {
+  banner schema-script
+  local committed=dotnet/OpenWaf.Infrastructure/Persistence/Schema/schema.sqlite.sql
+  local regenerated
+  regenerated="$(mktemp)"
+  if ! dotnet tool restore >/dev/null 2>&1; then
+    printf 'the pinned dotnet-ef tool could not be restored: cannot check the schema script\n' >&2
+    return 2
+  fi
+  # OPENWAF_MIGRATE_PROVIDER=sqlite: the design-time factory defaults to postgres,
+  # and a postgres DDL checked against a sqlite file would fail for the wrong
+  # reason.
+  if ! (cd dotnet && OPENWAF_MIGRATE_PROVIDER=sqlite dotnet ef dbcontext script \
+        -c OpenWafDbContext -p OpenWaf.Infrastructure -s OpenWaf.Infrastructure \
+        -o "$regenerated" >/dev/null); then
+    printf 'dotnet ef dbcontext script could not run: cannot check the schema script\n' >&2
+    return 2
+  fi
+  if cmp -s "$committed" "$regenerated"; then
+    printf '  ok   the committed schema script is what the current model generates (%s bytes)\n' \
+      "$(wc -c < "$committed" | tr -d ' ')"
+  else
+    printf '  FAIL the committed schema script is not what the current model generates\n' >&2
+    diff -u "$committed" "$regenerated" | head -40 >&2
+    return 1
+  fi
+}
 
 # The plain build the README shows, plus its size: the compose path would hide a
 # Dockerfile regression that this step catches.
@@ -191,6 +225,7 @@ case "${1:-all}" in
   unit)          unit ;;
   integration)   integration ;;
   smoke)         smoke ;;
+  schema-script)   schema_script ;;
   image)         image ;;
   compose-smoke) compose_smoke ;;
   console)       console ;;
@@ -201,7 +236,7 @@ case "${1:-all}" in
     # if the gates that produced them and the check that reads them ran in the
     # same invocation.
     export GATE_TOTALS_DIR="${GATE_TOTALS_DIR:-$(mktemp -d)}"
-    restore; build; unit; integration; smoke; image; compose_smoke
+    restore; build; unit; integration; schema-script; smoke; image; compose_smoke
     # The two gates `all` actually ran. console is not among them, so its README
     # number is verified by the console job (or by an operator who ran it and
     # then calls readme-counts with the same GATE_TOTALS_DIR).
@@ -214,7 +249,7 @@ case "${1:-all}" in
     printf 'If a workflow or script changed, run: %s lint\n' "$0"
     ;;
   *)
-    printf 'usage: %s restore|build|unit|integration|smoke|image|compose-smoke|console|lint|readme-counts|all\n' "$0" >&2
+    printf 'usage: %s restore|build|unit|integration|schema-script|smoke|image|compose-smoke|console|lint|readme-counts|all\n' "$0" >&2
     exit 2
     ;;
 esac

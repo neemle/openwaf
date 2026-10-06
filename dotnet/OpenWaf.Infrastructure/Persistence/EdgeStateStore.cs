@@ -143,10 +143,11 @@ public sealed class EdgeStateStore
 
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var token = ct;
 
-            var blocks = await db.Blocks.AsNoTracking().ToListAsync(ct);
-            var allow = await db.AllowEntries.AsNoTracking().ToListAsync(ct);
-            var countries = await db.CountryRules.AsNoTracking().ToListAsync(ct);
+            var blocks = await db.Blocks.AsNoTracking().ToListAsync(token);
+            var allow = await db.AllowEntries.AsNoTracking().ToListAsync(token);
+            var countries = await db.CountryRules.AsNoTracking().ToListAsync(token);
             // The rules read stands alone, on purpose. `request_rules` is the
             // newest table in the schema, and a database created before the
             // feature has every other table — so reading it in the same block
@@ -161,7 +162,7 @@ public sealed class EdgeStateStore
                 // Ordered by id: the listing an operator reads and the order the
                 // engine evaluates are the same thing, so "which rule wins" has
                 // one answer that is visible on the page.
-                rules = await db.RequestRules.AsNoTracking().OrderBy(r => r.Id).ToListAsync(ct);
+                rules = await db.RequestRules.AsNoTracking().OrderBy(r => r.Id).ToListAsync(token);
                 RulesAvailable = true;
                 Volatile.Write(ref _rulesError, null);
             }
@@ -182,7 +183,7 @@ public sealed class EdgeStateStore
             IReadOnlyList<RateRule> rateRules;
             try
             {
-                rateRules = await db.RateRules.AsNoTracking().OrderBy(r => r.Id).ToListAsync(ct);
+                rateRules = await db.RateRules.AsNoTracking().OrderBy(r => r.Id).ToListAsync(token);
                 RateRulesAvailable = true;
                 Volatile.Write(ref _rateRulesError, null);
             }
@@ -210,7 +211,7 @@ public sealed class EdgeStateStore
             NetworkBanIndex ranges;
             try
             {
-                ranges = new NetworkBanIndex(await db.NetworkBans.AsNoTracking().ToListAsync(ct));
+                ranges = new NetworkBanIndex(await db.NetworkBans.AsNoTracking().ToListAsync(token));
                 RangesAvailable = true;
                 Volatile.Write(ref _rangesError, null);
             }

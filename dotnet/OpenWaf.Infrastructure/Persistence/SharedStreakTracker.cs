@@ -49,13 +49,20 @@ public sealed class SharedStreakTracker : IStreakTracker
     {
         if (string.IsNullOrEmpty(sourceKey)) return StreakOutcome.None;
 
+        // Copied to a local on purpose. EF's query precompiler (the only way a
+        // NativeAOT build can run a LINQ query at all) fails on a captured method
+        // parameter — "IdentifierName of type ParameterSymbol: sourceKey" — while
+        // a local of the same value precompiles. dotnet/efcore#35887, fixed only
+        // in the 12.0-preview1 line.
+        var key = sourceKey;
+
         for (var attempt = 0; ; attempt++)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
             try
             {
-                var row = db.Streaks.FirstOrDefault(t => t.SourceKey == sourceKey);
+                var row = db.Streaks.FirstOrDefault(t => t.SourceKey == key);
                 var isNew = row is null;
                 row ??= new SourceStreak { SourceKey = sourceKey, LastSeenAt = now };
 
@@ -88,7 +95,7 @@ public sealed class SharedStreakTracker : IStreakTracker
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-        EvictIdle(db, now, policy);
+        EvictIdle(now, policy);
         return db.Streaks.AsNoTracking()
             .Where(t => t.TotalRefusals > 0 || t.MaxConsecutiveServerErrors > 0)
             .ToList()
@@ -103,7 +110,8 @@ public sealed class SharedStreakTracker : IStreakTracker
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-        var t = db.Streaks.AsNoTracking().FirstOrDefault(x => x.SourceKey == sourceKey);
+        var key = sourceKey;
+        var t = db.Streaks.AsNoTracking().FirstOrDefault(x => x.SourceKey == key);
         return t is null ? null : new StreakSnapshot(
             t.SourceKey, t.MaxConsecutiveRefusals, t.TotalRefusals, t.MaxConsecutiveServerErrors,
             t.LastStatusCode, t.LastPath, t.LastUserAgent, t.LastCountryCode, t.LastCity, t.LastRegion,
@@ -128,14 +136,36 @@ public sealed class SharedStreakTracker : IStreakTracker
         var skip = Math.Max(0, offset);
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-        EvictIdle(db, now, policy);
+        EvictIdle(now, policy);
 
-        var query = db.Streaks.AsNoTracking()
-            .Where(t => t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0);
-        if (sourceKey is not null) query = query.Where(t => t.SourceKey == sourceKey);
+        // Two literal chains rather than one IQueryable assembled by an if. The
+        // precompiler reads the query from the source text, so a query that is
+        // composed across statements is "dynamic" to it however it is written at
+        // run time — and this listing has to work in a NativeAOT build too.
+        var key = sourceKey;
+        if (key is null)
+        {
+            standingTotal = db.Streaks.AsNoTracking()
+                .Where(t => t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0)
+                .Count();
+            return db.Streaks.AsNoTracking()
+                .Where(t => t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0)
+                .OrderByDescending(t => t.ConsecutiveRefusals)
+                .ThenByDescending(t => t.ConsecutiveServerErrors)
+                .ThenByDescending(t => t.LastSeenAt)
+                .Skip(skip).Take(take)
+                .ToList()
+                .Select(t => new LiveStreak(
+                    t.SourceKey, t.ConsecutiveRefusals, t.ConsecutiveServerErrors,
+                    t.LastStatusCode, t.LastPath, t.LastCountryCode, t.LastSeenAt))
+                .ToList();
+        }
 
-        standingTotal = query.Count();
-        return query
+        standingTotal = db.Streaks.AsNoTracking()
+            .Where(t => (t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0) && t.SourceKey == key)
+            .Count();
+        return db.Streaks.AsNoTracking()
+            .Where(t => (t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0) && t.SourceKey == key)
             .OrderByDescending(t => t.ConsecutiveRefusals)
             .ThenByDescending(t => t.ConsecutiveServerErrors)
             .ThenByDescending(t => t.LastSeenAt)
@@ -165,20 +195,25 @@ public sealed class SharedStreakTracker : IStreakTracker
         if (string.IsNullOrEmpty(sourceKey)) return;
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var key = sourceKey;
         db.Streaks
-            .Where(t => t.SourceKey == sourceKey && (t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0))
+            .Where(t => t.SourceKey == key && (t.ConsecutiveRefusals > 0 || t.ConsecutiveServerErrors > 0))
+            // The values are lambda-valued rather than plain constants: the query
+            // precompiler's funcletizer throws a NullReferenceException on the
+            // conversion it inserts around a constant in a set-list.
             .ExecuteUpdate(u => u
-                .SetProperty(t => t.ConsecutiveRefusals, 0)
-                .SetProperty(t => t.ConsecutiveServerErrors, 0)
-                .SetProperty(t => t.LastAlertedRefusals, 0)
-                .SetProperty(t => t.LastAlertedServerErrors, 0));
+                .SetProperty(t => t.ConsecutiveRefusals, r => 0)
+                .SetProperty(t => t.ConsecutiveServerErrors, r => 0)
+                .SetProperty(t => t.LastAlertedRefusals, r => 0)
+                .SetProperty(t => t.LastAlertedServerErrors, r => 0));
     }
 
     public void Forget(string sourceKey)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-        db.Streaks.Where(t => t.SourceKey == sourceKey).ExecuteDelete();
+        var key = sourceKey;
+        db.Streaks.Where(t => t.SourceKey == key).ExecuteDelete();
     }
 
     /// <summary>No cap to carry: <see cref="EdgePolicy.MaxTrackedSources"/>
@@ -187,10 +222,18 @@ public sealed class SharedStreakTracker : IStreakTracker
     /// the retention worker.</summary>
     public void Configure(EdgePolicy policy) { }
 
-    private static void EvictIdle(OpenWafDbContext db, DateTimeOffset now, EdgePolicy policy)
+    /// <summary>Drop the rows no traffic has touched for longer than the idle
+    /// window. The context is resolved here rather than passed in: a query whose
+    /// root is a method parameter cannot be precompiled at all
+    /// (dotnet/efcore#38030), and precompiled queries are the only queries a
+    /// NativeAOT build can run.</summary>
+    private void EvictIdle(DateTimeOffset now, EdgePolicy policy)
     {
         if (policy.StateIdleTtl <= TimeSpan.Zero) return;
-        db.Streaks.Where(t => t.LastSeenAt < now - policy.StateIdleTtl).ExecuteDelete();
+        var idleBefore = now - policy.StateIdleTtl;
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        db.Streaks.Where(t => t.LastSeenAt < idleBefore).ExecuteDelete();
     }
 
     private static StreakState Read(SourceStreak row) => new()

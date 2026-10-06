@@ -40,7 +40,20 @@ classifies the status, and is the only thing that can create an engine ban.
   denied country gets whichever guard runs first.
 * **Two block tables**: makes "clear engine bans" a table operation and invites
   a future merge that loses data.
-* **NativeAOT**: rejected in the reference and recorded there; not relitigated.
+* **NativeAOT**: relitigated here on 2026-10-06 and measured, not inherited. The
+  build compiles (48.8 MB native arm64 binary, 10 IL warnings, 0 errors) and the
+  edge starts and creates its own schema from the DDL the binary carries — but it
+  never serves: EF refuses to compile a LINQ query at run time in a NativeAOT
+  binary, and the only alternative, `dotnet ef dbcontext optimize
+  --precompile-queries`, first refused 40 of this tree's queries (parameter-symbol
+  roots and captures, dotnet/efcore#35887 / #38030 / #35494, fixed only in the
+  12.0-preview1 line) and, after every one of them was rewritten into a shape it
+  accepts, emitted 14 declarations with dots in the identifier
+  (`var openWaf.Domain.Security.BlockEntryPrimaryKeyProperties = …`) — 28 CS1002
+  and CS1003 errors, for every entity materialisation in the model. Reproduce with
+  `scripts/aot-probe.sh`. The query rewrites that attempt required are kept: they
+  are behaviour-identical (378 unit, 405 integration, 256 smoke at the same commit)
+  and they are the precondition for trying again when EF's precompiler is fixed.
 * **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
   varies its UA multiplies into many sources and never reaches the threshold.
 * **Banning on 5xx because the original wording said `> 400`**: turns an outage

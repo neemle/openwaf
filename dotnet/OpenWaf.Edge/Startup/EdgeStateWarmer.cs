@@ -65,6 +65,18 @@ internal sealed class EdgeStateWarmer(
                 schema.MigrationsApplied = await SchemaUpgrader.PendingMigrationsAsync(db, cancellationToken);
                 await CreateSchemaAsync(db, migrate: true, cancellationToken);
                 break;
+            case "script":
+                // The ensurecreated step for a binary that cannot run it. EF
+                // refuses to build a model at run time in a NativeAOT build, and
+                // both EnsureCreated and GenerateCreateScript go through the
+                // design-time model — so the DDL is generated from the model at
+                // build time, committed, and read out of the binary. Same
+                // provider-shaped statements, one of them checked by the
+                // schema-script gate rather than re-derived at start-up.
+                await CreateSchemaFromScriptAsync(db, cancellationToken);
+                schema.TablesAdded = (await SchemaUpgrader.AddMissingTablesAsync(
+                    db, log, SchemaUpgrader.EmbeddedScriptFor(db) ?? string.Empty, cancellationToken)).Count;
+                break;
             default:
                 log.LogInformation("edge: schema management left to the operator (OPENWAF_SCHEMA={Strategy})", strategy);
                 break;
@@ -125,6 +137,32 @@ internal sealed class EdgeStateWarmer(
             var creator = ((IInfrastructure<IServiceProvider>)db.Database).Instance
                 .GetRequiredService<IRelationalDatabaseCreator>();
             if (!await creator.ExistsAsync(ct)) throw;
+            log.LogWarning(
+                "edge: the schema was being created by another instance ({Error}); continuing against it.",
+                ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The script strategy's share of the race for the schema.
+    ///
+    /// Same rule as <see cref="CreateSchemaAsync"/>: what has to be true is that
+    /// the tables exist, not that this process was the one that made them. Two
+    /// edges on one database both find the same tables missing and both start
+    /// creating them, and the loser's CREATE TABLE fails on the winner's table —
+    /// which is a start-up failure only if the tables are still missing after.
+    /// </summary>
+    private async Task CreateSchemaFromScriptAsync(OpenWafDbContext db, CancellationToken ct)
+    {
+        try
+        {
+            await SchemaUpgrader.ApplyScriptAsync(db, log, ct);
+        }
+        catch (Exception ex)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+            var stillMissing = await SchemaUpgrader.MissingTablesAsync(db, ct);
+            if (stillMissing.Count > 0) throw;
             log.LogWarning(
                 "edge: the schema was being created by another instance ({Error}); continuing against it.",
                 ex.Message);

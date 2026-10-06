@@ -136,6 +136,13 @@ jobs:
       - name: Integration tests — the real pipeline against a fake upstream
         run: ./scripts/ci-gates.sh integration
 
+      # The image ships a DDL file generated from the EF model rather than
+      # deriving the schema at start-up, because a NativeAOT build cannot ask EF
+      # to build a model at run time. This step regenerates it and refuses the
+      # run when the committed copy is not what the current model produces.
+      - name: The DDL the image ships is what the model generates
+        run: ./scripts/ci-gates.sh schema-script
+
       - name: Smoke — a running edge and a real upstream, curl assertions
         run: ./scripts/ci-gates.sh smoke
 

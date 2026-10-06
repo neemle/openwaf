@@ -87,8 +87,9 @@ public sealed class ObservationWriter : BackgroundService
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var token = ct;
             var keys = due.Select(d => d.SourceKey).ToList();
-            var existing = await db.Observations.Where(o => keys.Contains(o.SourceKey)).ToListAsync(ct);
+            var existing = await db.Observations.Where(o => keys.Contains(o.SourceKey)).ToListAsync(token);
             var byKey = existing.ToDictionary(o => o.SourceKey, StringComparer.Ordinal);
 
             foreach (var s in due)

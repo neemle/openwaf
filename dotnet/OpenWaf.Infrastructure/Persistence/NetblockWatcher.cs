@@ -109,17 +109,18 @@ public sealed class NetblockWatcher : BackgroundService
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var token = ct;
 
             var bans = await db.Blocks
                 .Where(b => b.Source == BlockSource.Engine && (b.ExpiresAt == null || b.ExpiresAt > now))
                 .Select(b => new { b.SourceKey, b.CreatedAt })
                 .AsNoTracking()
-                .ToListAsync(ct);
+                .ToListAsync(token);
 
             var ranges = await db.NetworkBans
                 .Where(r => r.ExpiresAt == null || r.ExpiresAt > now)
                 .AsNoTracking()
-                .ToListAsync(ct);
+                .ToListAsync(token);
 
             candidates = Netblocks.Candidates(
                 bans.Select(b => (b.SourceKey, b.CreatedAt)),

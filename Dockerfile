@@ -2,10 +2,13 @@
 #
 # openwaf edge — framework-dependent publish on a chiseled distroless runtime.
 #
-# Why not NativeAOT: the reference deployment (~/work/neemle/landing) tried it
-# and recorded the reason in its Dockerfile — EF Core under AOT needs every LINQ
-# query precompiled and every request/response shape annotated, and the size win
-# washes out against the chiseled runtime base. Not relitigated here.
+# Why not NativeAOT: measured here on 2026-10-06 rather than inherited from the
+# reference deployment. The AOT build compiles and the binary creates its own
+# schema from the DDL it carries, and then never serves: EF cannot compile a LINQ
+# query at run time in a NativeAOT binary, and EF 10.0.12's precompile-queries
+# generator cannot precompile this model — it refused 40 queries and then emitted
+# uncompilable C# for every entity materialisation. scripts/aot-probe.sh
+# reproduces the verdict in one command; docs/ARCHITECTURE.md carries the numbers.
 #
 # Stages:
 #   1. restore  – NuGet layer, cached independently of source changes

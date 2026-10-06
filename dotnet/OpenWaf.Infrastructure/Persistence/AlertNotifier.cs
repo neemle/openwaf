@@ -1,4 +1,6 @@
 using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -214,8 +216,12 @@ public sealed class AlertNotifier : BackgroundService
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            // A local, not the field: the query precompiler reads the lambda out
+            // of the source text and does not resolve an instance field from there
+            // ("Encountered unknown identifier name '_processId'").
+            var owner = _processId;
             var released = await db.AlertPushes
-                .Where(p => p.ClaimedBy == _processId && p.PushedAt == null && p.GivenUpAt == null)
+                .Where(p => p.ClaimedBy == owner && p.PushedAt == null && p.GivenUpAt == null)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(p => p.ClaimedBy, (string?)null)
                     .SetProperty(p => p.ClaimedAt, (DateTimeOffset?)null), timeout.Token);
@@ -237,6 +243,12 @@ public sealed class AlertNotifier : BackgroundService
 
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var token = ct;
+        var owner = _processId;
+        // A local for the batch size: the source-level translator resolves only
+        // lambda parameters and captured variables, so a const by name is "unknown
+        // identifier" to it.
+        var take = BatchSize;
 
         var due = await db.AlertPushes
             .Where(p => p.PushedAt == null && p.GivenUpAt == null
@@ -244,8 +256,8 @@ public sealed class AlertNotifier : BackgroundService
                         && (p.ClaimedBy == null || p.ClaimedAt == null || p.ClaimedAt <= staleClaim))
             .OrderBy(p => p.Id)
             .Select(p => p.Id)
-            .Take(BatchSize)
-            .ToListAsync(ct);
+            .Take(take)
+            .ToListAsync(token);
 
         if (due.Count > 0)
         {
@@ -253,17 +265,30 @@ public sealed class AlertNotifier : BackgroundService
             // reading the same due list at the same moment must end up with the
             // row claimed by exactly one of them, and the loser simply finds
             // nothing of its own to send.
+            //
+            // This is the one query in the persistence layer that EF's query
+            // precompiler cannot translate at all — ClaimedAt is DateTimeOffset?,
+            // and no shape of a non-nullable value in an ExecuteUpdate set-list
+            // precompiles — and it is deliberately left as LINQ rather than
+            // rewritten as hand-written SQL. Measured: with the statement written
+            // as SQL, DateTimeOffset reaches sqlite as a provider parameter instead
+            // of through the property's own mapping, the reclaim comparison stops
+            // matching, and
+            // AlertPushQueueTests.A_delivery_owed_by_a_process_that_stopped_is_owed_by_the_next_one
+            // fails with the row still owed. The AOT build is blocked further along
+            // anyway (see docs/ARCHITECTURE.md), so a correctness risk here buys
+            // nothing.
             await db.AlertPushes
                 .Where(p => due.Contains(p.Id) && p.PushedAt == null && p.GivenUpAt == null
                             && (p.ClaimedBy == null || p.ClaimedAt == null || p.ClaimedAt <= staleClaim))
                 .ExecuteUpdateAsync(s => s
-                    .SetProperty(p => p.ClaimedBy, _processId)
-                    .SetProperty(p => p.ClaimedAt, now), ct);
+                    .SetProperty(p => p.ClaimedBy, owner)
+                    .SetProperty(p => p.ClaimedAt, now), token);
 
             var rows = await db.AlertPushes
-                .Where(p => due.Contains(p.Id) && p.ClaimedBy == _processId)
+                .Where(p => due.Contains(p.Id) && p.ClaimedBy == owner)
                 .OrderBy(p => p.Id)
-                .ToListAsync(ct);
+                .ToListAsync(token);
 
             // Saved per row rather than once per batch: a process killed between
             // two deliveries must not lose the record of the one it already made,
@@ -276,7 +301,7 @@ public sealed class AlertNotifier : BackgroundService
             }
         }
 
-        await RefreshCountsAsync(db, now, ct);
+        await RefreshCountsAsync(now, ct);
     }
 
     private async Task DeliverAsync(OpenWafDbContext db, AlertPush row, DateTimeOffset now, CancellationToken ct)
@@ -326,17 +351,8 @@ public sealed class AlertNotifier : BackgroundService
     {
         try
         {
-            using var response = await _http.PostAsJsonAsync(_url!, new
-            {
-                kind = row.Kind,
-                sourceKey = row.SourceKey,
-                count = row.Count,
-                lastStatusCode = row.LastStatusCode,
-                lastPath = row.LastPath,
-                createdAt = row.AlertCreatedAt,
-                detail = row.Detail,
-                attempts = row.Attempts + 1
-            }, ct);
+            using var response = await _http.PostAsJsonAsync(
+                _url!, AlertPushPayload.From(row), AlertPushPayloadJsonContext.Default.AlertPushPayload, ct);
 
             if (response.IsSuccessStatusCode) return (true, null);
             // Named with the status, because "the push failed" is not actionable
@@ -353,20 +369,48 @@ public sealed class AlertNotifier : BackgroundService
         }
     }
 
-    private async Task RefreshCountsAsync(OpenWafDbContext db, DateTimeOffset now, CancellationToken ct)
+    private async Task RefreshCountsAsync(DateTimeOffset now, CancellationToken ct)
     {
         if (now - _countsAt < CountsRefresh) return;
-        _counts = await PushQueueCounts.QueryAsync(db, ct);
+        _counts = await QueryCountsAsync(ct);
         _countsAt = now;
     }
 
     /// <summary>For the surfaces and the tests: the queue as the database holds
     /// it, not as this process last cached it.</summary>
-    public async Task<PushQueueCounts> ReadCountsAsync(CancellationToken ct = default)
+    public Task<PushQueueCounts> ReadCountsAsync(CancellationToken ct = default)
+        => _url is null
+            ? Task.FromResult(new PushQueueCounts(0, 0, 0, null, null, 0))
+            : QueryCountsAsync(ct);
+
+    /// <summary>The queue's numbers, each one a literal chain from the DbSet.</summary>
+    /// <remarks>
+    /// The context is resolved here rather than passed in, and that is not style:
+    /// a method whose query root is a parameter cannot be precompiled at all
+    /// (dotnet/efcore#38030), and a NativeAOT build cannot compile a query at run
+    /// time, so this is the difference between the compiled image answering these
+    /// numbers and not answering them. The aggregate overloads that take the
+    /// predicate — CountAsync(p => …), SumAsync(p => …) — build their query at run
+    /// time and are "dynamic LINQ" for the same reason, which is why each number
+    /// spells its own Where.
+    /// </remarks>
+    private async Task<PushQueueCounts> QueryCountsAsync(CancellationToken ct)
     {
-        if (_url is null) return new PushQueueCounts(0, 0, 0, null, null, 0);
         using var scope = _scopeFactory.CreateScope();
-        return await PushQueueCounts.QueryAsync(scope.ServiceProvider.GetRequiredService<OpenWafDbContext>(), ct);
+        var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var token = ct;
+        return new PushQueueCounts(
+            await db.AlertPushes.Where(p => p.PushedAt == null && p.GivenUpAt == null).CountAsync(token),
+            await db.AlertPushes.Where(p => p.PushedAt != null).CountAsync(token),
+            await db.AlertPushes.Where(p => p.GivenUpAt != null).CountAsync(token),
+            await db.AlertPushes.Where(p => p.LastError != null)
+                .OrderByDescending(p => p.Attempts).Select(p => p.LastError).FirstOrDefaultAsync(token),
+            await db.AlertPushes.Where(p => p.PushedAt == null && p.GivenUpAt == null)
+                .OrderBy(p => p.CreatedAt).Select(p => p.CreatedAt).FirstOrDefaultAsync(token),
+            // Every attempt every row has made, including rows that have since landed. It is
+            // the one number that says how hard the edge has been trying: pending and given-up
+            // say what the queue holds, this says what it cost.
+            (int) await db.AlertPushes.Select(p => p.Attempts).SumAsync(token));
     }
 
     /// <summary>Force one pass, for tests and for an operator who wants the queue
@@ -379,21 +423,29 @@ public sealed class AlertNotifier : BackgroundService
 /// restart and agrees between edges sharing the database.</summary>
 public sealed record PushQueueCounts(
     int Pending, int Delivered, int GivenUp, string? LastError, DateTimeOffset? OldestPendingAt,
+    int Attempts);
+
+/// <summary>The push body, as a named shape with a source-generated JSON context.
+/// It used to be an anonymous type handed to PostAsJsonAsync, which is reflection
+/// JSON: the NativeAOT analyzer refuses it (IL2026/IL3050), and the body an
+/// operator's webhook receives would then depend on what the trimmer kept. The
+/// property names below are the wire contract the queue has always sent —
+/// camelCase, `createdAt` being the alert's timestamp and not the row's.</summary>
+internal sealed record AlertPushPayload(
+    string Kind,
+    string SourceKey,
+    int Count,
+    int? LastStatusCode,
+    string? LastPath,
+    DateTimeOffset CreatedAt,
+    string Detail,
     int Attempts)
 {
-    public static async Task<PushQueueCounts> QueryAsync(OpenWafDbContext db, CancellationToken ct)
-    {
-        var pending = db.AlertPushes.Where(p => p.PushedAt == null && p.GivenUpAt == null);
-        return new PushQueueCounts(
-            await pending.CountAsync(ct),
-            await db.AlertPushes.CountAsync(p => p.PushedAt != null, ct),
-            await db.AlertPushes.CountAsync(p => p.GivenUpAt != null, ct),
-            await db.AlertPushes.Where(p => p.LastError != null)
-                .OrderByDescending(p => p.Attempts).Select(p => p.LastError).FirstOrDefaultAsync(ct),
-            await pending.OrderBy(p => p.CreatedAt).Select(p => p.CreatedAt).FirstOrDefaultAsync(ct),
-            // Every attempt every row has made, including rows that have since landed. It is
-            // the one number that says how hard the edge has been trying: pending and given-up
-            // say what the queue holds, this says what it cost.
-            (int) await db.AlertPushes.SumAsync(p => p.Attempts, ct));
-    }
+    public static AlertPushPayload From(AlertPush row) => new(
+        row.Kind, row.SourceKey, row.Count, row.LastStatusCode, row.LastPath,
+        row.AlertCreatedAt, row.Detail, row.Attempts + 1);
 }
+
+[JsonSerializable(typeof(AlertPushPayload))]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+internal sealed partial class AlertPushPayloadJsonContext : JsonSerializerContext;

@@ -345,8 +345,13 @@ dotnet ef migrations add <Name> --project OpenWaf.Infrastructure --startup-proje
 
 A migration set is provider-shaped SQL, so it is not applied to the SQLite
 default — there the schema is created from the model at startup. `OPENWAF_SCHEMA`
-overrides the choice: `migrate`, `ensurecreated`, or `none` when an operator
-manages the schema themselves.
+overrides the choice: `migrate`, `ensurecreated`, `script`, or `none` when an
+operator manages the schema themselves. `script` is the same DDL generated from
+the model at build time and shipped inside the binary
+(`dotnet/OpenWaf.Infrastructure/Persistence/Schema/schema.sqlite.sql`) rather than
+re-derived at startup; it exists because a NativeAOT build cannot ask EF to build
+a model at run time at all, and the `schema-script` CI step regenerates the file
+and fails the run when the committed copy is not what the current model produces.
 
 Both automatic strategies now **finish an upgrade**, because neither used to.
 `EnsureCreated` creates a missing database and changes nothing about an existing

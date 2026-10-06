@@ -55,14 +55,24 @@ public static class SchemaUpgrader
     /// added — empty when there was nothing to add, which is every start after
     /// the first one.
     /// </summary>
-    public static async Task<IReadOnlyList<string>> AddMissingTablesAsync(
+    public static Task<IReadOnlyList<string>> AddMissingTablesAsync(
         OpenWafDbContext db, ILogger log, CancellationToken ct = default)
+        => AddMissingTablesAsync(db, log, db.Database.GenerateCreateScript(), ct);
+
+    /// <summary>
+    /// The same step for a caller that supplies the DDL rather than letting EF
+    /// generate it — which is what a build that cannot reach the design-time
+    /// model has to do. The script is still EF's own output for this provider;
+    /// it was produced at build time instead of at start-up.
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> AddMissingTablesAsync(
+        OpenWafDbContext db, ILogger log, string script, CancellationToken ct = default)
     {
         var missing = await MissingTablesAsync(db, ct);
         if (missing.Count == 0) return missing;
 
         var statements = SchemaDdl.StatementsFor(
-            db.Database.GenerateCreateScript(),
+            script,
             new HashSet<string>(missing, StringComparer.OrdinalIgnoreCase));
 
         if (statements.Count == 0)
@@ -203,6 +213,85 @@ public static class SchemaUpgrader
         return tables;
     }
 
+    /// <summary>
+    /// The tables the model this process is running with describes.
+    ///
+    /// Asked of the runtime model rather than the design-time one. The two answer
+    /// the same question for table names, and the design-time one is not merely
+    /// the more ceremonial choice: EF refuses it outright in a NativeAOT build
+    /// ("Design-time DbContext operations are not supported when publishing with
+    /// NativeAOT"), which made this one call the reason a compiled edge refused to
+    /// start at all. The runtime model is the one the process actually queries
+    /// with, so it is also the more honest thing to ask.
+    ///
+    /// Asked per entity type rather than of the relational model, and that is not
+    /// style either: measured on a compiled model, <c>GetRelationalModel()</c> on
+    /// the runtime model threw <c>The annotation 'Relational:DefaultMappings'
+    /// cannot be added because an annotation with the same name already exists on
+    /// the object EntityType: CountryRule</c> — the relational model of a compiled
+    /// model already exists, and building it a second time collides with itself.
+    /// <c>GetTableName()</c> reads the mapping directly, and it is the same call
+    /// <see cref="BaselineIfUntrackedAsync"/> already makes on a migration's
+    /// target model.
+    /// </summary>
     private static IReadOnlyList<string> ModelTables(OpenWafDbContext db)
-        => db.GetService<IDesignTimeModel>().Model.GetRelationalModel().Tables.Select(table => table.Name).ToList();
+        => db.Model.GetEntityTypes()
+            .Select(entity => entity.GetTableName())
+            .Where(name => name is not null)
+            .Select(name => name!)
+            .Distinct()
+            .ToList();
+
+    /// <summary>
+    /// The DDL this build carries for the provider in use. Null when it carries
+    /// none — the caller decides what that means, and it is never "no schema".
+    /// </summary>
+    public static string? EmbeddedScriptFor(OpenWafDbContext db)
+        => EmbeddedSchema.ScriptFor(db.Database.ProviderName);
+
+    /// <summary>
+    /// Create the tables this database does not have from the DDL this build
+    /// carries, instead of from a model EF is asked to build at run time.
+    ///
+    /// This is the <c>ensurecreated</c> step for a binary that cannot run
+    /// <c>ensurecreated</c>. What it does is the same thing: only what is absent
+    /// is created, from the provider-shaped statements the model generated at
+    /// build time, and a table that already holds the operator's lists is left
+    /// exactly as it is.
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> ApplyScriptAsync(
+        OpenWafDbContext db, ILogger log, CancellationToken ct = default)
+    {
+        var script = EmbeddedScriptFor(db)
+            ?? throw new NotSupportedException(
+                $"the schema script this build carries has no entry for {db.Database.ProviderName}; "
+                + "the script strategy is only available for a provider whose DDL was generated at build time.");
+
+        var missing = await MissingTablesAsync(db, ct);
+        if (missing.Count == 0) return missing;
+
+        var statements = SchemaDdl.StatementsFor(
+            script,
+            new HashSet<string>(missing, StringComparer.OrdinalIgnoreCase));
+
+        if (statements.Count == 0)
+        {
+            log.LogError(
+                "edge: the database is missing {Tables} but the schema script this build carries has no "
+                + "statement that creates them — the affected pillars will report themselves unavailable rather "
+                + "than answer with nothing.",
+                string.Join(", ", missing));
+            return [];
+        }
+
+        foreach (var statement in statements)
+            await db.Database.ExecuteSqlRawAsync(statement, ct);
+
+        log.LogWarning(
+            "edge: the schema came from the DDL this build carries rather than from a model built at start-up — "
+            + "created {Count} table(s): {Tables}. Nothing that was already in the database was touched.",
+            missing.Count, string.Join(", ", missing));
+
+        return missing;
+    }
 }

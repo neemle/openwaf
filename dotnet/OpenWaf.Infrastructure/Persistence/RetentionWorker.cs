@@ -46,14 +46,24 @@ public sealed class RetentionWorker : BackgroundService
 
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+        var token = ct;
+
+        // The three cut-offs are computed here rather than inside the predicates.
+        // An arithmetic expression over a policy record is a query parameter the
+        // precompiler tries to evaluate while it is still reading the source, and
+        // it fails there ("An exception was thrown while attempting to evaluate a
+        // LINQ query parameter expression") — a local of the same value is a value
+        // it can capture.
+        var observationCutoff = now - policy.ObservationRetention;
+        var retentionCutoff = now - policy.BanRetention;
 
         try
         {
-            await db.Observations.Where(o => o.LastSeenAt < now - policy.ObservationRetention).ExecuteDeleteAsync(ct);
+            await db.Observations.Where(o => o.LastSeenAt < observationCutoff).ExecuteDeleteAsync(token);
             await db.Blocks
-                .Where(b => b.Source == BlockSource.Engine && b.ExpiresAt != null && b.ExpiresAt < now - policy.BanRetention)
-                .ExecuteDeleteAsync(ct);
-            await db.Alerts.Where(a => a.CreatedAt < now - policy.BanRetention).ExecuteDeleteAsync(ct);
+                .Where(b => b.Source == BlockSource.Engine && b.ExpiresAt != null && b.ExpiresAt < retentionCutoff)
+                .ExecuteDeleteAsync(token);
+            await db.Alerts.Where(a => a.CreatedAt < retentionCutoff).ExecuteDeleteAsync(token);
 
             // The push queue keeps its rows after they resolve, so "how many were
             // delivered" and "what did we give up on" are counts of rows rather
@@ -63,13 +73,13 @@ public sealed class RetentionWorker : BackgroundService
             // delivery that is owed outlives the alert row it was copied from
             // (OPEN-60), which is exactly why the payload is copied.
             await db.AlertPushes
-                .Where(p => (p.PushedAt != null || p.GivenUpAt != null) && p.CreatedAt < now - policy.BanRetention)
-                .ExecuteDeleteAsync(ct);
+                .Where(p => (p.PushedAt != null || p.GivenUpAt != null) && p.CreatedAt < retentionCutoff)
+                .ExecuteDeleteAsync(token);
             // The shared streak map (OPEN-52) is the one table this edge writes
             // on the request path, so it is also the one that could grow without
             // bound if nothing swept it. Same window as observations: a source
             // key stops being kept after this long without traffic.
-            await db.Streaks.Where(t => t.LastSeenAt < now - policy.ObservationRetention).ExecuteDeleteAsync(ct);
+            await db.Streaks.Where(t => t.LastSeenAt < observationCutoff).ExecuteDeleteAsync(token);
 
             // The change log (OPEN-64) is bounded twice, and the second bound is
             // the one the age window cannot provide: an operator scripting a
@@ -77,14 +87,14 @@ public sealed class RetentionWorker : BackgroundService
             // whose whole use is being readable. The oldest rows go first, so
             // what survives is the recent history an operator actually asks for.
             var changeAge = now - policy.ChangeRetention;
-            await db.ConfigChanges.Where(c => c.At < changeAge).ExecuteDeleteAsync(ct);
-            var held = await db.ConfigChanges.CountAsync(ct);
+            await db.ConfigChanges.Where(c => c.At < changeAge).ExecuteDeleteAsync(token);
+            var held = await db.ConfigChanges.CountAsync(token);
             var excess = held - policy.ChangeLogMaxRows;
             if (excess > 0)
             {
                 var oldest = await db.ConfigChanges.OrderBy(c => c.Id).Select(c => c.Id)
-                    .Take(excess).ToListAsync(ct);
-                await db.ConfigChanges.Where(c => oldest.Contains(c.Id)).ExecuteDeleteAsync(ct);
+                    .Take(excess).ToListAsync(token);
+                await db.ConfigChanges.Where(c => oldest.Contains(c.Id)).ExecuteDeleteAsync(token);
             }
             _health.RecordSuccess(DurabilityHealth.Retention);
         }

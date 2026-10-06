@@ -62,7 +62,8 @@ public sealed class EdgePolicyProvider
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-            var rows = await db.PolicySettings.AsNoTracking().ToListAsync(ct);
+            var token = ct;
+            var rows = await db.PolicySettings.AsNoTracking().ToListAsync(token);
             _current = ApplyOverrides(_current, rows);
             Interlocked.Exchange(ref _reloadFailures, 0);
             Volatile.Write(ref _lastReloadError, null);
@@ -83,14 +84,15 @@ public sealed class EdgePolicyProvider
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var token = ct;
             foreach (var (key, value) in overrides)
             {
                 if (value is null)
                 {
-                    await db.PolicySettings.Where(p => p.Key == key).ExecuteDeleteAsync(ct);
+                    await db.PolicySettings.Where(p => p.Key == key).ExecuteDeleteAsync(token);
                     continue;
                 }
-                var row = await db.PolicySettings.FindAsync([key], ct);
+                var row = await db.PolicySettings.FindAsync([key], token);
                 if (row is null) db.PolicySettings.Add(new PolicySetting { Key = key, Value = value, UpdatedAt = DateTimeOffset.UtcNow });
                 else { row.Value = value; row.UpdatedAt = DateTimeOffset.UtcNow; }
             }

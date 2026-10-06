@@ -172,8 +172,10 @@ public sealed class BlockStore
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var token = ct;
+            var bannedKey = ban.SourceKey;
             var existing = await db.Blocks
-                .FirstOrDefaultAsync(b => b.SourceKey == ban.SourceKey && b.Source == BlockSource.Engine, ct);
+                .FirstOrDefaultAsync(b => b.SourceKey == bannedKey && b.Source == BlockSource.Engine, token);
 
             if (existing is null)
             {
@@ -278,8 +280,14 @@ public sealed class BlockStore
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            // Copied to locals: EF's query precompiler — the only way a NativeAOT
+            // build runs LINQ at all — fails on a captured method parameter
+            // (dotnet/efcore#35887, fixed only in 12.0-preview1).
+            var key = sourceKey;
+            var asOf = now;
+            var token = ct;
             return await db.Blocks.AsNoTracking()
-                .AnyAsync(b => b.SourceKey == sourceKey && b.Source == BlockSource.Engine && b.ExpiresAt > now, ct);
+                .AnyAsync(b => b.SourceKey == key && b.Source == BlockSource.Engine && b.ExpiresAt > asOf, token);
         }
         catch (Exception ex)
         {
@@ -334,7 +342,8 @@ public sealed class BlockStore
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-                var row = await db.Blocks.FirstOrDefaultAsync(b => b.SourceKey == key && b.Source == BlockSource.Operator, ct);
+                var token = ct;
+                var row = await db.Blocks.FirstOrDefaultAsync(b => b.SourceKey == key && b.Source == BlockSource.Operator, token);
                 if (row is null)
                 {
                     db.Blocks.Add(new BlockEntry
@@ -400,7 +409,9 @@ public sealed class BlockStore
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-                var row = await db.NetworkBans.FirstOrDefaultAsync(b => b.Match == match, ct);
+                var target = match;
+                var token = ct;
+                var row = await db.NetworkBans.FirstOrDefaultAsync(b => b.Match == target, token);
                 if (row is null)
                 {
                     db.NetworkBans.Add(new NetworkBan
@@ -473,9 +484,11 @@ public sealed class BlockStore
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+                var token = ct;
+                var asOf = now;
                 var live = await db.Blocks.AnyAsync(
                     b => b.SourceKey == key && b.Source == BlockSource.Operator
-                         && (b.ExpiresAt == null || b.ExpiresAt > now), ct);
+                         && (b.ExpiresAt == null || b.ExpiresAt > asOf), token);
                 if (live) return (ImportResult.AlreadyThere, null);
 
                 db.Blocks.Add(new BlockEntry
@@ -518,8 +531,11 @@ public sealed class BlockStore
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+                var target = match;
+                var token = ct;
+                var asOf = now;
                 var live = await db.NetworkBans.AnyAsync(
-                    b => b.Match == match && (b.ExpiresAt == null || b.ExpiresAt > now), ct);
+                    b => b.Match == target && (b.ExpiresAt == null || b.ExpiresAt > asOf), token);
                 if (live) return (ImportResult.AlreadyThere, null);
 
                 db.NetworkBans.Add(new NetworkBan
@@ -572,6 +588,7 @@ public sealed class BlockStore
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
+            var token = ct;
             var n = 0;
 
             if (NetworkBans.IsRangeSyntax(sourceKey))
@@ -584,15 +601,22 @@ public sealed class BlockStore
                 var normalized = NetworkBans.TryNormalize(sourceKey!, out var match, out _)
                     ? match
                     : sourceKey!;
-                n += await db.NetworkBans.Where(b => b.Match == normalized).ExecuteDeleteAsync(ct);
+                n += await db.NetworkBans.Where(b => b.Match == normalized).ExecuteDeleteAsync(token);
                 await _state.InvalidateAsync(ct);
                 return (DeleteResult.Ok, n);
             }
 
-            var q = db.Blocks.AsQueryable();
-            if (source is not null) q = q.Where(b => b.Source == source.Value);
-            if (!string.IsNullOrWhiteSpace(sourceKey)) q = q.Where(b => b.SourceKey == sourceKey);
-            n += await q.ExecuteDeleteAsync(ct);
+            // One chain rather than an IQueryable assembled by two ifs: the
+            // precompiler reads the query out of the source text, so a query
+            // composed across statements is "dynamic" to it no matter what it
+            // does at run time. The two filters are the same two conditions,
+            // written as the disjunction EF can see.
+            var provenance = source;
+            var key = sourceKey;
+            n += await db.Blocks
+                .Where(b => (provenance == null || b.Source == provenance)
+                            && (string.IsNullOrWhiteSpace(key) || b.SourceKey == key))
+                .ExecuteDeleteAsync(token);
 
             // The listing is one list, so a clear that names the operator's list
             // has to clear both shapes of it: answering "deleted 4" while a /24
@@ -600,7 +624,7 @@ public sealed class BlockStore
             // empty table that still enforces something. Engine clears never touch
             // a range — the engine did not write one.
             if (string.IsNullOrWhiteSpace(sourceKey) && source is not BlockSource.Engine)
-                n += await db.NetworkBans.ExecuteDeleteAsync(ct);
+                n += await db.NetworkBans.ExecuteDeleteAsync(token);
 
             await _state.InvalidateAsync(ct);
             return (DeleteResult.Ok, n);
@@ -650,16 +674,29 @@ public sealed class BlockStore
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-        var q = Filtered(db, source, liveOnly, now);
-        var blocks = await q.OrderByDescending(b => b.CreatedAt).Skip(offset).Take(limit).ToListAsync(ct);
+        var provenance = source;
+        var live = liveOnly;
+        var asOf = now;
+        var page = limit;
+        var skip = offset;
+        var token = ct;
+        var blocks = await db.Blocks
+            .AsNoTracking()
+            .Where(b => (provenance == null || b.Source == provenance)
+                        && (!live || b.ExpiresAt == null || b.ExpiresAt > asOf))
+            .OrderByDescending(b => b.CreatedAt).Skip(skip).Take(page)
+            .ToListAsync(token);
 
         // Ranges are read with the same window rather than re-filtered per page:
         // the two tables are small by design, and ordering the union needs both
         // sides of the cut. Anything past offset+limit is not shown either way.
         var ranges = source == BlockSource.Engine
             ? []
-            : await FilteredRanges(db, liveOnly, now)
-                .OrderByDescending(b => b.CreatedAt).Skip(offset).Take(limit).ToListAsync(ct);
+            : await db.NetworkBans
+                .AsNoTracking()
+                .Where(b => !live || b.ExpiresAt == null || b.ExpiresAt > asOf)
+                .OrderByDescending(b => b.CreatedAt).Skip(skip).Take(page)
+                .ToListAsync(token);
 
         return blocks.Select(b => new BlockRow(b, null))
             .Concat(ranges.Select(r => new BlockRow(null, r)))
@@ -671,27 +708,22 @@ public sealed class BlockStore
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
-        var blocks = await Filtered(db, source, liveOnly, now).CountAsync(ct);
+        var provenance = source;
+        var live = liveOnly;
+        var asOf = now;
+        var token = ct;
+        var blocks = await db.Blocks
+            .AsNoTracking()
+            .Where(b => (provenance == null || b.Source == provenance)
+                        && (!live || b.ExpiresAt == null || b.ExpiresAt > asOf))
+            .CountAsync(token);
         var ranges = source == BlockSource.Engine
             ? 0
-            : await FilteredRanges(db, liveOnly, now).CountAsync(ct);
+            : await db.NetworkBans
+                .AsNoTracking()
+                .Where(b => !live || b.ExpiresAt == null || b.ExpiresAt > asOf)
+                .CountAsync(token);
         return blocks + ranges;
     }
 
-    private static IQueryable<BlockEntry> Filtered(OpenWafDbContext db, BlockSource? source, bool liveOnly, DateTimeOffset now)
-    {
-        var q = db.Blocks.AsNoTracking().AsQueryable();
-        if (source is not null) q = q.Where(b => b.Source == source.Value);
-        if (liveOnly) q = q.Where(b => b.ExpiresAt == null || b.ExpiresAt > now);
-        return q;
-    }
-
-    /// <summary>Ranges are always the operator's, so the provenance filter has
-    /// one answer for them: an engine filter matches nothing.</summary>
-    private static IQueryable<NetworkBan> FilteredRanges(OpenWafDbContext db, bool liveOnly, DateTimeOffset now)
-    {
-        var q = db.NetworkBans.AsNoTracking().AsQueryable();
-        if (liveOnly) q = q.Where(b => b.ExpiresAt == null || b.ExpiresAt > now);
-        return q;
-    }
 }
