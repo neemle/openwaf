@@ -431,7 +431,8 @@ The host-start refusal is not a missing switch. A NativeAOT binary has no
 reflection-based JSON resolver to fall back on, and the fallback it would need is
 the thing the runtime refuses. So the wire shapes have to be **types** before a
 contract can be compiled for them. Counted in `dotnet/OpenWaf.Edge` on
-2026-10-06: **130 anonymous object literals** in the JSON path, in **51 distinct
+2026-10-07 with a string-aware scanner (braces inside interpolated strings are
+not braces in the code): **144 anonymous-object literals**, in **27 distinct
 shapes**, of which **111 are the one shape `new { error = … }`**. A source
 generator cannot describe an anonymous type at all, so those 111 became one
 named record — `ErrorDto` — and `Admin/EdgeJson.cs` is now the edge's
@@ -453,8 +454,8 @@ learn:
   fails on a *JIT* build with the same sentence the AOT probe reports
   (`JsonTypeInfo metadata for type '<>f__AnonymousType0` `` `1[System.String]' was
   not provided by TypeInfoResolver of type '[EdgeJson]'` `, from a standalone
-  probe). Eighteen anonymous literals are still standing, so on a build that can
-  reflect, reflection stays at the end of the chain: the debt kept served and
+  probe). Thirty-one anonymous literals are still standing, so on a build that
+  can reflect, reflection stays at the end of the chain: the debt kept served and
   visible rather than a break smuggled into a slice.
 * **That fallback is not free on the other side.** Naming
   `DefaultJsonTypeInfoResolver` in an AOT publish pulls the reflection-based JSON
@@ -482,8 +483,15 @@ What is **not** measured on this tree: whether the AOT edge now reaches
 `Now listening`. The rebuild that would answer it was interrupted, and the answer
 is the reason the probe now prints `lines where the edge started listening` —
 a 0 means the host still dies before serving, a 1 means it serves. The remaining
-**18 anonymous literals, in 50 distinct shapes**, are what stands between the
+**31 anonymous literals, in 25 distinct shapes**, are what stands between the
 two, and they are the next cut.
+
+The first version of this section carried **130 literals in 51 shapes**, and
+`fb75890` repeats those figures in its message. They came from a first-pass
+scanner that walked braces without skipping string literals, so every `{` inside
+a `$"…{x}…"` was counted as code. The numbers above are the same tree re-measured
+with a scanner that skips strings, char literals and comments; the 111 that became
+`ErrorDto` is the one figure both scanners agree on.
 
 ## Schema
 

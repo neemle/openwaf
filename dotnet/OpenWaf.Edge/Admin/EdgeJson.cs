@@ -48,6 +48,7 @@ namespace OpenWaf.Edge.Admin;
 [JsonSerializable(typeof(RateSourceDto))]
 [JsonSerializable(typeof(ObservationDto))]
 [JsonSerializable(typeof(StreakDto))]
+[JsonSerializable(typeof(CountrySummaryDto))]
 [JsonSerializable(typeof(HistoryEvent))]
 [JsonSerializable(typeof(HorizonRow))]
 [JsonSerializable(typeof(HorizonAfter))]

@@ -817,7 +817,17 @@ internal static partial class AdminEndpoints
                 .GroupBy(o => o.LastCountryCode)
                 .Select(g => new { Code = g.Key, Sources = g.Count(), Refusals = g.Sum(o => o.TotalRefusals) })
                 .ToListAsync(ct);
-            return Results.Ok(rows.OrderByDescending(r => r.Sources));
+            // The anonymous shape has to survive the query and stop at the query:
+            // it is what EF translates, and the record-constructor form fails at
+            // query time with "could not be translated" (measured by a test). The
+            // wire shape is a named type, so the response has a compiled contract
+            // and the sort stays where it was — after translation.
+            // `Code` is nullable in the model and non-null in these rows: the
+            // query filters `LastCountryCode != null`, which the compiler cannot
+            // see and EF does apply.
+            return Results.Ok(rows
+                .Select(r => new CountrySummaryDto(r.Code!, r.Sources, r.Refusals))
+                .OrderByDescending(r => r.Sources));
         });
 
         group.MapGet("/geo", (IGeoIpLookup geo, HttpContext ctx) =>
@@ -1774,9 +1784,8 @@ note = t.Note
             if (!TryKnownQuery(ctx, out var unknown, "match", "path", "limit"))
                 return Results.BadRequest(new ErrorDto(unknown));
             if (string.IsNullOrWhiteSpace(match))
-                return Results.BadRequest(new {
-                    error = "match is required: an address or a CIDR, the same value the write takes"
-                });
+                return Results.BadRequest(new ErrorDto(
+                    "match is required: an address or a CIDR, the same value the write takes"));
             // Normalised by the write path's own code, so the preview answers
             // about the row the write would create and refuses a match the write
             // would refuse, in the write's words. 198.51.100.37/24 and

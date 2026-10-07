@@ -170,6 +170,12 @@ internal sealed record ObservationDto(
     string? LastCountryCode,
     string? LastCity);
 
+/// <summary>One country in the countries summary: how many sources the edge saw
+/// there and how many refusals they account for. Named because the response needs
+/// a compiled JSON contract; the anonymous shape EF translates stays inside the
+/// query (see the countries/summary endpoint).</summary>
+internal sealed record CountrySummaryDto(string Code, int Sources, int Refusals);
+
 /// <summary>The edge's one error body: <c>{"error": "…"}</c>.
 ///
 /// It used to be written 111 times as the anonymous literal <c>new { error = … }</c>.

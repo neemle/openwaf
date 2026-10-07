@@ -119,15 +119,17 @@ classifies the status, and is the only thing that can create an engine ban.
   opens a port.
 
   **The API half, first cut (2026-10-07).** A source generator cannot describe an
-  anonymous type, and the edge's wire shapes were largely anonymous: **130
-  anonymous object literals** in `OpenWaf.Edge`, **51 distinct shapes**, **111 of
-  them the single shape `new { error = … }`**. Those 111 are now one named record
+  anonymous type, and the edge's wire shapes were largely anonymous: **144
+  anonymous-object literals** in `OpenWaf.Edge`, **27 distinct shapes**, **111 of
+  them the single shape `new { error = … }`** (string-aware count, 2026-10-07;
+  the first pass reported 130 in 51 because it counted braces inside interpolated
+  strings as code). Those 111 are now one named record
   (`ErrorDto`), and `Admin/EdgeJson.cs` is the edge's `JsonSerializerContext` —
   24 registered types, `[JsonSourceGenerationOptions(PropertyNamingPolicy =
   CamelCase)]` because the generated contract carries the property names and the
   whole API reads `error`, not `Error` — registered at the head of the resolver
-  chain in `Program.cs`. **18 anonymous literals in 50 shapes remain**, and they
-  are the rest of this wall. Two facts about the wiring are load-bearing and were
+  chain in `Program.cs`. **31 anonymous literals in 25 shapes remain**, and
+  they are the rest of this wall. Two facts about the wiring are load-bearing and were
   measured, not assumed: a non-empty `TypeInfoResolverChain` **replaces** the
   reflection resolver rather than extending it (so an unregistered type breaks on
   a JIT build too, with the same sentence the AOT probe reports), and naming
