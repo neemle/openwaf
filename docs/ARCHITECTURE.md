@@ -111,16 +111,41 @@ classifies the status, and is the only thing that can create an engine ban.
   schema line, because a gate that only forbids an error string also passes when
   the feature is simply absent.
 
-  What remains is the query wall and nothing else: the edge starts, creates its
-  schema, refuses every query (`Query wasn't precompiled and dynamic code isn't
-  supported with NativeAOT`, 2 refusals in a 25-second window) and never reaches
-  `Now listening`. The shape that ships past it, in a neighbouring deployment of
-  the same runtime, has no EF Core at all: a Roslyn source generator emits the
-  queries — and the endpoints, and the OpenAPI document — at build time over
-  `System.Data.Common`, with the concrete driver supplied at composition. That is
-  the slice this entry now points at, and the reason it is the *correct* step
-  rather than the cheap one: it removes the only remaining wall instead of
-  routing around it.
+  What remains is **two** walls, not one. The edge creates its schema, refuses
+  every query (`Query wasn't precompiled and dynamic code isn't supported with
+  NativeAOT`, 2 refusals in a 25-second window) and never reaches `Now listening`
+  — and the reason it never listens is upstream of the database: the admin API's
+  request DTOs had no compiled JSON contract, so the host throws before Kestrel
+  opens a port.
+
+  **The API half, first cut (2026-10-07).** A source generator cannot describe an
+  anonymous type, and the edge's wire shapes were largely anonymous: **130
+  anonymous object literals** in `OpenWaf.Edge`, **51 distinct shapes**, **111 of
+  them the single shape `new { error = … }`**. Those 111 are now one named record
+  (`ErrorDto`), and `Admin/EdgeJson.cs` is the edge's `JsonSerializerContext` —
+  24 registered types, `[JsonSourceGenerationOptions(PropertyNamingPolicy =
+  CamelCase)]` because the generated contract carries the property names and the
+  whole API reads `error`, not `Error` — registered at the head of the resolver
+  chain in `Program.cs`. **18 anonymous literals in 50 shapes remain**, and they
+  are the rest of this wall. Two facts about the wiring are load-bearing and were
+  measured, not assumed: a non-empty `TypeInfoResolverChain` **replaces** the
+  reflection resolver rather than extending it (so an unregistered type breaks on
+  a JIT build too, with the same sentence the AOT probe reports), and naming
+  `DefaultJsonTypeInfoResolver` in an AOT publish drags the reflection-based JSON
+  stack into the native image — that publish ran **66 minutes without finishing**
+  against **232 s** without it, so the fallback is gated on
+  `RuntimeFeature.IsDynamicCodeCompiled` and is not in the shipped binary at all.
+  `AotJsonContractTests` reads the accepted body types off the live endpoint table
+  and demands a contract for each, so a new endpoint without one is red in the
+  suite rather than in next Monday's probe.
+
+  The query wall is the other half, and the shape that ships past both, in a
+  neighbouring deployment of the same runtime, has no EF Core at all: a Roslyn
+  source generator emits the queries — and the endpoints, and the OpenAPI
+  document — at build time over `System.Data.Common`, with the concrete driver
+  supplied at composition. That is the slice this entry points at (OPEN-79), and
+  the reason it is the *correct* step rather than the cheap one: it removes the
+  walls instead of routing around them.
 * **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
   varies its UA multiplies into many sources and never reaches the threshold.
 * **Banning on 5xx because the original wording said `> 400`**: turns an outage

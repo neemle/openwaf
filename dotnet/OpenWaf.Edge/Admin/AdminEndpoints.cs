@@ -38,11 +38,11 @@ internal static partial class AdminEndpoints
 
         group.MapGet("/blocks", async (string? source, bool? live, int? limit, int? offset, BlockStore store, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source", "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "live", "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryParseSource(source, out var wanted)) return BadSource(source);
             if (!TryPaging(limit, offset, BlockStore.ListDefaultLimit, BlockStore.ListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             var now = DateTimeOffset.UtcNow;
             var rows = await store.ListAsync(wanted, live ?? true, now, take, skip, ct);
             var total = await store.CountAsync(wanted, live ?? true, now, ct);
@@ -55,23 +55,23 @@ internal static partial class AdminEndpoints
 
         group.MapPost("/blocks", async (NewBlockRequest req, BlockStore store, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
-            if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new { error = "ip is required" });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
+            if (string.IsNullOrWhiteSpace(req.Ip)) return Results.BadRequest(new ErrorDto("ip is required"));
             if (!EntryLimits.NoteOk(req.Reason))
-                return Results.BadRequest(new { error = $"reason must be at most {EntryLimits.NoteMaxLength} characters; got {req.Reason!.Length}" });
+                return Results.BadRequest(new ErrorDto($"reason must be at most {EntryLimits.NoteMaxLength} characters; got {req.Reason!.Length}"));
             // The target goes into a Location header on the next request from
             // this source. Measured on the shipped image, POST answered 204 for
             // every string, and a redirectTo holding CRLF made that next request
             // come back as 500 with no body — the block itself broke.
             if (req.RedirectTo is not null && !RedirectTarget.IsSendable(req.RedirectTo))
-                return Results.BadRequest(new { error = $"redirectTo must be an absolute http(s) URL with no spaces or control characters; got \"{req.RedirectTo}\"" });
+                return Results.BadRequest(new ErrorDto($"redirectTo must be an absolute http(s) URL with no spaces or control characters; got \"{req.RedirectTo}\""));
             // An operator's block used to be forever: the model had ExpiresAt, the
             // engine honoured it, the listing printed it, and no way to set it
             // existed. The exemption form already has a minutes field; the block
             // form now has one too. Absent means "until I take it off", which is
             // what every operator block written before this meant.
             if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
-                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+                return Results.BadRequest(new ErrorDto($"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}"));
 
             var (added, error, target) = await store.AddOperatorAsync(req.Ip, req.Reason, req.RedirectTo,
                 req.ExpiresInMinutes, DateTimeOffset.UtcNow, ct);
@@ -83,7 +83,7 @@ internal static partial class AdminEndpoints
             if (added != BlockStore.AddResult.Ok)
                 return added switch
                 {
-                    BlockStore.AddResult.InvalidInput => Results.BadRequest(new { error }),
+                    BlockStore.AddResult.InvalidInput => Results.BadRequest(new ErrorDto(error)),
                     _ => StorageUnavailable(error!)
                 };
             // The record of the change (OPEN-64). After the change, never
@@ -102,10 +102,10 @@ internal static partial class AdminEndpoints
         // automatic bans" must never be able to erase an operator's list.
         group.MapDelete("/blocks", async (string? source, string? key, BlockStore store, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source", "key")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "key")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryParseSource(source, out var parsed)) return BadSource(source);
             if (parsed is null && string.IsNullOrWhiteSpace(key))
-                return Results.BadRequest(new { error = "refusing to delete every block: pass source=operator|engine or key=..." });
+                return Results.BadRequest(new ErrorDto("refusing to delete every block: pass source=operator|engine or key=..."));
             var (result, n) = await store.DeleteAsync(parsed, key, ct);
             // {"deleted":0} is a fact about the list, so it may only be said
             // when the delete actually ran. Measured on the shipped image with
@@ -141,10 +141,10 @@ internal static partial class AdminEndpoints
         group.MapGet("/allow", async (bool? live, int? limit, int? offset,
             OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, AllowListDefaultLimit, AllowListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             var now = DateTimeOffset.UtcNow;
             // Same shape as the block listing: live by default, live=false means
             // "do not filter", because "who is exempt" and "what rows exist"
@@ -164,19 +164,19 @@ internal static partial class AdminEndpoints
 
         group.MapPost("/allow", async (NewAllowRequest req, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             if (string.IsNullOrWhiteSpace(req.Match) || !IsValidMatch(req.Match))
-                return Results.BadRequest(new { error = "match must be an address or CIDR" });
+                return Results.BadRequest(new ErrorDto("match must be an address or CIDR"));
 
             if (!EntryLimits.NoteOk(req.Note))
-                return Results.BadRequest(new { error = $"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}" });
+                return Results.BadRequest(new ErrorDto($"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}"));
             // Present but out of range is a 400. Absent is the only way to say
             // "never expires" — it used to be what 0 and -5 said as well.
             if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
-                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+                return Results.BadRequest(new ErrorDto($"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}"));
 
             var existing = await db.AllowEntries.FirstOrDefaultAsync(a => a.Match == req.Match, ct);
-            if (existing is not null) return Results.Conflict(new { error = "already allowlisted" });
+            if (existing is not null) return Results.Conflict(new ErrorDto("already allowlisted"));
 
             db.AllowEntries.Add(new AllowEntry
             {
@@ -193,14 +193,14 @@ internal static partial class AdminEndpoints
 
         group.MapDelete("/allow/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             var n = await db.AllowEntries.Where(a => a.Id == id).ExecuteDeleteAsync(ct);
             await state.InvalidateAsync(ct);
             // The country-rule delete names the row it could not find. This one
             // answered 404 with Content-Length: 0, so the same API explained one
             // missing row and said nothing about another — and an empty 404 is
             // exactly the answer a page then has to guess about.
-            if (n == 0) return Results.NotFound(new { error = $"no allow entry with id {id}" });
+            if (n == 0) return Results.NotFound(new ErrorDto($"no allow entry with id {id}"));
             await changes.RecordAsync(ConfigChangeLog.SectionAllow, ConfigChangeLog.ActionRemoved,
                 id.ToString(), ct: ct);
             return Results.NoContent();
@@ -214,10 +214,10 @@ internal static partial class AdminEndpoints
         group.MapGet("/rules", async (bool? live, int? limit, int? offset,
             OpenWafDbContext db, RuleMatchLedger ledger, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             var now = DateTimeOffset.UtcNow;
             var liveOnly = live ?? true;
             IQueryable<RequestRule> Query() =>
@@ -240,20 +240,20 @@ internal static partial class AdminEndpoints
 
         group.MapPost("/rules", async (NewRuleRequest req, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             // A pattern that can never match is refused here rather than listed
             // forever: a rule that silently does nothing is worse than a 400,
             // because it reads like a defence that is in place.
             var patternProblem = PathPattern.ExplainRejection(req.Pattern);
-            if (patternProblem is not null) return Results.BadRequest(new { error = patternProblem });
+            if (patternProblem is not null) return Results.BadRequest(new ErrorDto(patternProblem));
             if (!EntryLimits.NoteOk(req.Note))
-                return Results.BadRequest(new { error = $"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}" });
+                return Results.BadRequest(new ErrorDto($"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}"));
             if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
-                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+                return Results.BadRequest(new ErrorDto($"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}"));
 
             var action = string.IsNullOrWhiteSpace(req.Action) ? "observe" : req.Action.Trim().ToLowerInvariant();
             if (action is not ("observe" or "block"))
-                return Results.BadRequest(new { error = $"action must be observe|block; got \"{req.Action}\"" });
+                return Results.BadRequest(new ErrorDto($"action must be observe|block; got \"{req.Action}\""));
 
             var pattern = req.Pattern.Trim();
             var now = DateTimeOffset.UtcNow;
@@ -261,12 +261,12 @@ internal static partial class AdminEndpoints
                 .Where(r => r.Pattern == pattern && (r.ExpiresAt == null || r.ExpiresAt > now))
                 .Select(r => r.Id).FirstOrDefaultAsync(ct);
             if (clash != 0)
-                return Results.Conflict(new { error = $"rule {clash} already covers {pattern} — the listing is the evaluation order, so a second live rule for one pattern can never fire" });
+                return Results.Conflict(new ErrorDto($"rule {clash} already covers {pattern} — the listing is the evaluation order, so a second live rule for one pattern can never fire"));
 
             var live = await db.RequestRules.AsNoTracking()
                 .CountAsync(r => r.ExpiresAt == null || r.ExpiresAt > now, ct);
             if (live >= PathPattern.MaxRules)
-                return Results.BadRequest(new { error = $"at most {PathPattern.MaxRules} live rules; every request is checked against each of them" });
+                return Results.BadRequest(new ErrorDto($"at most {PathPattern.MaxRules} live rules; every request is checked against each of them"));
 
             db.RequestRules.Add(new RequestRule
             {
@@ -284,10 +284,10 @@ internal static partial class AdminEndpoints
 
         group.MapDelete("/rules/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             var n = await db.RequestRules.Where(r => r.Id == id).ExecuteDeleteAsync(ct);
             await state.InvalidateAsync(ct);
-            if (n == 0) return Results.NotFound(new { error = $"no request rule with id {id}" });
+            if (n == 0) return Results.NotFound(new ErrorDto($"no request rule with id {id}"));
             await changes.RecordAsync(ConfigChangeLog.SectionRules, ConfigChangeLog.ActionRemoved,
                 id.ToString(), ct: ct);
             return Results.NoContent();
@@ -302,10 +302,10 @@ internal static partial class AdminEndpoints
         group.MapGet("/rate-rules", async (bool? live, int? limit, int? offset,
             OpenWafDbContext db, RateRuleTracker rateRules, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "live", "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             var now = DateTimeOffset.UtcNow;
             var liveOnly = live ?? true;
             IQueryable<RateRule> Query() =>
@@ -328,22 +328,22 @@ internal static partial class AdminEndpoints
         group.MapPost("/rate-rules", async (NewRateRuleRequest req, OpenWafDbContext db, EdgeStateStore state,
             ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             var patternProblem = PathPattern.ExplainRejection(req.Pattern);
-            if (patternProblem is not null) return Results.BadRequest(new { error = patternProblem });
+            if (patternProblem is not null) return Results.BadRequest(new ErrorDto(patternProblem));
             // The same bounds the edge-wide budget uses, on purpose: two words for
             // "requests per window" with two different ceilings would make one of
             // them a lie, and the operator reads both off the same page.
             var limit = req.LimitPerWindow ?? RateRule.DefaultLimitPerWindow;
             if (!PolicyBounds.RateLimitPerWindowOk(limit))
-                return Results.BadRequest(new { error = $"limitPerWindow must be {PolicyBounds.RateLimitPerWindowMin}..{PolicyBounds.RateLimitPerWindowMax}; got {limit}" });
+                return Results.BadRequest(new ErrorDto($"limitPerWindow must be {PolicyBounds.RateLimitPerWindowMin}..{PolicyBounds.RateLimitPerWindowMax}; got {limit}"));
             var window = req.WindowSeconds ?? RateRule.DefaultWindowSeconds;
             if (!PolicyBounds.RateWindowSecondsOk(window))
-                return Results.BadRequest(new { error = $"windowSeconds must be {PolicyBounds.RateWindowSecondsMin:0}..{PolicyBounds.RateWindowSecondsMax:0}; got {window}" });
+                return Results.BadRequest(new ErrorDto($"windowSeconds must be {PolicyBounds.RateWindowSecondsMin:0}..{PolicyBounds.RateWindowSecondsMax:0}; got {window}"));
             if (!EntryLimits.NoteOk(req.Note))
-                return Results.BadRequest(new { error = $"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}" });
+                return Results.BadRequest(new ErrorDto($"note must be at most {EntryLimits.NoteMaxLength} characters; got {req.Note!.Length}"));
             if (req.ExpiresInMinutes is { } minutes && !EntryLimits.ExpiresInMinutesOk(minutes))
-                return Results.BadRequest(new { error = $"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}" });
+                return Results.BadRequest(new ErrorDto($"expiresInMinutes must be {EntryLimits.ExpiresInMinutesMin}..{EntryLimits.ExpiresInMinutesMax} to expire, or left out to never expire; got {minutes}"));
 
             var pattern = req.Pattern.Trim();
             var now = DateTimeOffset.UtcNow;
@@ -351,12 +351,12 @@ internal static partial class AdminEndpoints
                 .Where(r => r.Pattern == pattern && (r.ExpiresAt == null || r.ExpiresAt > now))
                 .Select(r => r.Id).FirstOrDefaultAsync(ct);
             if (clash != 0)
-                return Results.Conflict(new { error = $"rate rule {clash} already sets a budget for {pattern} — two live budgets for one path mean the stricter one wins by accident, not by the operator's choice" });
+                return Results.Conflict(new ErrorDto($"rate rule {clash} already sets a budget for {pattern} — two live budgets for one path mean the stricter one wins by accident, not by the operator's choice"));
 
             var live = await db.RateRules.AsNoTracking()
                 .CountAsync(r => r.ExpiresAt == null || r.ExpiresAt > now, ct);
             if (live >= PathPattern.MaxRules)
-                return Results.BadRequest(new { error = $"at most {PathPattern.MaxRules} live rate rules; every request is checked against each of them" });
+                return Results.BadRequest(new ErrorDto($"at most {PathPattern.MaxRules} live rate rules; every request is checked against each of them"));
 
             db.RateRules.Add(new RateRule
             {
@@ -376,14 +376,14 @@ internal static partial class AdminEndpoints
         group.MapDelete("/rate-rules/{id:long}", async (long id, OpenWafDbContext db, EdgeStateStore state,
             RateRuleTracker rateRules, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             var n = await db.RateRules.Where(r => r.Id == id).ExecuteDeleteAsync(ct);
             // The counters go with the row: leaving them would keep counting for a
             // budget the operator took off this edge, and a later rule reusing the
             // id would inherit a window it never started.
             rateRules.ForgetRule(id);
             await state.InvalidateAsync(ct);
-            if (n == 0) return Results.NotFound(new { error = $"no rate rule with id {id}" });
+            if (n == 0) return Results.NotFound(new ErrorDto($"no rate rule with id {id}"));
             await changes.RecordAsync(ConfigChangeLog.SectionRateRules, ConfigChangeLog.ActionRemoved,
                 id.ToString(), ct: ct);
             return Results.NoContent();
@@ -403,13 +403,13 @@ internal static partial class AdminEndpoints
             OpenWafDbContext db, RateRuleTracker rateRules, EdgePolicyProvider policyProvider,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             var now = DateTimeOffset.UtcNow;
             var rule = await db.RateRules.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct);
-            if (rule is null) return Results.NotFound(new { error = $"no rate rule with id {id}" });
+            if (rule is null) return Results.NotFound(new ErrorDto($"no rate rule with id {id}"));
             var live = rule.ExpiresAt is null || rule.ExpiresAt > now;
             var rows = rateRules.SourcesFor(id, rule.LimitPerWindow, now, take, skip);
             // The same count the listing's `windowsRunning` reports, so a page can
@@ -468,11 +468,11 @@ internal static partial class AdminEndpoints
             OpenWafDbContext db, RateRuleTracker rateRules, EdgeStateStore state,
             ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source")) return Results.BadRequest(new ErrorDto(unknown));
             if (string.IsNullOrWhiteSpace(source))
-                return Results.BadRequest(new { error = "source is required: name the source key whose window on this budget should be dropped" });
+                return Results.BadRequest(new ErrorDto("source is required: name the source key whose window on this budget should be dropped"));
             var rule = await db.RateRules.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct);
-            if (rule is null) return Results.NotFound(new { error = $"no rate rule with id {id}" });
+            if (rule is null) return Results.NotFound(new ErrorDto($"no rate rule with id {id}"));
 
             var asked = source.Trim();
             var clearedKey = asked;
@@ -516,7 +516,7 @@ internal static partial class AdminEndpoints
         // the first look like the second for the whole life of the process.
         group.MapGet("/policy", (EdgePolicyProvider policy, HttpContext ctx) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             ctx.Response.Headers["X-Policy-Reload-Failures"] = policy.ReloadFailures.ToString();
             ctx.Response.Headers["X-Policy-Last-Read"] =
                 policy.LastReloadSuccessAt?.ToString("O") ?? "never";
@@ -526,7 +526,7 @@ internal static partial class AdminEndpoints
         group.MapPut("/policy", async (PolicyUpdateRequest req, EdgePolicyProvider policy, EdgeStateStore state,
             IStreakTracker streaks, RateTracker rates, RateRuleTracker rateRules, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             // The same path an imported document's `policy` section goes through:
             // one place turns a policy request into the overrides the store keeps,
             // so a document cannot be held to a looser rule than a typed request.
@@ -539,7 +539,7 @@ internal static partial class AdminEndpoints
             // obeyed: the first closed the connection on every banned request, the
             // second made one ban apply to every IPv4 address.
             if (!PolicyOverrides(req, out var overrides, out var problem))
-                return Results.BadRequest(new { error = problem! });
+                return Results.BadRequest(new ErrorDto(problem!));
 
             // The policy before the write, so the record can say what changed
             // rather than only that something did.
@@ -576,12 +576,12 @@ internal static partial class AdminEndpoints
         group.MapGet("/rate", (RateTracker rates, IStreakTracker streaks, EdgePolicyProvider policyProvider,
             HttpContext ctx, int? limit, int? offset, string? source) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             if (source is not null && string.IsNullOrWhiteSpace(source))
-                return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+                return Results.BadRequest(new ErrorDto("source must not be empty; omit the parameter to list every source"));
 
             var now = DateTimeOffset.UtcNow;
             var policy = policyProvider.Current;
@@ -613,7 +613,7 @@ internal static partial class AdminEndpoints
         group.MapGet("/netblocks", async (NetblockWatcher watcher, EdgePolicyProvider policyProvider,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             var policy = policyProvider.Current;
             // A surface read is not news: the scan runs without raising alerts,
             // so refreshing this page cannot manufacture alert rows.
@@ -645,10 +645,10 @@ internal static partial class AdminEndpoints
         group.MapGet("/observations", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             // ?source= is the operator's "tell me about this one address" question,
             // and the total has to answer the same question. Counting the whole
             // table while showing one source's rows would put a 16 next to a
@@ -657,7 +657,7 @@ internal static partial class AdminEndpoints
             if (source is not null)
             {
                 if (string.IsNullOrWhiteSpace(source))
-                    return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+                    return Results.BadRequest(new ErrorDto("source must not be empty; omit the parameter to list every source"));
                 query = query.Where(o => o.SourceKey == source);
             }
             var rows = await query
@@ -682,12 +682,12 @@ internal static partial class AdminEndpoints
         // threshold of 3 produced no ban at all.
         group.MapGet("/streaks", (IStreakTracker tracker, EdgePolicyProvider policyProvider, HttpContext ctx, int? limit, int? offset, string? source) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "limit", "offset", "source")) return Results.BadRequest(new ErrorDto(unknown));
             var now = DateTimeOffset.UtcNow;
             var policy = policyProvider.Current;
             if (!TryPaging(limit, offset, StreakListDefaultLimit, StreakListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             // The same question the observation and alert listings answer, asked
             // of the live map. An empty value is refused rather than read as
             // "every source" — the OPEN-23 shape — and the answer names the
@@ -695,7 +695,7 @@ internal static partial class AdminEndpoints
             // reports the whole map's counts is the lie this endpoint already
             // fixed once for X-Truncated.
             if (source is not null && string.IsNullOrWhiteSpace(source))
-                return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+                return Results.BadRequest(new ErrorDto("source must not be empty; omit the parameter to list every source"));
             var streaks = tracker.LiveStreaks(now, policy, take, skip, source, out var standing);
             // "Is there more" has to be measured against what is listable, not
             // against what the map happens to hold. The map keeps a source whose
@@ -736,15 +736,15 @@ internal static partial class AdminEndpoints
         group.MapGet("/alerts", async (OpenWafDbContext db, string? source, int? limit, int? offset,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "source", "limit", "offset")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "source", "limit", "offset")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
             var query = db.Alerts.AsNoTracking();
             if (source is not null)
             {
                 if (string.IsNullOrWhiteSpace(source))
-                    return Results.BadRequest(new { error = "source must not be empty; omit the parameter to list every source" });
+                    return Results.BadRequest(new ErrorDto("source must not be empty; omit the parameter to list every source"));
                 query = query.Where(a => a.SourceKey == source);
             }
             var rows = await query
@@ -764,15 +764,15 @@ internal static partial class AdminEndpoints
             // while pretending not to see ?limit=. Refusing the parameter is the
             // honest half: the table is bounded by the number of countries an
             // operator can write, so paging is not the fix — saying so is.
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             return Results.Ok(await db.CountryRules.AsNoTracking().OrderBy(c => c.Code).ToListAsync(ct));
         });
 
         group.MapPut("/countries/{code}", async (string code, bool allowed, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "allowed")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "allowed")) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryCountryCode(code, out var normalized, out var codeError))
-                return Results.BadRequest(new { error = codeError });
+                return Results.BadRequest(new ErrorDto(codeError));
             var row = await db.CountryRules.FindAsync([normalized], ct);
             if (row is null) db.CountryRules.Add(new CountryRule { Code = normalized, IsAllowed = allowed, UpdatedAt = DateTimeOffset.UtcNow });
             else { row.IsAllowed = allowed; row.UpdatedAt = DateTimeOffset.UtcNow; }
@@ -790,11 +790,11 @@ internal static partial class AdminEndpoints
         // deleted, only overwritten".
         group.MapDelete("/countries/{code}", async (string code, OpenWafDbContext db, EdgeStateStore state, ConfigChangeWriter changes, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             if (!TryCountryCode(code, out var normalized, out var codeError))
-                return Results.BadRequest(new { error = codeError });
+                return Results.BadRequest(new ErrorDto(codeError));
             var row = await db.CountryRules.FindAsync([normalized], ct);
-            if (row is null) return Results.NotFound(new { error = $"no country rule for \"{normalized}\"" });
+            if (row is null) return Results.NotFound(new ErrorDto($"no country rule for \"{normalized}\""));
             db.CountryRules.Remove(row);
             await db.SaveChangesAsync(ct);
             await state.InvalidateAsync(ct);
@@ -808,7 +808,7 @@ internal static partial class AdminEndpoints
         // a request log (there isn't one). A read, not new decision logic.
         group.MapGet("/countries/summary", async (OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             // Anonymous projection, and the sort happens after translation: the
             // record-constructor form compiles and then fails at query time with
             // "could not be translated" (found by a test).
@@ -822,7 +822,7 @@ internal static partial class AdminEndpoints
 
         group.MapGet("/geo", (IGeoIpLookup geo, HttpContext ctx) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             return Results.Ok(new
             {
                 loaded = geo.IsLoaded,
@@ -852,18 +852,18 @@ internal static partial class AdminEndpoints
             HttpContext ctx) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "ip", "path", "country"))
-                return Results.BadRequest(new { error = unknown });
+                return Results.BadRequest(new ErrorDto(unknown));
             if (ip is not null && string.IsNullOrWhiteSpace(ip))
-                return Results.BadRequest(new { error = "ip must not be blank; omit the parameter to ask about the path alone" });
+                return Results.BadRequest(new ErrorDto("ip must not be blank; omit the parameter to ask about the path alone"));
             // A typo in the address must not answer "pass". The guard would have
             // had a real address; this call has whatever was typed, and the only
             // honest response to a non-address is a refusal naming it.
             if (ip is not null && !IsAnAddress(ip.Trim()))
-                return Results.BadRequest(new { error = $"ip must be an address; got \"{ip}\"" });
+                return Results.BadRequest(new ErrorDto($"ip must be an address; got \"{ip}\""));
 
             var askedPath = string.IsNullOrWhiteSpace(path) ? "/" : path!.Trim();
             if (!askedPath.StartsWith('/'))
-                return Results.BadRequest(new { error = $"path must start with /; got \"{askedPath}\"" });
+                return Results.BadRequest(new ErrorDto($"path must start with /; got \"{askedPath}\""));
 
             var now = DateTimeOffset.UtcNow;
             // The same call the guard makes, not the raw field: a preview that
@@ -999,14 +999,14 @@ note = t.Note
             HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "ip", "path"))
-                return Results.BadRequest(new { error = unknown });
+                return Results.BadRequest(new ErrorDto(unknown));
             // Required here, unlike /decide where the path alone is a fair
             // question: this surface's claim is that it knows something about a
             // source, and a source cannot be inferred from an empty query.
             if (string.IsNullOrWhiteSpace(ip))
-                return Results.BadRequest(new { error = "ip is required: this surface answers about one address" });
+                return Results.BadRequest(new ErrorDto("ip is required: this surface answers about one address"));
             if (!IsAnAddress(ip.Trim()))
-                return Results.BadRequest(new { error = $"ip must be an address; got \"{ip}\"" });
+                return Results.BadRequest(new ErrorDto($"ip must be an address; got \"{ip}\""));
 
             var askedIp = ip.Trim();
             string? askedPath = null;
@@ -1014,7 +1014,7 @@ note = t.Note
             {
                 askedPath = path.Trim().Length == 0 ? "/" : path.Trim();
                 if (!askedPath.StartsWith('/'))
-                    return Results.BadRequest(new { error = $"path must start with /; got \"{askedPath}\"" });
+                    return Results.BadRequest(new ErrorDto($"path must start with /; got \"{askedPath}\""));
             }
 
             var now = DateTimeOffset.UtcNow;
@@ -1338,19 +1338,19 @@ note = t.Note
             EdgeStateStore state, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "ip", "within", "limit"))
-                return Results.BadRequest(new { error = unknown });
+                return Results.BadRequest(new ErrorDto(unknown));
             if (string.IsNullOrWhiteSpace(ip))
-                return Results.BadRequest(new { error = "ip is required: this surface answers about one source" });
+                return Results.BadRequest(new ErrorDto("ip is required: this surface answers about one source"));
             if (!IsAnAddress(ip.Trim()))
-                return Results.BadRequest(new { error = $"ip must be an address; got \"{ip}\"" });
+                return Results.BadRequest(new ErrorDto($"ip must be an address; got \"{ip}\""));
 
             var askedIp = ip.Trim();
             var minutes = within ?? HistoryDefaultMinutes;
             if (minutes < HistoryMinMinutes || minutes > HistoryMaxMinutes)
-                return Results.BadRequest(new { error = $"within must be {HistoryMinMinutes}..{HistoryMaxMinutes} minutes; got {minutes}" });
+                return Results.BadRequest(new ErrorDto($"within must be {HistoryMinMinutes}..{HistoryMaxMinutes} minutes; got {minutes}"));
             var take = limit ?? HistoryDefaultLimit;
             if (take < HistoryMinLimit || take > HistoryMaxLimit)
-                return Results.BadRequest(new { error = $"limit must be {HistoryMinLimit}..{HistoryMaxLimit}; got {take}" });
+                return Results.BadRequest(new ErrorDto($"limit must be {HistoryMinLimit}..{HistoryMaxLimit}; got {take}"));
 
             var now = DateTimeOffset.UtcNow;
             var since = now.AddMinutes(-minutes);
@@ -1503,17 +1503,15 @@ note = t.Note
             EdgeStateStore state, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "q", "limit"))
-                return Results.BadRequest(new { error = unknown });
+                return Results.BadRequest(new ErrorDto(unknown));
             if (string.IsNullOrWhiteSpace(q))
-                return Results.BadRequest(new { error = "q is required: this surface answers where a text appears" });
+                return Results.BadRequest(new ErrorDto("q is required: this surface answers where a text appears"));
             var asked = q.Trim();
             if (asked.Length < SearchMinQueryLength || asked.Length > SearchMaxQueryLength)
-                return Results.BadRequest(new {
-                    error = $"q must be {SearchMinQueryLength}..{SearchMaxQueryLength} characters; got {asked.Length}"
-                });
+                return Results.BadRequest(new ErrorDto($"q must be {SearchMinQueryLength}..{SearchMaxQueryLength} characters; got {asked.Length}"));
             var take = limit ?? SearchDefaultLimit;
             if (take < SearchMinLimit || take > SearchMaxLimit)
-                return Results.BadRequest(new { error = $"limit must be {SearchMinLimit}..{SearchMaxLimit}; got {take}" });
+                return Results.BadRequest(new ErrorDto($"limit must be {SearchMinLimit}..{SearchMaxLimit}; got {take}"));
 
             var now = DateTimeOffset.UtcNow;
             var policy = state.GetOrRefresh().Policy;
@@ -1774,7 +1772,7 @@ note = t.Note
             HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "match", "path", "limit"))
-                return Results.BadRequest(new { error = unknown });
+                return Results.BadRequest(new ErrorDto(unknown));
             if (string.IsNullOrWhiteSpace(match))
                 return Results.BadRequest(new {
                     error = "match is required: an address or a CIDR, the same value the write takes"
@@ -1785,13 +1783,13 @@ note = t.Note
             // 198.51.100.0/24 are one row, and a preview of a third spelling
             // would be a preview of nothing.
             if (!NetworkBans.TryNormalize(match.Trim(), out var normalized, out var inputError))
-                return Results.BadRequest(new { error = inputError });
+                return Results.BadRequest(new ErrorDto(inputError));
             var askedPath = string.IsNullOrWhiteSpace(path) ? "/" : path!.Trim();
             if (!askedPath.StartsWith('/'))
-                return Results.BadRequest(new { error = $"path must start with /; got \"{askedPath}\"" });
+                return Results.BadRequest(new ErrorDto($"path must start with /; got \"{askedPath}\""));
             var take = limit ?? ImpactDefaultLimit;
             if (take < ImpactMinLimit || take > ImpactMaxLimit)
-                return Results.BadRequest(new { error = $"limit must be {ImpactMinLimit}..{ImpactMaxLimit}; got {limit}" });
+                return Results.BadRequest(new ErrorDto($"limit must be {ImpactMinLimit}..{ImpactMaxLimit}; got {limit}"));
 
             var now = DateTimeOffset.UtcNow;
             var snapshot = state.GetOrRefresh();
@@ -1951,10 +1949,10 @@ note = t.Note
             EdgeStateStore state, IGeoIpLookup geo, OpenWafDbContext db,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown, "within")) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown, "within")) return Results.BadRequest(new ErrorDto(unknown));
             var minutes = within ?? HorizonDefaultMinutes;
             if (minutes < HorizonMinMinutes || minutes > HorizonMaxMinutes)
-                return Results.BadRequest(new { error = $"within must be {HorizonMinMinutes}..{HorizonMaxMinutes} minutes; got {minutes}" });
+                return Results.BadRequest(new ErrorDto($"within must be {HorizonMinMinutes}..{HorizonMaxMinutes} minutes; got {minutes}"));
 
             var now = DateTimeOffset.UtcNow;
             var until = now.AddMinutes(minutes);
@@ -2087,18 +2085,15 @@ note = t.Note
             OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
             if (!TryKnownQuery(ctx, out var unknown, "section", "since", "limit", "offset"))
-                return Results.BadRequest(new { error = unknown });
+                return Results.BadRequest(new ErrorDto(unknown));
             // An unknown section is answered by the vocabulary, not by an empty
             // list: an empty list reads as "no such change happened", and the
             // truth is "there is no such section".
             if (!string.IsNullOrWhiteSpace(section) && !ConfigChangeLog.IsSection(section))
-                return Results.BadRequest(new
-                {
-                    error = $"section must be one of {string.Join(", ", ConfigChangeLog.Sections)}; got \"{section}\""
-                });
+                return Results.BadRequest(new ErrorDto($"section must be one of {string.Join(", ", ConfigChangeLog.Sections)}; got \"{section}\""));
             if (!TryPaging(limit, offset, ReadListDefaultLimit, ReadListMaxLimit,
                     out var take, out var skip, out var pagingError))
-                return Results.BadRequest(new { error = pagingError });
+                return Results.BadRequest(new ErrorDto(pagingError));
 
             var query = db.ConfigChanges.AsNoTracking();
             if (!string.IsNullOrWhiteSpace(section)) query = query.Where(c => c.Section == section);
@@ -2115,7 +2110,7 @@ note = t.Note
 
         group.MapGet("/state", async (EdgeStateStore state, EdgePolicyProvider policyProvider, IStreakTracker tracker, RateTracker rateTracker, DurabilityHealth durability, BlockStore blockStore, AlertNotifier notifier, SchemaUpgradeReport schema, NetblockWatcher netblocks, OpenWafDbContext db, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             var now = DateTimeOffset.UtcNow;
             // The push queue read straight from the table: an operator at this
             // page is asking now, and "how many alerts is the edge still trying
@@ -2651,7 +2646,7 @@ note = t.Note
     }
 
     private static IResult BadSource(string? source)
-        => Results.BadRequest(new { error = $"source must be operator|engine|all; got \"{source}\"" });
+        => Results.BadRequest(new ErrorDto($"source must be operator|engine|all; got \"{source}\""));
 
     /// <summary>
     /// The answer for "the storage could not do this". 503, not 400: the
@@ -2660,7 +2655,7 @@ note = t.Note
     /// sentence rather than an empty 5xx.
     /// </summary>
     private static IResult StorageUnavailable(string error)
-        => Results.Json(new { error }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        => Results.Json(new ErrorDto(error), statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static bool IsValidMatch(string match)
     {

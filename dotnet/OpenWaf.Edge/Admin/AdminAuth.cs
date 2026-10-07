@@ -47,7 +47,7 @@ internal static class AdminAuth
         => async (filterCtx, next) =>
         {
             if (!AdminTokenPolicy.IsConfigured(adminToken))
-                return Results.NotFound(new { error = disabledMessage });
+                return Results.NotFound(new ErrorDto(disabledMessage));
 
             var req = filterCtx.HttpContext.Request;
             var provided = req.Headers[Header].ToString();
@@ -97,7 +97,7 @@ internal static class AdminAuth
             // wrong, when what is wrong is the endpoint it was sent to.
             if (level == AdminTokenLevel.ReadOnly && !AdminTokenPolicy.IsRead(req.Method))
                 return Results.Json(
-                    new { error = AdminTokenPolicy.ReadOnlyRefusal, tokenLevel = "read-only" },
+                    new ReadOnlyRefusalDto(AdminTokenPolicy.ReadOnlyRefusal, "read-only"),
                     statusCode: StatusCodes.Status403Forbidden);
 
             return await next(filterCtx);
@@ -118,7 +118,7 @@ internal static class AdminAuth
         => (filterCtx, next) =>
             filterCtx.HttpContext.Items[LevelItem] is AdminTokenLevel.ReadOnly
                 ? new ValueTask<object?>(Results.Json(
-                    new { error = refusal, tokenLevel = "read-only" },
+                    new ReadOnlyRefusalDto(refusal, "read-only"),
                     statusCode: StatusCodes.Status403Forbidden))
                 : next(filterCtx);
 }

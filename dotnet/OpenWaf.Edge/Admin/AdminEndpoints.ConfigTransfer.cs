@@ -48,7 +48,7 @@ internal static partial class AdminEndpoints
         var export = group.MapGet("/export", async (OpenWafDbContext db, EdgePolicyProvider policy,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
 
             var now = DateTimeOffset.UtcNow;
 
@@ -147,15 +147,13 @@ internal static partial class AdminEndpoints
             IStreakTracker streaks, RateTracker rates, RateRuleTracker rateRules, BlockStore blocks, ConfigChangeWriter changes,
             HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new { error = unknown });
+            if (!TryKnownQuery(ctx, out var unknown)) return Results.BadRequest(new ErrorDto(unknown));
             if (ctx.Request.ContentLength is { } declared && declared > ConfigTransfer.MaxBodyBytes)
-                return Results.BadRequest(new {
-                    error = $"the document is {declared} bytes; an import carries at most {ConfigTransfer.MaxBodyBytes}" });
+                return Results.BadRequest(new ErrorDto($"the document is {declared} bytes; an import carries at most {ConfigTransfer.MaxBodyBytes}"));
 
             var body = await new StreamReader(ctx.Request.Body, Encoding.UTF8).ReadToEndAsync(ct);
             if (body.Length > ConfigTransfer.MaxBodyBytes)
-                return Results.BadRequest(new {
-                    error = $"the document is {body.Length} bytes; an import carries at most {ConfigTransfer.MaxBodyBytes}" });
+                return Results.BadRequest(new ErrorDto($"the document is {body.Length} bytes; an import carries at most {ConfigTransfer.MaxBodyBytes}"));
 
             ConfigImportDocument? doc;
             try
@@ -166,15 +164,15 @@ internal static partial class AdminEndpoints
             {
                 // Named as a malformed document, not as an empty one: the two
                 // need different fixes and the operator is holding the file.
-                return Results.BadRequest(new { error = $"the document is not valid JSON: {ex.Message}" });
+                return Results.BadRequest(new ErrorDto($"the document is not valid JSON: {ex.Message}"));
             }
 
-            if (doc is null) return Results.BadRequest(new { error = "the document is empty" });
+            if (doc is null) return Results.BadRequest(new ErrorDto("the document is empty"));
 
             // Nothing is written before the document is readable in full: a
             // half-applied transfer is the state an operator cannot reason about.
             var versionProblem = ConfigTransfer.ExplainVersion(doc.Version);
-            if (versionProblem is not null) return Results.BadRequest(new { error = versionProblem });
+            if (versionProblem is not null) return Results.BadRequest(new ErrorDto(versionProblem));
 
             var blocksIn = doc.Blocks ?? [];
             var allowIn = doc.Allow ?? [];
@@ -189,7 +187,7 @@ internal static partial class AdminEndpoints
                      })
             {
                 var sizeProblem = ConfigTransfer.ExplainSectionSize(section, count);
-                if (sizeProblem is not null) return Results.BadRequest(new { error = sizeProblem });
+                if (sizeProblem is not null) return Results.BadRequest(new ErrorDto(sizeProblem));
             }
 
             var now = DateTimeOffset.UtcNow;

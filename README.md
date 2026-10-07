@@ -425,6 +425,66 @@ static binary in production. `.github/workflows/aot-probe.yml` re-measures this
 on the x86-64 runner weekly, because the musl AOT compiler crashes under
 emulation on Apple Silicon and a laptop can only ever produce the arm64 half.
 
+### The first cut into the API wall: a compiled JSON contract
+
+The host-start refusal is not a missing switch. A NativeAOT binary has no
+reflection-based JSON resolver to fall back on, and the fallback it would need is
+the thing the runtime refuses. So the wire shapes have to be **types** before a
+contract can be compiled for them. Counted in `dotnet/OpenWaf.Edge` on
+2026-10-06: **130 anonymous object literals** in the JSON path, in **51 distinct
+shapes**, of which **111 are the one shape `new { error = … }`**. A source
+generator cannot describe an anonymous type at all, so those 111 became one
+named record — `ErrorDto` — and `Admin/EdgeJson.cs` is now the edge's
+`JsonSerializerContext`: 24 registered types (the 5 request bodies, the 14
+response records the tree already had, `ErrorDto`, `ReadOnlyRefusalDto`, the
+config-transfer document and its rejected-item row), with
+`[JsonSourceGenerationOptions(PropertyNamingPolicy = CamelCase)]` because the
+generated contract carries the property names — without that line the same record
+answers `{"Error": …}` and every consumer of this API reads a body with no error
+in it. `Program.cs` puts the context at the head of the resolver chain. The
+recipe is taken from the neighbouring deployment (`app/lib/Kernel/KernelJson.cs`,
+`api/Domain/AppJson.cs`, one line in its `Program.cs`), not invented here.
+
+Two measurements decided the shape of that wiring, and both cost something to
+learn:
+
+* **A non-empty `TypeInfoResolverChain` replaces the reflection resolver, it does
+  not extend it.** With only the context in the chain, a type it does not know
+  fails on a *JIT* build with the same sentence the AOT probe reports
+  (`JsonTypeInfo metadata for type '<>f__AnonymousType0` `` `1[System.String]' was
+  not provided by TypeInfoResolver of type '[EdgeJson]'` `, from a standalone
+  probe). Eighteen anonymous literals are still standing, so on a build that can
+  reflect, reflection stays at the end of the chain: the debt kept served and
+  visible rather than a break smuggled into a slice.
+* **That fallback is not free on the other side.** Naming
+  `DefaultJsonTypeInfoResolver` in an AOT publish pulls the reflection-based JSON
+  stack into the native image: the publish step ran **66 minutes and never
+  finished**, against **232 s** for the same Dockerfile an hour earlier. The
+  branch is now gated on `RuntimeFeature.IsDynamicCodeCompiled`, which the AOT
+  compiler substitutes as a constant, so the shipped binary does not contain the
+  branch at all. The 66-minute figure was taken while this host carried a load
+  average of 26–34 against the earlier run's ~12, so the ratio is an upper bound,
+  not a clean A/B — the weekly runner is where the clean number will come from.
+
+What is measured on this tree: `dotnet build OpenWaf.Edge -c Release` **0
+warnings**, unit **378/378**, and integration **407/407 in 2 m 16 s** — the two
+new ones are `AotJsonContractTests`, which asks the running edge which body types
+its endpoints accept (`IAcceptsMetadata`, read from the live endpoint table, so an
+endpoint added without a contract is red here rather than in next Monday's probe)
+and asserts the generated contract really says `error` and not `Error`. The
+407th number also carries a caveat worth keeping: the same suite run **inside the
+sandbox** answered **8 failures of 407**, every one of them
+`Timed out waiting for the entry point to build the IHost after 00:05:00` — the
+loopback-bind symptom this README already recorded on 2026-10-04 and 2026-10-05,
+reproduced here rather than re-diagnosed.
+
+What is **not** measured on this tree: whether the AOT edge now reaches
+`Now listening`. The rebuild that would answer it was interrupted, and the answer
+is the reason the probe now prints `lines where the edge started listening` —
+a 0 means the host still dies before serving, a 1 means it serves. The remaining
+**18 anonymous literals, in 50 distinct shapes**, are what stands between the
+two, and they are the next cut.
+
 ## Schema
 
 Migrations are the schema of record for PostgreSQL, which is the provider a

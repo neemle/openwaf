@@ -170,6 +170,29 @@ internal sealed record ObservationDto(
     string? LastCountryCode,
     string? LastCity);
 
+/// <summary>The edge's one error body: <c>{"error": "…"}</c>.
+///
+/// It used to be written 111 times as the anonymous literal <c>new { error = … }</c>.
+/// That is not a style question: a NativeAOT binary has no reflection-based JSON
+/// resolver to fall back on, and a source-generated contract cannot describe an
+/// anonymous type at all — so the shape the operator reads had to become a type
+/// before the wire shape could be compiled in. Measured 2026-10-06: 130 anonymous
+/// literals in this project, 111 of them this one shape, in 51 distinct shapes.
+/// The camelCase of the wire name comes from <see cref="EdgeJson"/>, which is what
+/// keeps the JSON byte-identical to what the console and the smoke gate read today.
+/// <c>Error</c> is nullable because the anonymous literal it replaces was: the
+/// validators that answer "unknown query parameter" hand back a <c>string?</c>
+/// alongside the false they return, and a record that refused it would be a
+/// second, different change hiding inside a mechanical one.
+/// </summary>
+internal sealed record ErrorDto(string? Error);
+
+/// <summary>The 403 a read-only token gets: the same error body plus the level the
+/// token actually had, because the difference between "wrong token" and "right
+/// token, endpoint it may not call" is the whole point of the second token
+/// (OPEN-61/OPEN-62).</summary>
+internal sealed record ReadOnlyRefusalDto(string Error, string TokenLevel);
+
 internal static class DtoMapper
 {
     public static BlockDto ToDto(this BlockEntry b, DateTimeOffset now) => new(

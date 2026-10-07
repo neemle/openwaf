@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization.Metadata;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using OpenWaf.Domain.Engine;
@@ -20,6 +23,40 @@ if (args.Length > 0 && args[0] == "--healthcheck")
 }
 
 var builder = WebApplication.CreateBuilder(args);
+
+// The source-generated JSON contract, at the head of the resolver chain. Without
+// it a NativeAOT edge never reaches the query wall: the host refuses to start
+// over a missing JsonTypeInfo for an admin request DTO (measured 2026-10-06,
+// 3 refusals, first type NewBlockRequest). On a non-AOT build the chain still
+// ends at the reflection resolver, so an unregistered type behaves exactly as it
+// did before — which is why the 19 anonymous response literals still standing are
+// a debt this records rather than a break it causes.
+builder.Services.ConfigureHttpJsonOptions(o =>
+{
+    o.SerializerOptions.TypeInfoResolverChain.Insert(0, OpenWaf.Edge.Admin.EdgeJson.Default);
+    // Two measurements, both made against this wiring, decide its shape.
+    //
+    // (1) A non-empty chain REPLACES the reflection resolver rather than
+    // extending it. With only the context above in the chain, a type it does not
+    // know fails on a JIT build with the same sentence the AOT probe reports —
+    // `JsonTypeInfo metadata for type '<>f__AnonymousType0`1[System.String]' was
+    // not provided by TypeInfoResolver of type '[EdgeJson]'` (standalone probe,
+    // 2026-10-06). Eighteen anonymous response literals are still in this
+    // project (the rest of the JSON wall, OPEN-79), so on a build that can
+    // reflect, reflection stays at the end of the chain: the debt kept served and
+    // visible rather than a break introduced in the middle of a slice.
+    //
+    // (2) That fallback is not free on the other side. Naming
+    // DefaultJsonTypeInfoResolver in an AOT publish drags the reflection-based
+    // JSON stack into the native image: measured 2026-10-07, the publish step ran
+    // 66 minutes and never finished, against 232 s for the same Dockerfile
+    // without it. `RuntimeFeature.IsDynamicCodeCompiled` is a constant the AOT
+    // compiler substitutes, so on the shipped binary this branch — and the
+    // resolver it names — is not there at all, and the chain is exactly the
+    // compiled contract.
+    if (RuntimeFeature.IsDynamicCodeCompiled)
+        o.SerializerOptions.TypeInfoResolverChain.Add(new DefaultJsonTypeInfoResolver());
+});
 
 builder.Services.Configure<EdgePolicyOptions>(builder.Configuration.GetSection("OpenWaf:Policy"));
 builder.Services.AddSingleton(sp => sp.GetRequiredService<IOptions<EdgePolicyOptions>>().Value.ToPolicy());

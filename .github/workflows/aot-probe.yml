@@ -126,6 +126,14 @@ jobs:
           # contract, do not reflect over it at run time.
           printf 'json metadata refusals at startup: %s\n' "$(grep -c 'JsonTypeInfo metadata for type' aotprobe.log || true)"
           { grep -m1 -o "JsonTypeInfo metadata for type '[^']*'" aotprobe.log || true; } | sed 's/^/first type without a contract: /'
+          # Did the host get as far as listening? Until 2026-10-06 the answer was
+          # no for a reason that had nothing to do with the database: the admin
+          # API's request DTOs had no compiled JSON contract, so the host threw
+          # before Kestrel opened a port. `OpenWaf.Edge/Admin/EdgeJson.cs` registers
+          # those contracts and Program.cs puts the context at the head of the
+          # resolver chain, so this line is the half-scoreboard of the API slice:
+          # a 0 here means the host still dies before serving, a 1 means it serves.
+          printf 'lines where the edge started listening: %s\n' "$(grep -c 'Now listening on:' aotprobe.log || true)"
           grep -c "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" aotprobe.log \
             | sed 's/^/queries refused at run time: /' || true
 
