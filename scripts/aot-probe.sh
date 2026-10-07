@@ -44,8 +44,12 @@ printf '\n=== publish NativeAOT (%s) ===\n' "$RUNTIME"
 # schema step still calls three design-time APIs. Those are recorded, not hidden —
 # the counts are printed below from the same log.
 AOT_LOG=/tmp/openwaf-aot-publish.log
+# OpenWafAot, not PublishAot: the latter as a command-line property is global, and
+# it then reaches the referenced Roslyn analyzer (netstandard2.0) and the publish
+# dies with NETSDK1207. OpenWaf.Edge.csproj turns this switch into PublishAot for
+# itself only.
 (cd dotnet && dotnet publish OpenWaf.Edge/OpenWaf.Edge.csproj -c Release -r "$RUNTIME" \
-   -p:PublishAot=true -p:InvariantGlobalization=true -p:DebugType=none \
+   -p:OpenWafAot=true \
    -p:OpenWafCompiledModel=true -p:NoWarn=IL2026%3BIL3050 \
    -p:IlcTreatWarningsAsErrors=false) >"$AOT_LOG" 2>&1
 publish_status=$?

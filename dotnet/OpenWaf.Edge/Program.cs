@@ -66,6 +66,9 @@ builder.Services.AddSingleton(sp => sp.GetRequiredService<IOptions<EdgePolicyOpt
 var provider = builder.Configuration["Database:Provider"] ?? "sqlite";
 var connectionString = builder.Configuration.GetConnectionString("OpenWaf")
     ?? "Data Source=openwaf.db";
+// The generated query layer, on the same provider switch as EF: one composition
+// root decides the driver and the dialect for both halves (OPEN-79, wall 3).
+builder.Services.AddOpenWafData(provider, connectionString);
 builder.Services.AddDbContext<OpenWafDbContext>(options =>
 {
     if (provider.Equals("postgres", StringComparison.OrdinalIgnoreCase)) options.UseNpgsql(connectionString);

@@ -61,9 +61,18 @@ public sealed class EdgePolicyProvider
         try
         {
             using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<OpenWafDbContext>();
             var token = ct;
-            var rows = await db.PolicySettings.AsNoTracking().ToListAsync(token);
+            // The read moved to the generated query layer (OPEN-79, wall 3). EF
+            // answers this exact query — a whole-table read with no predicate — with
+            // "Query wasn't precompiled and dynamic code isn't supported with
+            // NativeAOT" in an AOT binary, and it was the first refusal in the probe
+            // log. The SQL is rendered from the expression tree by walking it, and the
+            // row materializer is a function the compiler emitted, so there is nothing
+            // left for the run time to generate. The writes below still go through EF;
+            // they are the next ones standing.
+            var rows = await PolicySettingOrm
+                .Query(scope.ServiceProvider.GetRequiredService<OpenWaf.Data.OrmContext>())
+                .ToListAsync(token);
             _current = ApplyOverrides(_current, rows);
             Interlocked.Exchange(ref _reloadFailures, 0);
             Volatile.Write(ref _lastReloadError, null);

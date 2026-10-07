@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The build-time half of the query slice (OPEN-79, wall 3). It emits the row
+       mapping and the table metadata for a [Table] class, so that nothing at run
+       time has to discover what a type is: a NativeAOT binary has no resolver for
+       that question, and asking one is the refusal this slice removes.
+       The shape is the neighbouring deployment's (~/work/tskr/app/lib/MicroOrm/
+       OrmGenerator.cs); the mechanism is Roslyn's incremental generator, and the
+       output is ordinary C# that can be read in obj/ and asserted against. -->
+  <PropertyGroup>
+    <!-- A Roslyn component: the compiler loads it, ILC never sees it. -->
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <IsRoslynComponent>true</IsRoslynComponent>
+    <!-- A build-time Roslyn component: ILC never sees it. Without this the AOT
+         publish walks the project graph, reaches a netstandard2.0 project, and
+         answers NETSDK1207 "Ahead-of-time compilation is not supported for the
+         target framework" — measured on 2026-10-07, the first AOT publish after
+         the generator was attached. The neighbouring project guards the same
+         trap with IsAotCompatible=false for its generators (LEAS-728). -->
+    <IsPublishable>false</IsPublishable>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

@@ -58,9 +58,7 @@ RUN . /rid && dotnet publish OpenWaf.Edge/OpenWaf.Edge.csproj \
       -c Release \
       -r "$RID" \
       --self-contained true \
-      -p:PublishAot=true \
-      -p:InvariantGlobalization=true \
-      -p:DebugType=none \
+      -p:OpenWafAot=true \
       -p:OpenWafCompiledModel=true \
       -p:NoWarn=IL2026%3BIL3050 \
       -p:IlcTreatWarningsAsErrors=false \

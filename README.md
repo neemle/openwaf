@@ -416,9 +416,9 @@ bought; as of 2026-10-07 **the first of those two is down on this tree**:
   never missing code generation, only a registered contract for the shapes that
   cross the wire. See the next section.
 - every query is still refused — `Query wasn't precompiled and dynamic code isn't
-  supported with NativeAOT`, **32 refusals in the 2026-10-07 probe window**
-  (30 in the run before it — it counts a window, not a total, because the
-  background refresh loop retries on its own clock) —
+  supported with NativeAOT`, **18 refusals in the 2026-10-07 probe window** —
+  32 before the first query moved off EF, and the count is a window rather than a
+  total because the background refresh loop retries on its own clock —
   which is EF's precompiler (the NativeAOT entry in `docs/ARCHITECTURE.md`
   carries its four untranslatable query shapes and its codegen bug). This is the
   one wall left, and it is the generator slice.
@@ -533,6 +533,74 @@ scanner that walked braces without skipping string literals, so every `{` inside
 a `$"…{x}…"` was counted as code. The numbers above are the same tree re-measured
 with a scanner that skips strings, char literals and comments; the 111 that became
 `ErrorDto` is the one figure both scanners agree on.
+
+### The first query that does not go through EF
+
+The query wall is where the generator slice starts, and the first path is moved
+and measured. Two new projects:
+
+* **`dotnet/OpenWaf.Data`** — the runtime, typed over `System.Data.Common` with
+  no provider package in it. `OrmContext` carries a `DbDataSource` and an
+  `ISqlDialect`; `Query<T>` renders SQL by **walking** the expression tree, which
+  is the whole point: EF's pipeline compiles trees into IL at run time, and that
+  is the sentence the probe counts. The supported grammar is a closed set and it
+  says so — joins, subqueries, aggregates other than `COUNT`, updates, deletes,
+  JSON columns and method calls each throw `UnsupportedQueryNodeException` naming
+  the node, rather than rendering SQL that is quietly wrong.
+* **`dotnet/OpenWaf.Data.Generator`** — a Roslyn incremental generator attached to
+  `OpenWaf.Infrastructure` as an analyzer. For a `[Table]` class it emits the
+  column map, the row materializer and an `OrmMeta.Register` call in a
+  `[ModuleInitializer]`. Nothing at run time asks a type what its properties are,
+  because the answer is a switch the compiler wrote.
+
+`PolicySetting` is the first entity moved, `EdgePolicyProvider.ReloadAsync` the
+first call site, and `Program.cs` composes the driver and dialect on the same
+`Database:Provider` switch EF uses — sqlite for the shipped image, PostgreSQL for
+the migrations' provider, one generated query serving both.
+
+Measured on the AOT binary, same probe, same window, before and after:
+
+```
+queries refused at run time:   32  ->  18
+policy reload failures:         1  ->   0
+native binary bytes:   49,609,680  ->  49,676,016   (+66,336)
+```
+
+The 18 that remain are named by their own stack frames: **14** in
+`EdgeStateStore.RefreshAsync`, **2** in `BlockStore.WriteBanAsync`, **1** in
+`BlockStore.AddOperatorAsync`, **1** in an admin endpoint. The policy read — the
+first refusal in the log before this change — is gone from that list.
+
+Two facts about the storage contract came out of it. The model puts EF's
+`DateTimeOffsetToBinaryConverter` on every timestamp column of sqlite, so that
+encoding — `(localTicks / 1000) * 2048 + (offsetMinutes & 2047)` — is what every
+row this application has written already says, and the dialect reproduces it.
+`SqliteTimestampEncodingTests` asserts the reproduction equals EF's own converter
+over five instants (a `+03:00`, a `-05:00`, the half-hour `+05:30`, a sub-second
+value and `DateTimeOffset.MinValue`), and asserts the resolution too: the `/1000`
+means a round trip through the column drops the sub-microsecond digits, which is
+EF's behaviour and is now a test rather than a surprise.
+
+Two build facts, both paid for:
+
+* **`-p:PublishAot` on the command line is a global property**, so it reaches
+  every project in the graph — including a `netstandard2.0` Roslyn analyzer — and
+  the publish dies with `NETSDK1207: Ahead-of-time compilation is not supported
+  for the target framework`. AOT is now switched on by `OpenWafAot=true`, which
+  only `OpenWaf.Edge.csproj` acts on; the same pattern this tree already used for
+  `OpenWafCompiledModel`.
+* **A raw `Microsoft.Data.Sqlite` data source needs the native bundle
+  registered**: `SQLitePCL.Batteries.Init()` before the first open, because the
+  order in which EF's provider and this data source are first used is not
+  guaranteed. (`SqliteConnectionFactory` is not public API; the factory is
+  `SqliteFactory.Instance.CreateDataSource(…)`.)
+
+Gates on this tree: build **0 warnings**, unit **391/391** (13 new: the rendered
+SQL for both dialects, the null tests, the captured-null case, the refusals, and
+the timestamp encoding), integration **408/408**, smoke **256/256**. One run of
+the 408 carried a single failure in `AdminConsoleTests` at a host load average of
+about 30 and the next run was clean; recorded rather than hidden, and it is the
+load-sensitive shape this README already documents for the compose gates.
 
 ## Schema
 

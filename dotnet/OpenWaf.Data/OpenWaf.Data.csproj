@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The query half of the NativeAOT slice (OPEN-79, wall 3). No EF, no
+       provider package: everything here is typed over System.Data.Common, and
+       the concrete driver is supplied at composition by the composition root.
+       That is the shape the neighbouring deployment ships (~/work/tskr,
+       app/lib/MicroOrmRuntime), and it is the shape this tree needs because the
+       ADO layer survives a fully static AOT link — measured: Microsoft.Data.Sqlite
+       reads sqlite_version() back from the static binary — while EF's query
+       compilation does not (32 refusals in the 2026-10-07 probe window). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenWaf.Tests.Unit" />
+    <InternalsVisibleTo Include="OpenWaf.Tests.Integration" />
+  </ItemGroup>
+
+</Project>

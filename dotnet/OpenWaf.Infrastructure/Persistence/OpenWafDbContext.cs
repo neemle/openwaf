@@ -236,6 +236,7 @@ public sealed class OpenWafDbContext(DbContextOptions<OpenWafDbContext> options)
 /// from configuration. Stored as text on purpose: the set of knobs is small and
 /// a column per knob would need a migration every time one is added.
 /// </summary>
+[OpenWaf.Data.Table("policy_settings")]
 public sealed class PolicySetting
 {
     public string Key { get; init; } = string.Empty;

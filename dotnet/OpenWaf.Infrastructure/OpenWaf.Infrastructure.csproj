@@ -2,6 +2,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\OpenWaf.Domain\OpenWaf.Domain.csproj" />
+    <!-- The generated query layer (OPEN-79, wall 3). The runtime is an ordinary
+         reference; the generator is attached as an analyzer so it runs inside this
+         compilation and emits the mapping for the [Table] classes declared here. -->
+    <ProjectReference Include="..\OpenWaf.Data\OpenWaf.Data.csproj" />
+    <ProjectReference Include="..\OpenWaf.Data.Generator\OpenWaf.Data.Generator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all"
+                      UndefineProperties="PublishAot;SelfContained;RuntimeIdentifier" />
     <!-- BackgroundService, DI and options come from the shared framework;
          an explicit PackageReference for them would be pruned by NuGet. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

@@ -1,6 +1,8 @@
 <Solution>
   <Project Path="OpenWaf.Domain/OpenWaf.Domain.csproj" />
   <Project Path="OpenWaf.Infrastructure/OpenWaf.Infrastructure.csproj" />
+  <Project Path="OpenWaf.Data/OpenWaf.Data.csproj" />
+  <Project Path="OpenWaf.Data.Generator/OpenWaf.Data.Generator.csproj" />
   <Project Path="OpenWaf.Edge/OpenWaf.Edge.csproj" />
   <Project Path="OpenWaf.Tests.Unit/OpenWaf.Tests.Unit.csproj" />
   <Project Path="OpenWaf.Tests.Integration/OpenWaf.Tests.Integration.csproj" />

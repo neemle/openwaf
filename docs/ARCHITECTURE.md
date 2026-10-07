@@ -47,10 +47,10 @@ classifies the status, and is the only thing that can create an engine ban.
   starts, creates its own schema from the DDL the binary carries **and serves**:
   `Now listening on:`, `/healthz` 200, a proxied request 200, its own
   `--healthcheck` mode exit 0. What it still cannot do is run a query. EF refuses
-  to compile a LINQ query at run time in a NativeAOT binary — **32 refusals in
-  the 2026-10-07 probe window**, 30 in the run before it: a window count, not a
-  total, because the background refresh loop retries on its own clock — and the
-  only alternative, `dotnet ef dbcontext optimize
+  to compile a LINQ query at run time in a NativeAOT binary — **18 refusals in
+  the 2026-10-07 probe window, 32 before the first query moved off EF** (a window
+  count, not a total: the background refresh loop retries on its own clock) — and
+  the only alternative, `dotnet ef dbcontext optimize
   --precompile-queries`, first refused 40 of this tree's queries (parameter-symbol
   roots and captures, dotnet/efcore#35887 / #38030 / #35494, fixed only in the
   12.0-preview1 line). Four refusals remain, and they are not a style to rewrite
@@ -169,6 +169,42 @@ classifies the status, and is the only thing that can create an engine ban.
   supplied at composition. That is the slice this entry points at (OPEN-79), and
   the reason it is the *correct* step rather than the cheap one: it removes the
   walls instead of routing around them.
+
+  **The first query moved (2026-10-07).** `dotnet/OpenWaf.Data` (a runtime typed
+  over `System.Data.Common`, no provider package in it) and
+  `dotnet/OpenWaf.Data.Generator` (a Roslyn incremental generator attached to
+  `OpenWaf.Infrastructure` as an analyzer) are that mechanism, first slice. The
+  generator emits, for a `[Table]` class, the column map, the row materializer and
+  an `OrmMeta.Register` call inside a `[ModuleInitializer]` — so the question a
+  NativeAOT binary cannot answer, "what are this type's properties", is never
+  asked. `Query<T>` renders SQL by **walking** the expression tree rather than
+  compiling it, which is the exact difference from EF's pipeline. The supported
+  grammar is a closed set that refuses by name — joins, subqueries, aggregates
+  other than `COUNT`, updates, deletes, JSON columns, method calls — because a
+  renderer that guesses is a renderer that ships wrong SQL.
+  Measured on the AOT binary with the same probe and the same window: query
+  refusals **32 → 18**, `EdgePolicyProvider: reload failed` **1 → 0**, binary
+  **49,609,680 → 49,676,016 bytes**. The 18 are named by their own frames: 14
+  `EdgeStateStore.RefreshAsync`, 2 `BlockStore.WriteBanAsync`, 1
+  `BlockStore.AddOperatorAsync`, 1 admin endpoint. EF still owns every write and
+  every other read; the two layers coexist on one composition root, which is what
+  makes the move incremental rather than a rewrite.
+
+  Two contracts this had to respect, both now asserted rather than assumed. The
+  sqlite timestamp column is EF's `DateTimeOffsetToBinaryConverter` — every row
+  already written says `(localTicks / 1000) * 2048 + (offsetMinutes & 2047)` — and
+  `SqliteTimestampEncodingTests` pins the dialect's read and write to EF's own
+  converter across five instants including a `+05:30` and `DateTimeOffset.MinValue`,
+  including the microsecond truncation that encoding imposes. And the dialect, not
+  the generated code, owns the provider differences: quoting, the paging tail
+  (`LIMIT -1 OFFSET n` on sqlite, `LIMIT 2147483647 OFFSET n` on PostgreSQL), bool
+  as INTEGER versus boolean, timestamp as integer versus `timestamptz`.
+
+  One build trap worth recording: **`-p:PublishAot` on the command line is a
+  global property**, so it reaches every project in the graph — including a
+  `netstandard2.0` analyzer — and the publish fails with `NETSDK1207`. AOT is now
+  switched by `OpenWafAot=true`, which only `OpenWaf.Edge.csproj` turns into
+  `PublishAot`, the same shape as the existing `OpenWafCompiledModel` switch.
 * **Keying the ban on ip+UA** (as the analytics `SessionHash` does): a bot that
   varies its UA multiplies into many sources and never reaches the threshold.
 * **Banning on 5xx because the original wording said `> 400`**: turns an outage
