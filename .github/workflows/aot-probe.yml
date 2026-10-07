@@ -133,6 +133,9 @@ jobs:
           # those contracts and Program.cs puts the context at the head of the
           # resolver chain, so this line is the half-scoreboard of the API slice:
           # a 0 here means the host still dies before serving, a 1 means it serves.
+          # Measured 1 on the arm64 half of this recipe's own tree on 2026-10-07
+          # (`scripts/aot-probe.sh`, which now gates that line and the refusal
+          # count below); this runner is where the x86-64 half gets said.
           printf 'lines where the edge started listening: %s\n' "$(grep -c 'Now listening on:' aotprobe.log || true)"
           grep -c "Query wasn't precompiled and dynamic code isn't supported with NativeAOT" aotprobe.log \
             | sed 's/^/queries refused at run time: /' || true

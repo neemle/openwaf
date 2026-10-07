@@ -404,19 +404,24 @@ answer this question. A standalone probe says the same thing one level down:
 (3.53.4) from a fully static AOT binary — so the ADO layer survives and only
 EF's *query compilation* is the wall.
 
-It still does not serve, and the probe now names **two** walls rather than one,
-which is what closing the first one buys:
+It named **two** walls rather than one, which is what closing the sqlite one
+bought; as of 2026-10-07 **the first of those two is down on this tree**:
 
-- the web host refuses to start at all — `Hosting failed to start` /
+- ~~the web host refuses to start at all~~ — closed. The AOT edge now reaches
+  `Now listening on:`, answers `/healthz` with 200, proxies a request to the
+  upstream for 200, and its own `--healthcheck` mode exits 0. The refusal was
   `JsonTypeInfo metadata for type 'OpenWaf.Edge.Admin.NewBlockRequest' was not
-  provided by TypeInfoResolver`. The route handlers in the stack are already the
-  generated ones (`GeneratedRouteBuilderExtensionsCore`), so the API half is not
-  missing code generation; it is missing a registered JSON contract for the admin
-  DTOs.
-- and every query is refused — `Query wasn't precompiled and dynamic code isn't
-  supported with NativeAOT`, 2 refusals in the probe window — which is EF's
-  precompiler (the NativeAOT entry in `docs/ARCHITECTURE.md` carries its four
-  untranslatable query shapes and its codegen bug).
+  provided by TypeInfoResolver`; the route handlers in that stack were already
+  the generated ones (`GeneratedRouteBuilderExtensionsCore`), so the API half was
+  never missing code generation, only a registered contract for the shapes that
+  cross the wire. See the next section.
+- every query is still refused — `Query wasn't precompiled and dynamic code isn't
+  supported with NativeAOT`, **32 refusals in the 2026-10-07 probe window**
+  (30 in the run before it — it counts a window, not a total, because the
+  background refresh loop retries on its own clock) —
+  which is EF's precompiler (the NativeAOT entry in `docs/ARCHITECTURE.md`
+  carries its four untranslatable query shapes and its codegen bug). This is the
+  one wall left, and it is the generator slice.
 
 The shape that ships past both walls, in a neighbouring deployment of the same
 runtime, has no EF Core at all: Npgsql plus Roslyn source generators that emit
@@ -436,9 +441,13 @@ not braces in the code): **144 anonymous-object literals**, in **27 distinct
 shapes**, of which **111 are the one shape `new { error = … }`**. A source
 generator cannot describe an anonymous type at all, so those 111 became one
 named record — `ErrorDto` — and `Admin/EdgeJson.cs` is now the edge's
-`JsonSerializerContext`: 24 registered types (the 5 request bodies, the 14
+`JsonSerializerContext`: **29 registered types** (the 5 request bodies, the
 response records the tree already had, `ErrorDto`, `ReadOnlyRefusalDto`, the
-config-transfer document and its rejected-item row), with
+config-transfer document and its rejected-item row, `HealthDto`, `ReadinessDto`,
+`ProblemDetails`, `ValidationProblemDetails`). The previous sentence in this
+section said 24, and 24 was already stale when it was written: the file at that
+commit holds 25 — `CountrySummaryDto` arrived without the count being
+re-derived. With
 `[JsonSourceGenerationOptions(PropertyNamingPolicy = CamelCase)]` because the
 generated contract carries the property names — without that line the same record
 answers `{"Error": …}` and every consumer of this API reads a body with no error
@@ -454,7 +463,9 @@ learn:
   fails on a *JIT* build with the same sentence the AOT probe reports
   (`JsonTypeInfo metadata for type '<>f__AnonymousType0` `` `1[System.String]' was
   not provided by TypeInfoResolver of type '[EdgeJson]'` `, from a standalone
-  probe). Thirty-one anonymous literals are still standing, so on a build that
+  probe). Twenty-nine anonymous literals are still standing (2026-10-07: 22 of
+  them response shapes, 7 inside an EF query's `Select`, which is the query
+  wall's problem rather than this one), so on a build that
   can reflect, reflection stays at the end of the chain: the debt kept served and
   visible rather than a break smuggled into a slice.
 * **That fallback is not free on the other side.** Naming
@@ -468,23 +479,53 @@ learn:
   not a clean A/B — the weekly runner is where the clean number will come from.
 
 What is measured on this tree: `dotnet build OpenWaf.Edge -c Release` **0
-warnings**, unit **378/378**, and integration **407/407 in 2 m 16 s** — the two
-new ones are `AotJsonContractTests`, which asks the running edge which body types
+warnings**, unit **378/378**, and integration **408/408 in 51 s** — three of them
+`AotJsonContractTests`, which asks the running edge which body types
 its endpoints accept (`IAcceptsMetadata`, read from the live endpoint table, so an
 endpoint added without a contract is red here rather than in next Monday's probe)
-and asserts the generated contract really says `error` and not `Error`. The
-407th number also carries a caveat worth keeping: the same suite run **inside the
-sandbox** answered **8 failures of 407**, every one of them
+and asserts the generated contract really says `error` and not `Error`, and that
+the `ProblemDetails` body every handler falls back to has a contract too. The
+408th number also carries a caveat worth keeping: the same suite — 407 tests at
+the time — run **inside the sandbox** answered **8 failures of those 407**, every
+one of them
 `Timed out waiting for the entry point to build the IHost after 00:05:00` — the
 loopback-bind symptom this README already recorded on 2026-10-04 and 2026-10-05,
 reproduced here rather than re-diagnosed.
 
-What is **not** measured on this tree: whether the AOT edge now reaches
-`Now listening`. The rebuild that would answer it was interrupted, and the answer
-is the reason the probe now prints `lines where the edge started listening` —
-a 0 means the host still dies before serving, a 1 means it serves. The remaining
-**31 anonymous literals, in 25 distinct shapes**, are what stands between the
-two, and they are the next cut.
+What the AOT edge then **does**, measured on this tree on 2026-10-07 with
+`scripts/aot-probe.sh` (osx-arm64, a **49,609,680-byte** native binary, 10 IL
+warnings, 0 errors):
+
+```
+lines where the edge started listening: 1
+json metadata refusals:                 0     (was 55, then 1)
+queries refused at run time:            32
+```
+
+The 55 were **one shape**: the anonymous 8-property `/healthz` literal — the
+endpoint a scratch container's `HEALTHCHECK` asks, so the edge was serving
+traffic while its own liveness probe declared it dead. `Health/HealthDtos.cs`
+names it (`HealthDto`, `ReadinessDto`). The 1 that followed was
+`Microsoft.AspNetCore.Mvc.ProblemDetails`, the body `Results.Problem` writes and
+nobody's DTO in this project; its visible cost was a `/readyz` **500 that named
+nothing** where a **503 naming the failure** is the truth.
+
+The probe's scoreboard is now split the way the finding is: three assertions that
+need no query are **gated** (`/healthz` 200, proxy 200, `--healthcheck` exit 0),
+five that do are **recorded** with the answer a working edge would give — an
+operator block answers 503 where 204 is right, the streak ban never forms,
+`/readyz` says 503 — and any of them that ever matches prints `MOVED`, which is
+the signal that the query wall moved. The 503 is worth reading, because it is the
+one the JIT edge gives: `{"status":503,"detail":"Query wasn't precompiled and
+dynamic code isn't supported with NativeAOT."}`. Before `ProblemDetails` had a
+contract that body did not exist and the status was 500. Two probe bugs came out of doing this: it
+sent `Authorization: Bearer` to the admin API, which `AdminAuth` does not read
+(three assertions were measuring a 401 rather than the query wall), and it
+checked nothing about whether the host had listened at all.
+
+The remaining **29 anonymous literals in 23 shapes** are the rest of the API
+wall: **22 response shapes** and **7 that live inside an EF query's `Select`**
+and belong to the query wall instead.
 
 The first version of this section carried **130 literals in 51 shapes**, and
 `fb75890` repeats those figures in its message. They came from a first-pass

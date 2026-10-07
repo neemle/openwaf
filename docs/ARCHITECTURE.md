@@ -40,11 +40,17 @@ classifies the status, and is the only thing that can create an engine ban.
   denied country gets whichever guard runs first.
 * **Two block tables**: makes "clear engine bans" a table operation and invites
   a future merge that loses data.
-* **NativeAOT**: relitigated here on 2026-10-06 and measured, not inherited. The
-  build compiles (48.8 MB native arm64 binary, 10 IL warnings, 0 errors) and the
-  edge starts and creates its own schema from the DDL the binary carries — but it
-  never serves: EF refuses to compile a LINQ query at run time in a NativeAOT
-  binary, and the only alternative, `dotnet ef dbcontext optimize
+* **NativeAOT**: relitigated here on 2026-10-06 and measured, not inherited, and
+  re-measured on 2026-10-07. The build compiles — a **49,609,680-byte** native
+  arm64 binary, 10 IL warnings, 0 errors; the "48.8 MB" this entry used to carry
+  is a rounded figure no measured binary of this tree matches — and the edge
+  starts, creates its own schema from the DDL the binary carries **and serves**:
+  `Now listening on:`, `/healthz` 200, a proxied request 200, its own
+  `--healthcheck` mode exit 0. What it still cannot do is run a query. EF refuses
+  to compile a LINQ query at run time in a NativeAOT binary — **32 refusals in
+  the 2026-10-07 probe window**, 30 in the run before it: a window count, not a
+  total, because the background refresh loop retries on its own clock — and the
+  only alternative, `dotnet ef dbcontext optimize
   --precompile-queries`, first refused 40 of this tree's queries (parameter-symbol
   roots and captures, dotnet/efcore#35887 / #38030 / #35494, fixed only in the
   12.0-preview1 line). Four refusals remain, and they are not a style to rewrite
@@ -111,12 +117,24 @@ classifies the status, and is the only thing that can create an engine ban.
   schema line, because a gate that only forbids an error string also passes when
   the feature is simply absent.
 
-  What remains is **two** walls, not one. The edge creates its schema, refuses
-  every query (`Query wasn't precompiled and dynamic code isn't supported with
-  NativeAOT`, 2 refusals in a 25-second window) and never reaches `Now listening`
-  — and the reason it never listens is upstream of the database: the admin API's
-  request DTOs had no compiled JSON contract, so the host throws before Kestrel
-  opens a port.
+  What were **two** walls on 2026-10-06 is **one**. The API wall came down on
+  2026-10-07: the edge reaches `Now listening on:` and serves, and
+  `scripts/aot-probe.sh` now gates exactly that — a `Now listening on:` line must
+  be in the log and no response may be refused for want of a compiled contract.
+  The **55** refusals standing between the first cut and a serving edge were
+  **one shape**: the anonymous 8-property `/healthz` literal, which is the
+  endpoint a scratch container's `HEALTHCHECK` asks — an edge serving traffic
+  while its own liveness probe called it dead. The **1** after that was
+  `Microsoft.AspNetCore.Mvc.ProblemDetails`, the body `Results.Problem` writes
+  and nobody's DTO here, whose cost was a `/readyz` 500 naming nothing where a
+  503 naming the failure is the truth. The query wall is what is left: 30
+  refusals in that window, and five query-backed assertions the probe now
+  **records** rather than checks — an operator block answers 503 where 204 is
+  right, the streak ban never forms, `/readyz` says 503 where 200 is right — each
+  printing `MOVED` the day EF compiles a query again. The `/readyz` 503 carries
+  the sentence now (`"detail":"Query wasn't precompiled and dynamic code isn't
+  supported with NativeAOT."`); with no contract for that body it was a 500
+  saying nothing.
 
   **The API half, first cut (2026-10-07).** A source generator cannot describe an
   anonymous type, and the edge's wire shapes were largely anonymous: **144
@@ -125,11 +143,14 @@ classifies the status, and is the only thing that can create an engine ban.
   the first pass reported 130 in 51 because it counted braces inside interpolated
   strings as code). Those 111 are now one named record
   (`ErrorDto`), and `Admin/EdgeJson.cs` is the edge's `JsonSerializerContext` —
-  24 registered types, `[JsonSourceGenerationOptions(PropertyNamingPolicy =
-  CamelCase)]` because the generated contract carries the property names and the
-  whole API reads `error`, not `Error` — registered at the head of the resolver
-  chain in `Program.cs`. **31 anonymous literals in 25 shapes remain**, and
-  they are the rest of this wall. Two facts about the wiring are load-bearing and were
+  **29 registered types** — 25 at the commit this entry first described, and the
+  "24" it and the README carried was stale the day it was written — with
+  `[JsonSourceGenerationOptions(PropertyNamingPolicy = CamelCase)]` because the
+  generated contract carries the property names and the whole API reads `error`,
+  not `Error`, registered at the head of the resolver chain in `Program.cs`.
+  **29 anonymous literals in 23 shapes remain**: **22 response
+  shapes**, and **7 inside an EF query's `Select`**, which are the query wall's
+  problem rather than this one. Two facts about the wiring are load-bearing and were
   measured, not assumed: a non-empty `TypeInfoResolverChain` **replaces** the
   reflection resolver rather than extending it (so an unregistered type breaks on
   a JIT build too, with the same sentence the AOT probe reports), and naming

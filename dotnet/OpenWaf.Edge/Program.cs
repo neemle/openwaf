@@ -29,8 +29,10 @@ var builder = WebApplication.CreateBuilder(args);
 // over a missing JsonTypeInfo for an admin request DTO (measured 2026-10-06,
 // 3 refusals, first type NewBlockRequest). On a non-AOT build the chain still
 // ends at the reflection resolver, so an unregistered type behaves exactly as it
-// did before — which is why the 19 anonymous response literals still standing are
-// a debt this records rather than a break it causes.
+// did before — which is why the 22 anonymous response literals still standing
+// (measured 2026-10-07, plus 7 more that live inside an EF query's Select and are
+// the query wall's problem rather than this one) are a debt this records rather
+// than a break it causes.
 builder.Services.ConfigureHttpJsonOptions(o =>
 {
     o.SerializerOptions.TypeInfoResolverChain.Insert(0, OpenWaf.Edge.Admin.EdgeJson.Default);
@@ -41,7 +43,7 @@ builder.Services.ConfigureHttpJsonOptions(o =>
     // know fails on a JIT build with the same sentence the AOT probe reports —
     // `JsonTypeInfo metadata for type '<>f__AnonymousType0`1[System.String]' was
     // not provided by TypeInfoResolver of type '[EdgeJson]'` (standalone probe,
-    // 2026-10-06). Eighteen anonymous response literals are still in this
+    // 2026-10-06). Twenty-two anonymous response literals are still in this
     // project (the rest of the JSON wall, OPEN-79), so on a build that can
     // reflect, reflection stays at the end of the chain: the debt kept served and
     // visible rather than a break introduced in the middle of a slice.
@@ -204,17 +206,15 @@ var app = builder.Build();
 app.UseMiddleware<EdgeGuardMiddleware>();
 app.UseMiddleware<ResponseObservationMiddleware>();
 
-app.MapGet("/healthz", (IGeoIpLookup geo, EdgeStateStore state) => Results.Ok(new
-{
-    status = "ok",
-    mode = state.Current.Policy.Mode.ToString(),
-    snapshotAgeSeconds = Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
-    snapshotTtlSeconds = Math.Round(state.RefreshTtl.TotalSeconds, 1),
-    geoLoaded = geo.IsLoaded,
-    geoDatabase = geo.Info?.DatabaseType,
-    geoBuiltAt = geo.Info?.BuildDate,
-    geoStale = geo.Info is not null && geo.Info.IsStale(TimeSpan.FromDays(90))
-}));
+app.MapGet("/healthz", (IGeoIpLookup geo, EdgeStateStore state) => Results.Ok(new HealthDto(
+    Status: "ok",
+    Mode: state.Current.Policy.Mode.ToString(),
+    SnapshotAgeSeconds: Math.Round((DateTimeOffset.UtcNow - state.Current.GeneratedAt).TotalSeconds, 1),
+    SnapshotTtlSeconds: Math.Round(state.RefreshTtl.TotalSeconds, 1),
+    GeoLoaded: geo.IsLoaded,
+    GeoDatabase: geo.Info?.DatabaseType,
+    GeoBuiltAt: geo.Info?.BuildDate,
+    GeoStale: geo.Info is not null && geo.Info.IsStale(TimeSpan.FromDays(90)))));
 
 app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePolicyProvider policy, DurabilityHealth durability, CancellationToken ct) =>
 {
@@ -299,7 +299,7 @@ app.MapGet("/readyz", async (OpenWafDbContext db, EdgeStateStore state, EdgePoli
         // tells the operator about what it enforced. Pulling every edge out of
         // rotation because a 30-minute cleanup loop is failing would trade a
         // data-retention defect for an outage.
-        return Results.Ok(new { status = "ready" });
+        return Results.Ok(new ReadinessDto("ready"));
     }
     catch (Exception ex)
     {

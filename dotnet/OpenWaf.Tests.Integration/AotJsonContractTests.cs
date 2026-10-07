@@ -57,6 +57,21 @@ public sealed class AotJsonContractTests
     }
 
     [Fact]
+    public void The_problem_body_every_handler_falls_back_to_has_a_contract()
+    {
+        // Results.Problem is the error path of /readyz and of any handler that
+        // catches. It writes ProblemDetails, which is nobody's DTO in this
+        // project, so nothing else in the build asks for a contract for it — and
+        // a NativeAOT binary has no resolver to discover one. Measured
+        // 2026-10-07, after the /healthz shape came down: this was the single
+        // remaining JsonTypeInfo refusal in the probe window, and its visible
+        // effect was that a /readyz 503 explaining the failure became a 500
+        // explaining nothing.
+        Assert.NotNull(EdgeJson.Default.GetTypeInfo(typeof(Microsoft.AspNetCore.Mvc.ProblemDetails)));
+        Assert.NotNull(EdgeJson.Default.GetTypeInfo(typeof(Microsoft.AspNetCore.Mvc.ValidationProblemDetails)));
+    }
+
+    [Fact]
     public void The_generated_contract_uses_the_wire_names_the_operator_reads()
     {
         // The camelCase generation option is load-bearing. Without it the same
